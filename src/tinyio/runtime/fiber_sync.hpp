@@ -1,6 +1,5 @@
 #pragma once
 
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -69,7 +68,7 @@ namespace tinyio {
 /// @code
 /// tinyio::Baton baton(io);
 /// (void)io.Spawn([&](tinyio::IO&) noexcept { baton.Post(); });
-/// (void)baton.Wait(); // suspends until the Post()
+/// baton.Wait(); // suspends until the Post()
 /// @endcode
 struct Baton {
     explicit Baton(IO& io) noexcept : io_(io) {}
@@ -81,12 +80,12 @@ struct Baton {
 
     /// Suspends the calling fiber until Post(). Returns at once when the
     /// baton is already posted.
-    [[nodiscard]] Result<void> Wait() noexcept {
+    void Wait() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Baton::Wait called from a foreign thread";
         TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Baton::Wait called outside a fiber";
         switch (state_) {
             case State::posted:
-                return {};
+                return;
             case State::waiting:
                 // The first waiter is parked inside this call, so only a
                 // second fiber can get here. One-shot means one waiter; a
@@ -96,9 +95,8 @@ struct Baton {
                 waiter_ = io_.RunningFiber();
                 state_ = State::waiting;
                 io_.ParkRunning(detail::fiber::WaitKind::baton);
-                return {};
+                return;
         }
-        return {};
     }
 
     /// True once Post() has been called. Never suspends.
@@ -154,7 +152,7 @@ private:
 ///     // do work
 ///     latch.CountDown();
 /// });
-/// (void)latch.Wait(); // suspends until both fibers call CountDown
+/// latch.Wait(); // suspends until both fibers call CountDown
 /// @endcode
 struct Latch {
     explicit Latch(IO& io, const std::ptrdiff_t count) : io_(io), count_(count) {
@@ -175,13 +173,12 @@ struct Latch {
         }
     }
 
-    [[nodiscard]] Result<void> Wait() noexcept {
+    void Wait() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Latch::Wait called from a foreign thread";
         TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Latch::Wait called outside a fiber";
         if (count_ > 0) {
             io_.ParkOn(waiters_, detail::fiber::WaitKind::latch);
         }
-        return {};
     }
 
     ~Latch() {
@@ -212,7 +209,7 @@ private:
 /// tinyio::Semaphore sem(io, 2); // At most 2 fibers can acquire concurrently
 ///
 /// (void)io.Spawn([&sem](tinyio::IO&) noexcept {
-///     (void)sem.Acquire();
+///     sem.Acquire();
 ///     // critical section limited to 2 concurrent fibers
 ///     sem.Release();
 /// });
@@ -228,15 +225,14 @@ struct Semaphore {
     Semaphore& operator=(Semaphore&&) = delete;
 
     // Decrements count. Suspends if count == 0.
-    [[nodiscard]] Result<void> Acquire() noexcept {
+    void Acquire() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Semaphore::Acquire called from a foreign thread";
         TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Semaphore::Acquire called outside a fiber";
         if (count_ > 0) {
             --count_;
-            return {};
+            return;
         }
         io_.ParkOn(waiters_, detail::fiber::WaitKind::semaphore);
-        return {};
     }
 
     // Increments count. Wakes one waiter if any.
@@ -280,7 +276,7 @@ private:
 /// int shared_counter = 0;
 ///
 /// (void)io.Spawn([&](tinyio::IO&) noexcept {
-///     auto guard = mutex.ScopedLock().value();
+///     auto guard = mutex.ScopedLock();
 ///     shared_counter++; // safely incremented
 /// });
 /// @endcode
@@ -292,15 +288,14 @@ struct Mutex {
     Mutex(Mutex&&) = delete;
     Mutex& operator=(Mutex&&) = delete;
 
-    [[nodiscard]] Result<void> Lock() noexcept {
+    void Lock() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Mutex::Lock called from a foreign thread";
         TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Mutex::Lock called outside a fiber";
         if (!held_) {
             held_ = true;
-            return {};
+            return;
         }
         io_.ParkOn(waiters_, detail::fiber::WaitKind::mutex);
-        return {};
     }
 
     void Unlock() noexcept {
@@ -348,10 +343,8 @@ struct Mutex {
         Mutex* m_;
     };
 
-    [[nodiscard]] Result<Guard> ScopedLock() noexcept {
-        if (auto res = Lock(); !res) {
-            return std::unexpected(res.error());
-        }
+    [[nodiscard]] Guard ScopedLock() noexcept {
+        Lock();
         return Guard{this};
     }
 
@@ -387,7 +380,7 @@ struct TaskGroup;
 ///     (void)group.Spawn([](tinyio::IO&) noexcept {
 ///         // Task 2
 ///     });
-///     (void)group.Wait(); // Suspends until Task 1 and Task 2 are finished
+///     group.Wait(); // Suspends until Task 1 and Task 2 are finished
 /// }
 /// @endcode
 template <>
@@ -400,11 +393,10 @@ struct TaskGroup<void> {
     TaskGroup& operator=(TaskGroup&&) = delete;
 
     // Spawns a child fiber tracked by this group.
-    template <class Fn>
-        requires std::constructible_from<std::move_only_function<void(IO&) noexcept>, Fn>
+    template <FiberTask Fn>
     [[nodiscard]] Result<void> Spawn(Fn&& task) noexcept {
         auto res = io_.Spawn([this, t = std::forward<Fn>(task)](IO& io) mutable noexcept {
-            t(io);
+            (void)t(io);
             this->OnTaskDone();
         });
         if (res.has_value()) {
@@ -415,13 +407,12 @@ struct TaskGroup<void> {
     }
 
     // Suspends calling fiber until all spawned children have finished.
-    [[nodiscard]] Result<void> Wait() noexcept {
+    void Wait() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "TaskGroup::Wait called from a foreign thread";
         TINYIO_CHECK(io_.RunningFiber() != nullptr) << "TaskGroup::Wait called outside a fiber";
         if (active_tasks_ > 0) {
             io_.ParkOn(waiters_, detail::fiber::WaitKind::task_group);
         }
-        return {};
     }
 
     ~TaskGroup() {
@@ -469,7 +460,7 @@ TaskGroup(IO&) -> TaskGroup<void>;
 /// (void)group.Spawn([](tinyio::IO&) noexcept -> tinyio::Result<int> {
 ///     return 100;
 /// });
-/// (void)group.Wait();
+/// group.Wait();
 ///
 /// for (const auto& res : group.Results()) {
 ///     if (res && res->has_value()) {
@@ -493,7 +484,9 @@ struct TaskGroup {
     // If the runtime cannot allocate a fiber, the slot is pre-populated with the
     // error and the error is also returned (for early-abort if desired).
     template <class Fn>
-        requires std::constructible_from<std::move_only_function<Result<T>(IO&) noexcept>, Fn>
+        requires std::move_constructible<std::decay_t<Fn>> &&
+                 std::constructible_from<std::decay_t<Fn>, Fn> &&
+                 std::is_nothrow_invocable_r_v<Result<T>, std::decay_t<Fn>&, IO&>
     Result<void> Spawn(Fn&& task) noexcept {
         TINYIO_CHECK(next_ < results_.size())
             << "TaskGroup: more spawns than capacity (" << results_.size() << ")";
@@ -508,7 +501,7 @@ struct TaskGroup {
     }
 
     // Suspends the calling fiber until all spawned children have finished.
-    [[nodiscard]] Result<void> Wait() noexcept { return tg_.Wait(); }
+    void Wait() noexcept { tg_.Wait(); }
 
     // Returns all result slots. Check each entry: nullopt = never spawned,
     // has_value() = task succeeded, !has_value() = task returned an error.

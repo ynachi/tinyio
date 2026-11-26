@@ -192,9 +192,9 @@ opts.buffer_pools = {{.slot_size = 4096, .slots = 256}};
 IO io(0, opts);
 
 // Inside a fiber
-TRY(buf, io.TakeFixedBuffer(4096));           // non-blocking, EAGAIN when that class is empty
-TRY_VOID(io.AcquireFixedBuffer(4096));        // parks the fiber instead
-TRY_VOID(io.ReadFixed(fd, buf, buf.Size()));  // count discarded here
+TRY(buf, io.TakeFixedBuffer(4096));  // non-blocking, EAGAIN when that class is empty
+TRY_VOID(io.AcquireFixedBuffer(4096));  // parks the fiber instead
+TRY_VOID(io.ReadFixed(fd, buf, 0));     // count discarded here
 // the slot goes back to its pool when the lease is destroyed
 ```
 

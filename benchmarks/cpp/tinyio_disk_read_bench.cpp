@@ -250,7 +250,7 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
                 }
             });
         }
-        (void)group.Wait();
+        group.Wait();
     });
     io.RunUntilDone();
 }

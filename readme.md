@@ -244,8 +244,10 @@ Result<void>      io.Connect(const UniqueFd&, const SocketAddress&)
 Result<uint32_t>  io.Poll(const UniqueFd&, unsigned poll_mask)
 
 // Fixed (registered) buffers — faster I/O path
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, size_t len, off_t offset = -1)
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, size_t len, off_t offset = -1)
+Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedRegion, off_t file_offset = -1)
+Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, off_t file_offset = -1)
+Result<uint32_t>  io.WriteFixed(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1)
+Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1)
 
 // Timers
 Result<void>      io.SleepForNs(std::chrono::nanoseconds)
@@ -314,7 +316,7 @@ IO io(0, opts);
 // Inside a fiber
 TRY(buf, io.TakeFixedBuffer(4096));        // non-blocking; EAGAIN when that class is empty
 TRY_VOID(io.AcquireFixedBuffer(4096));     // parks the fiber instead
-TRY_VOID(io.ReadFixed(fd, buf, buf.Size()));  // count discarded here
+TRY_VOID(io.ReadFixed(fd, buf, 0));        // count discarded here
 // buf returns to its pool automatically on destruction
 ```
 
@@ -332,13 +334,13 @@ destructor asserts that no tasks are still active, so children cannot outlive th
 tinyio::TaskGroup group(io);
 (void)group.Spawn([](IO& fio) noexcept { (void)fio; /* Task 1 */ });
 (void)group.Spawn([](IO& fio) noexcept { (void)fio; /* Task 2 */ });
-TRY_VOID(group.Wait());   // suspends until all tasks finish
+group.Wait();   // suspends until all tasks finish
 
 // 2. Collecting results — capacity is fixed at construction
 tinyio::TaskGroup<int> results(io, 2);
 (void)results.Spawn([](IO& fio) noexcept -> Result<int> { (void)fio; return 42; });
 (void)results.Spawn([](IO& fio) noexcept -> Result<int> { (void)fio; return 100; });
-TRY_VOID(results.Wait());
+results.Wait();
 // results.Results() -> std::vector<std::optional<Result<int>>>
 //   nullopt = slot never spawned
 //   engaged = check the inner Result<T>: the task's value, its error,

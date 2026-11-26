@@ -4,12 +4,15 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <concepts>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
 #include <optional>
 #include <set>
 #include <system_error>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -60,8 +63,8 @@ TEST(FixedBufferPoolTest, ConstructorRejectsBadSlotGeometry) {
 TEST(FixedBufferPoolTest, GeometryIsTwoMiBAligned) {
     FixedBufferPool pool(4096, 8);
 
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(pool.Base()) % FixedBufferPool::kHugePageSize, 0u);
-    EXPECT_EQ(pool.AllocatedBytes() % FixedBufferPool::kHugePageSize, 0u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(pool.Base()) % FixedBufferPool::k_huge_page_size, 0u);
+    EXPECT_EQ(pool.AllocatedBytes() % FixedBufferPool::k_huge_page_size, 0u);
     EXPECT_GE(pool.AllocatedBytes(), pool.TotalBytes());
     EXPECT_EQ(pool.TotalBytes(), 4096u * 8u);
     EXPECT_EQ(pool.SlotSize(), 4096u);
@@ -82,8 +85,8 @@ TEST(FixedBufferPoolTest, SlotMathTwoRegions) {
 
     EXPECT_EQ(table.size(), 2u);
     EXPECT_EQ(base_idx, 0);
-    EXPECT_EQ(table[0].iov_len, FixedBufferPool::kOneGiB);
-    EXPECT_EQ(table[1].iov_len, pool.TotalBytes() - FixedBufferPool::kOneGiB);
+    EXPECT_EQ(table[0].iov_len, FixedBufferPool::k_one_gib);
+    EXPECT_EQ(table[1].iov_len, pool.TotalBytes() - FixedBufferPool::k_one_gib);
 
     // Branchless region math: region 0 holds slots [0, 1023], region 1 the
     // remaining 513.
@@ -107,21 +110,21 @@ TEST(FixedBufferPoolTest, ThreeRegionAppendAndBoundaryIndexes) {
 
     EXPECT_EQ(first, 2u);
     ASSERT_EQ(table.size(), 5u);
-    EXPECT_EQ(table[2].iov_len, FixedBufferPool::kOneGiB);
-    EXPECT_EQ(table[3].iov_len, FixedBufferPool::kOneGiB);
-    EXPECT_EQ(table[4].iov_len, pool.TotalBytes() - 2 * FixedBufferPool::kOneGiB);
+    EXPECT_EQ(table[2].iov_len, FixedBufferPool::k_one_gib);
+    EXPECT_EQ(table[3].iov_len, FixedBufferPool::k_one_gib);
+    EXPECT_EQ(table[4].iov_len, pool.TotalBytes() - 2 * FixedBufferPool::k_one_gib);
 
     // Chunk-boundary bytes resolve to the right table index.
     EXPECT_EQ(pool.RegistrationIndex(pool.Base()), 2u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + FixedBufferPool::kOneGiB - 1), 2u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + FixedBufferPool::kOneGiB), 3u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + 2 * FixedBufferPool::kOneGiB), 4u);
+    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + FixedBufferPool::k_one_gib - 1), 2u);
+    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + FixedBufferPool::k_one_gib), 3u);
+    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + 2 * FixedBufferPool::k_one_gib), 4u);
     EXPECT_EQ(pool.RegistrationIndex(pool.Base() + pool.TotalBytes() - 1), 4u);
 
     // No slot may straddle a 1 GiB registration boundary: the slot size
     // (64 KiB = 2^16) evenly divides 1 GiB (2^30), so every chunk boundary
     // falls exactly on a slot boundary.
-    static_assert((FixedBufferPool::kOneGiB % 65536) == 0);
+    static_assert((FixedBufferPool::k_one_gib % 65536) == 0);
     for (const uint32_t ord : {0u, 16383u, 16384u, 32767u, 32768u, 40959u}) {
         const size_t off = size_t{ord} * 65536;
         EXPECT_EQ(off >> 30U, (off + 65535) >> 30U)
@@ -319,7 +322,7 @@ TEST(FixedBufferPoolDeathTest, ReadFixedOnAnUnregisteredPoolTerminates) {
     auto buf = foreign.Take();
     ASSERT_TRUE(buf.has_value());
 
-    EXPECT_DEATH((void)io.ReadFixed(UniqueFd{}, *buf, 16, 0), "not registered with this runtime");
+    EXPECT_DEATH((void)io.ReadFixed(UniqueFd{}, *buf, 0), "not registered with this runtime");
 }
 
 // ---------------------------------------------------------------------------
@@ -659,6 +662,47 @@ TEST(FixedRegionDeathTest, EmptySliceTerminates) {
     EXPECT_DEATH((void)buf->Slice(0, 0), "outside slot");
 }
 
+template <typename T>
+concept CanReadFixed =
+    requires(IO& rt, const UniqueFd& fd, T&& buf) { rt.ReadFixed(fd, std::forward<T>(buf)); };
+template <typename T>
+concept CanWriteFixed =
+    requires(IO& rt, const UniqueFd& fd, T&& buf) { rt.WriteFixed(fd, std::forward<T>(buf)); };
+
+static_assert(CanReadFixed<FixedBuffer&>);
+static_assert(CanReadFixed<FixedRegion>);
+static_assert(!CanReadFixed<const FixedBuffer&>);
+static_assert(!CanReadFixed<ConstFixedRegion>);
+
+static_assert(CanWriteFixed<FixedBuffer&>);
+static_assert(CanWriteFixed<const FixedBuffer&>);
+static_assert(CanWriteFixed<FixedRegion>);
+static_assert(CanWriteFixed<ConstFixedRegion>);
+
+// The removed (fd, buf, len) shape must not compile: an unsigned third
+// argument would silently become the file offset. Offsets (off_t, or a
+// literal 0 / -1) still select the real overloads.
+template <typename B, typename Off>
+concept CanReadFixedAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
+    rt.ReadFixed(fd, std::forward<B>(buf), off);
+};
+template <typename B, typename Off>
+concept CanWriteFixedAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
+    rt.WriteFixed(fd, std::forward<B>(buf), off);
+};
+
+static_assert(!CanReadFixedAt<FixedBuffer&, size_t>);
+static_assert(!CanReadFixedAt<FixedBuffer&, uint32_t>);
+static_assert(CanReadFixedAt<FixedBuffer&, off_t>);
+static_assert(CanReadFixedAt<FixedBuffer&, int>);
+static_assert(CanReadFixedAt<FixedRegion, off_t>);
+
+static_assert(!CanWriteFixedAt<const FixedBuffer&, size_t>);
+static_assert(!CanWriteFixedAt<FixedBuffer&, size_t>);
+static_assert(CanWriteFixedAt<const FixedBuffer&, off_t>);
+static_assert(CanWriteFixedAt<const FixedBuffer&, int>);
+static_assert(CanWriteFixedAt<ConstFixedRegion, off_t>);
+
 // A region writes and reads back through the ring, at a file offset that is
 // not the start of the slot.
 TEST(FixedRegionTest, RegionWriteAndReadBack) {
@@ -677,19 +721,55 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
         ASSERT_TRUE(buf.has_value());
         std::memset(buf->Ptr(), 'R', 4096);
 
-        // Write the first half of the slot at file offset 0.
-        auto written = fio.WriteFixed(fd, buf->Slice(0, 2048), 0);
+        // Write the first half of the slot at file offset 0 (testing unified
+        // trailing args: file_offset, timeout, rw_flags).
+        auto written = fio.WriteFixed(fd, buf->Slice(0, 2048), 0, std::chrono::nanoseconds{}, 0);
         ASSERT_TRUE(written.has_value());
         EXPECT_EQ(*written, 2048u);
 
-        // Read it back into the second half of another slot.
+        // Read it back directly into a prvalue slice of the second half.
         auto reader = fio.TakeFixedBuffer(4096);
         ASSERT_TRUE(reader.has_value());
-        auto region = reader->Slice(2048, 2048);
-        auto read = fio.ReadFixed(fd, region, 0);
+        auto read = fio.ReadFixed(fd, reader->Slice(2048, 2048), 0);
         ASSERT_TRUE(read.has_value());
         EXPECT_EQ(*read, 2048u);
         EXPECT_EQ(std::memcmp(reader->Ptr() + 2048, "RRRR", 4), 0);
+
+        (void)fio.Close(std::move(fd));
+        (void)fio.Remove(path);
+    });
+    io.RunUntilDone();
+}
+
+TEST(FixedRegionTest, ConstFixedBufferSlicingAndWriteFixed) {
+    IoOptions opts;
+    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
+    IO io{0, opts};
+
+    (void)io.Spawn([](IO& fio) noexcept {
+        const auto path = std::filesystem::temp_directory_path() / "tinyio_const_region_test.bin";
+        auto fd_res = fio.Open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        ASSERT_TRUE(fd_res.has_value());
+        UniqueFd fd = std::move(*fd_res);
+
+        auto buf = fio.TakeFixedBuffer(4096);
+        ASSERT_TRUE(buf.has_value());
+        std::memset(buf->Ptr(), 'C', 4096);
+
+        const FixedBuffer& cbuf = *buf;
+        static_assert(std::is_same_v<decltype(cbuf.First(4)), std::span<const std::byte>>);
+        static_assert(std::is_same_v<decltype(cbuf.Subspan(4, 4)), std::span<const std::byte>>);
+        static_assert(std::is_same_v<decltype(cbuf.Slice(0, 1024)), ConstFixedRegion>);
+        EXPECT_EQ(cbuf.First(4).size(), 4u);
+        EXPECT_EQ(cbuf.Subspan(4, 8).size(), 8u);
+
+        auto w1 = fio.WriteFixed(fd, cbuf.Slice(0, 1024), 0);
+        ASSERT_TRUE(w1.has_value());
+        EXPECT_EQ(*w1, 1024u);
+
+        auto w2 = fio.WriteFixed(fd, cbuf, 1024);
+        ASSERT_TRUE(w2.has_value());
+        EXPECT_EQ(*w2, 4096u);
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(path);

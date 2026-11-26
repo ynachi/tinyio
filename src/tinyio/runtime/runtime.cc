@@ -55,7 +55,7 @@ IO::IO(const uint32_t id, const IoOptions& opts)
             ring_.ring_fd = -1;
         }
         const auto err = res.error();
-        throw std::system_error(err.code,
+        throw std::system_error(err.ErrorCode(),
                                 std::format("tinyio::IO init failed in {}", err.Context()));
     }
 }

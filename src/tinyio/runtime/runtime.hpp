@@ -1,5 +1,7 @@
 #pragma once
 
+#include <sys/socket.h>
+
 #include <algorithm>
 #include <atomic>
 #include <cassert>
@@ -30,6 +32,8 @@
 
 namespace tinyio {
 
+struct SocketAddress;
+
 namespace detail {
 template <typename T>
 class MpscQueue;
@@ -49,7 +53,7 @@ inline constexpr unsigned k_uring_base_flags =
     IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED;
 
 /// The largest length io_uring accepts for a single read or write.
-inline constexpr size_t MAX_RW_LEN = 0x7ffff000;
+inline constexpr size_t k_max_rw_len = 0x7ffff000;
 
 /// Default io accept flags
 inline constexpr int k_default_accept_flags = SOCK_NONBLOCK | SOCK_CLOEXEC;
@@ -288,81 +292,51 @@ public:
     // time. Timeouts are honored with up to TimerWheel::k_tick_ns (64ms) of
     // slack. Arming one costs a vector push; the kernel is only involved (one
     // ASYNC_CANCEL) when a timeout actually fires.
-    /// Write up to @p len bytes from @p buf (a registered fixed buffer) to @p fd
-    /// starting at @p offset.
+    /// Write a registered region to @p fd starting at @p file_offset.
     ///
-    /// Uses io_uring's WRITE_FIXED operation, which avoids the kernel copy into
-    /// a pinned buffer because @p buf is already registered with the ring.
-    /// Pass @p offset = -1 to use the file's current position.
-    ///
-    /// The transfer covers [buffer_offset, buffer_offset + len) of the slot.
-    /// A @p buffer_offset outside the slot or a zero @p len is an EINVAL; a
-    /// @p len past the end of the slot is clamped to what is left of it.
-    ///
-    /// @return Number of bytes written, or an error code.
-    ///
-    /// @code
-    /// TRY(buf, fio.TakeFixedBuffer(4096));
-    /// std::memcpy(buf.Ptr(), data.data(), data.size());
-    /// TRY(n, fio.WriteFixed(fd, buf, data.size(), file_offset));
-    /// @endcode
-    ///
+    /// Pass @p file_offset = -1 to use the file's current position.
     /// @p rw_flags are the pwritev2 flags (RWF_DSYNC and friends); they ride
     /// in the SQE's rw_flags field.
-    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, const FixedBuffer& buf,
-                                              size_t len, off_t file_offset = -1,
-                                              size_t buffer_offset = 0,
-                                              std::chrono::nanoseconds timeout = {},
-                                              int rw_flags = 0) noexcept;
-
-    /// Write a registered region to @p fd.
-    ///
-    /// The region carries its own address, length and registration index, so
-    /// there is no offset/length pair to mix up.
     ///
     /// @code
     /// TRY(buf, fio.TakeFixedBuffer(65536));
-    /// TRY(n, fio.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
+    /// TRY(n, fio.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, {}, RWF_DSYNC));
     /// @endcode
-    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, const FixedRegion& region,
-                                              off_t file_offset = -1, int rw_flags = 0,
-                                              std::chrono::nanoseconds timeout = {}) noexcept;
+    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, ConstFixedRegion region,
+                                              off_t file_offset = -1,
+                                              std::chrono::nanoseconds timeout = {},
+                                              int rw_flags = 0) noexcept;
 
-    /// Write the whole contents of @p buf to @p fd at its current position.
-    /// Equivalent to WriteFixed(fd, buf, buf.Size(), -1, 0).
-    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, const FixedBuffer& buf) noexcept;
-    /// Read up to @p len bytes from @p fd into @p buf (a registered fixed buffer)
-    /// starting at @p offset.
+    /// Write the whole contents of @p buf to @p fd starting at @p file_offset.
+    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, const FixedBuffer& buf,
+                                              off_t file_offset = -1,
+                                              std::chrono::nanoseconds timeout = {},
+                                              int rw_flags = 0) noexcept;
+
+    /// Read from @p fd starting at @p file_offset into a registered region.
     ///
-    /// Uses io_uring's READ_FIXED operation.
     /// Pass @p file_offset = -1 to use the file's current position.
-    ///
-    /// Same range contract as WriteFixed().
-    ///
-    /// @return Number of bytes read, or an error code.
-    ///
-    /// @code
-    /// TRY(buf, fio.TakeFixedBuffer(4096));
-    /// TRY(n, fio.ReadFixed(fd, buf, buf.Size(), 0));
-    /// std::string_view content{reinterpret_cast<const char*>(buf.Ptr()),
-    ///                          static_cast<size_t>(n)};
-    /// @endcode
-    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedBuffer& buf, size_t len,
-                                             off_t file_offset = -1, size_t buffer_offset = 0,
-                                             std::chrono::nanoseconds timeout = {}) noexcept;
-
-    /// Read into a registered region.
-    ///
-    /// The region carries its own address, length and registration index, so
-    /// there is no offset/length pair to mix up. The region is not const: the
-    /// kernel writes into it.
-    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedRegion& region,
+    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedRegion region,
                                              off_t file_offset = -1,
                                              std::chrono::nanoseconds timeout = {}) noexcept;
 
-    /// Read up to buf.Size() bytes from @p fd into @p buf at its current position.
-    /// Equivalent to ReadFixed(fd, buf, buf.Size(), -1, 0).
-    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedBuffer& buf) noexcept;
+    /// Read up to @p buf.Size() bytes from @p fd into @p buf starting at @p file_offset.
+    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedBuffer& buf,
+                                             off_t file_offset = -1,
+                                             std::chrono::nanoseconds timeout = {}) noexcept;
+
+    /// Rejects calls written for the removed (fd, buf, len) shape: an unsigned
+    /// length there would otherwise bind to @p file_offset and silently read
+    /// the whole slot at the wrong offset. Pass an off_t offset, or
+    /// buf.Slice(0, len) for a partial transfer. A literal 0 or -1 is an int
+    /// and still selects the off_t overload.
+    template <std::unsigned_integral U>
+    Result<uint32_t> ReadFixed(const UniqueFd&, FixedBuffer&, U,
+                               std::chrono::nanoseconds = {}) = delete;
+    /// Same guard for the whole-buffer WriteFixed().
+    template <std::unsigned_integral U>
+    Result<uint32_t> WriteFixed(const UniqueFd&, const FixedBuffer&, U,
+                                std::chrono::nanoseconds = {}, int = 0) = delete;
 
     /// Read up to buf.size() bytes from @p fd into the caller-provided span @p buf.
     ///
@@ -489,6 +463,39 @@ public:
     /// Note: @p addr must outlive this function call.
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr,
                                        std::chrono::nanoseconds timeout = {}) noexcept;
+
+    // Socket ops follow the same trailing order as the file ops: timeout,
+    // then flags. @p flags are the recv(2)/send(2) MSG_* flags.
+
+    /// Receive up to @p buf.size() bytes from a connected socket @p fd.
+    ///
+    /// Wraps recv(2) via io_uring's RECV operation.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+                                        std::chrono::nanoseconds timeout = {},
+                                        int flags = 0) noexcept;
+
+    /// Receive exactly @p buf.size() bytes from socket @p fd, retrying on short
+    /// reads. @p timeout bounds the whole call, not each receive. Rejects
+    /// MSG_PEEK with EINVAL; fails with EIO if the peer closes early.
+    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
+                                         std::chrono::nanoseconds timeout = {},
+                                         int flags = 0) noexcept;
+
+    /// Send up to @p buf.size() bytes on a connected socket @p fd.
+    ///
+    /// Wraps send(2) via io_uring's SEND operation. MSG_NOSIGNAL is always
+    /// added to @p flags, so a write to a closed peer returns EPIPE instead of
+    /// raising SIGPIPE, whatever else the caller passes.
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+                                        std::chrono::nanoseconds timeout = {},
+                                        int flags = 0) noexcept;
+
+    /// Send all @p buf.size() bytes on socket @p fd, retrying on short writes.
+    /// @p timeout bounds the whole call. MSG_NOSIGNAL is always added, as in
+    /// Send().
+    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
+                                       std::chrono::nanoseconds timeout = {},
+                                       int flags = 0) noexcept;
 
     /// Allocate or deallocate disk space for @p fd in the range [@p offset, @p offset + @p
     /// len).
@@ -775,23 +782,16 @@ private:
     /// Initializes the io_uring instance and validates required opcodes.
     [[nodiscard]] Result<void> Initialize() noexcept;
 
-    /// Checks that @p buf is a slot of one of this runtime's pools (aborts if
-    /// not) and returns the transfer length for [buffer_offset, buffer_offset +
-    /// len), clamped to the slot; EINVAL for an offset outside it or a zero
-    /// length.
-    [[nodiscard]] Result<unsigned int> FixedRange(const FixedBuffer& buf, size_t len,
-                                                  size_t buffer_offset,
-                                                  const char* op_name) const noexcept;
-
     /// The pool whose slots are @p slot_size bytes, or nullptr when the
     /// runtime has no class of that size.
-    [[nodiscard]] FixedBufferPool* FindPool(size_t slot_size) noexcept;
-    [[nodiscard]] const FixedBufferPool* FindPool(size_t slot_size) const noexcept;
+    [[nodiscard]] FixedBufferPool* FindPool(size_t slot_size) const noexcept;
+    [[nodiscard]] Result<FixedBufferPool*> RequirePool(size_t slot_size,
+                                                       const char* op_name) noexcept;
 
     /// Checks that @p region names a slot of one of this runtime's pools
     /// (aborts if not) and returns the transfer length; EINVAL for an empty
     /// region.
-    [[nodiscard]] Result<unsigned int> FixedRegionRange(const FixedRegion& region,
+    [[nodiscard]] Result<unsigned int> FixedRegionRange(ConstFixedRegion region,
                                                         const char* op_name) const noexcept;
 
     /// True when @p pool is one of this runtime's pools.

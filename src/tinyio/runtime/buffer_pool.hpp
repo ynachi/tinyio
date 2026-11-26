@@ -8,8 +8,6 @@
 #include <utility>
 #include <vector>
 
-#include <liburing.h>
-
 #include "tinyio/check.hpp"
 #include "tinyio/detail/fiber.hpp"
 #include "tinyio/error.hpp"
@@ -27,11 +25,25 @@ struct BufferPoolConfig {
 class FixedBufferPool;
 
 // ============================================================================
-// FixedRegion: a bounds-checked sub-slice of a registered FixedBuffer
+// ConstFixedRegion / FixedRegion: bounds-checked sub-slices of a FixedBuffer
 // ============================================================================
-// Eliminates the error-prone 5-argument WriteFixed(fd, buf, len, file_off, buf_off)
-// positional integer mix-up by binding [buffer_offset, buffer_offset + len)
-// directly to the buffer via buf.Slice(offset, len).
+// Eliminates positional offset/length mix-ups by binding [off, off + n)
+// directly to the buffer via buf.Slice(off, n). ConstFixedRegion is produced
+// by const FixedBuffers (valid for WriteFixed); FixedRegion is produced by
+// mutable FixedBuffers (valid for both ReadFixed and WriteFixed).
+struct ConstFixedRegion {
+    const FixedBufferPool* pool = nullptr;
+    const std::byte* data = nullptr;
+    size_t size = 0;
+    uint16_t buf_index = 0;
+
+    [[nodiscard]] const std::byte* Ptr() const noexcept { return data; }
+    [[nodiscard]] size_t Size() const noexcept { return size; }
+    [[nodiscard]] uint16_t Index() const noexcept { return buf_index; }
+    [[nodiscard]] const FixedBufferPool* Pool() const noexcept { return pool; }
+    [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data, size}; }
+};
+
 struct FixedRegion {
     const FixedBufferPool* pool = nullptr;
     std::byte* data = nullptr;
@@ -45,6 +57,11 @@ struct FixedRegion {
     [[nodiscard]] const FixedBufferPool* Pool() const noexcept { return pool; }
     [[nodiscard]] std::span<std::byte> Data() noexcept { return {data, size}; }
     [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data, size}; }
+
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    [[nodiscard]] operator ConstFixedRegion() const noexcept {
+        return {.pool = pool, .data = data, .size = size, .buf_index = buf_index};
+    }
 };
 
 // ============================================================================
@@ -97,44 +114,43 @@ public:
     [[nodiscard]] size_t Size() const noexcept { return size_; }
 
     /// @brief The first n bytes of the slot. Same contract as std::span::first.
-    [[nodiscard]] std::span<std::byte> First(const size_t n) noexcept {
-        TINYIO_CHECK(n <= size_) << "FixedBuffer::first: n=" << n << " exceeds slot size " << size_;
-        return Data().first(n);
-    }
-
-    /// @brief The first n bytes of the slot. Same contract as std::span::first.
-    [[nodiscard]] std::span<const std::byte> First(const size_t n) const noexcept {
-        TINYIO_CHECK(n <= size_) << "FixedBuffer::first: n=" << n << " exceeds slot size " << size_;
-        return Data().first(n);
+    template <typename Self>
+    [[nodiscard]] auto First(this Self&& self, const size_t n) noexcept {
+        TINYIO_CHECK(n <= self.size_)
+            << "FixedBuffer::first: n=" << n << " exceeds slot size " << self.size_;
+        return self.Data().first(n);
     }
 
     /// @brief The sub-range [off, off+n) of the slot. Same contract as std::span::subspan.
-    [[nodiscard]] std::span<std::byte> Subspan(const size_t off, const size_t n) noexcept {
-        TINYIO_CHECK(off <= size_ && n <= size_ - off)
+    template <typename Self>
+    [[nodiscard]] auto Subspan(this Self&& self, const size_t off, const size_t n) noexcept {
+        TINYIO_CHECK(off <= self.size_ && n <= self.size_ - off)
             << "FixedBuffer::subspan: [" << off << ", " << off << "+" << n << ") outside slot of "
-            << size_;
-        return Data().subspan(off, n);
+            << self.size_;
+        return self.Data().subspan(off, n);
     }
 
-    /// @brief The sub-range [off, off+n) of the slot. Same contract as std::span::subspan.
-    [[nodiscard]] std::span<const std::byte> Subspan(const size_t off,
-                                                     const size_t n) const noexcept {
-        TINYIO_CHECK(off <= size_ && n <= size_ - off)
-            << "FixedBuffer::subspan: [" << off << ", " << off << "+" << n << ") outside slot of "
-            << size_;
-        return Data().subspan(off, n);
-    }
-
-    /// @brief Create a registered sub-slice [off, off+n) for ReadFixed / WriteFixed.
+    /// @brief Create a mutable registered sub-slice [off, off+n) for ReadFixed / WriteFixed.
     /// @code
-    ///   TRY(n, io.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
+    ///   TRY(n, io.ReadFixed(fd, buf.Slice(4096, 8192), file_offset));
     /// @endcode
-    [[nodiscard]] FixedRegion Slice(const size_t off, const size_t n) const noexcept {
-        TINYIO_CHECK(pool_ != nullptr) << "FixedBuffer::slice on an empty lease";
-        TINYIO_CHECK(off <= size_ && n > 0 && n <= size_ - off)
-            << "FixedBuffer::slice: [" << off << ", " << off << "+" << n << ") outside slot of "
-            << size_;
+    [[nodiscard]] FixedRegion Slice(const size_t off, const size_t n) noexcept {
+        ValidateSlice(off, n);
         return FixedRegion{
+            .pool = pool_,
+            .data = data_ + off,
+            .size = n,
+            .buf_index = Index(),
+        };
+    }
+
+    /// @brief Create a read-only registered sub-slice [off, off+n) for WriteFixed.
+    /// @code
+    ///   TRY(n, io.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, {}, RWF_DSYNC));
+    /// @endcode
+    [[nodiscard]] ConstFixedRegion Slice(const size_t off, const size_t n) const noexcept {
+        ValidateSlice(off, n);
+        return ConstFixedRegion{
             .pool = pool_,
             .data = data_ + off,
             .size = n,
@@ -146,18 +162,12 @@ public:
     [[nodiscard]] explicit operator std::span<std::byte>() noexcept { return Data(); }
     [[nodiscard]] explicit operator std::span<const std::byte>() const noexcept { return Data(); }
 
-    /// @brief Conversion to FixedRegion covering the full slot.
+    /// @brief Explicit conversions to a full-slot region.
     ///
-    /// Explicit on purpose: an implicit conversion would make the two
-    /// WriteFixed overloads ambiguous for a call that fits both, because
-    /// `int -> rw_flags` is an exact match while `int -> off_t` is a
-    /// conversion, and overload resolution needs one candidate to be no worse
-    /// in *every* argument.
-    ///
-    /// @code
-    ///   FixedRegion whole = buf;          // direct initialization
-    /// @endcode
-    [[nodiscard]] explicit operator FixedRegion() const noexcept { return Slice(0, size_); }
+    /// Explicit so whole-buffer and region overloads of ReadFixed / WriteFixed
+    /// remain unambiguous.
+    [[nodiscard]] explicit operator FixedRegion() noexcept { return Slice(0, size_); }
+    [[nodiscard]] explicit operator ConstFixedRegion() const noexcept { return Slice(0, size_); }
 
     /// @brief The slot's ordinal within its pool, in [0, Capacity()).
     [[nodiscard]] uint32_t Ordinal() const noexcept { return ordinal_; }
@@ -170,6 +180,13 @@ public:
 
 private:
     friend class FixedBufferPool;
+
+    void ValidateSlice(const size_t off, const size_t n) const noexcept {
+        TINYIO_CHECK(pool_ != nullptr) << "FixedBuffer::slice on an empty lease";
+        TINYIO_CHECK(off <= size_ && n > 0 && n <= size_ - off)
+            << "FixedBuffer::slice: [" << off << ", " << off << "+" << n << ") outside slot of "
+            << size_;
+    }
 
     FixedBuffer(FixedBufferPool* pool, std::byte* data, size_t size, uint32_t ordinal) noexcept
         : pool_(pool), data_(data), size_(size), ordinal_(ordinal) {}
@@ -185,9 +202,9 @@ private:
 // ============================================================================
 class FixedBufferPool {
 public:
-    static constexpr size_t kOneGiB = 1ULL << 30U;               // 1,073,741,824 bytes
-    static constexpr size_t kHugePageSize = 2ULL * 1024 * 1024;  // 2 MiB THP alignment
-    static constexpr size_t kPageSize = 4096;                    // 4 KiB page size
+    static constexpr size_t k_one_gib = 1ULL << 30U;                // 1,073,741,824 bytes
+    static constexpr size_t k_huge_page_size = 2ULL * 1024 * 1024;  // 2 MiB THP alignment
+    static constexpr size_t k_page_size = 4096;                     // 4 KiB page size
 
     FixedBufferPool(size_t slot_size, uint32_t slots);
     ~FixedBufferPool() noexcept;

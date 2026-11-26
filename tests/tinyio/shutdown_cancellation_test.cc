@@ -233,7 +233,7 @@ TEST(AbandonedParkTest, StopAbortsInsteadOfHanging) {
         {
             IO io(0, IoOptions{});
             Latch never(io, 1);
-            (void)io.Spawn([&](IO&) noexcept { (void)never.Wait(); });
+            (void)io.Spawn([&](IO&) noexcept { never.Wait(); });
             (void)io.Spawn([](IO& rt) noexcept {
                 (void)rt.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
             });
@@ -248,7 +248,7 @@ TEST(AbandonedParkTest, RunUntilDoneAbortsInsteadOfHanging) {
         {
             IO io(0, IoOptions{});
             Latch never(io, 1);
-            (void)io.Spawn([&](IO&) noexcept { (void)never.Wait(); });
+            (void)io.Spawn([&](IO&) noexcept { never.Wait(); });
             ShutdownWatchdog watchdog;
             io.RunUntilDone();
         },
@@ -267,11 +267,11 @@ TEST(ShutdownCancellationTest, AbortNamesTheStuckPrimitive) {
             Mutex mu(io);
             // The holder takes the mutex and never gives it back.
             (void)io.Spawn([&](IO& rt) noexcept {
-                (void)mu.Lock();
+                mu.Lock();
                 (void)rt.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));
             });
             // The waiter parks on the mutex, and nobody will ever wake it.
-            (void)io.Spawn([&](IO&) noexcept { (void)mu.Lock(); });
+            (void)io.Spawn([&](IO&) noexcept { mu.Lock(); });
             RunAndStopAfter50ms(io);
         },
         ::testing::KilledBySignal(SIGABRT), "1 on Mutex \\(fiber [0-9]+\\)");
@@ -296,7 +296,7 @@ TEST(ShutdownCancellationTest, AbortNamesEveryStuckPrimitive) {
             (void)io.Spawn([&](IO& rt) noexcept {
                 auto buf = rt.TakeFixedBuffer(4096);
                 ASSERT_TRUE(buf.has_value());
-                (void)never.Wait();
+                never.Wait();
             });
             // Parks on the pool: the slot is never released.
             (void)io.Spawn([&](IO& rt) noexcept { (void)rt.AcquireFixedBuffer(4096); });
@@ -315,15 +315,14 @@ TEST(ShutdownCancellationTest, MutexHandoffDuringShutdownSucceeds) {
     bool waiter_locked = false;
 
     (void)io.Spawn([&](IO& rt) noexcept {
-        (void)mu.Lock();
+        mu.Lock();
         (void)rt.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
         mu.Unlock();
     });
     (void)io.Spawn([&](IO&) noexcept {
-        if (mu.Lock()) {
-            waiter_locked = true;
-            mu.Unlock();
-        }
+        mu.Lock();
+        waiter_locked = true;
+        mu.Unlock();
     });
 
     RunAndStopAfter50ms(io);
@@ -351,7 +350,7 @@ TEST(ShutdownCancellationTest, TaskGroupParentWokenByCancelledChildren) {
                 }
             });
         }
-        (void)group.Wait();
+        group.Wait();
         parent_done = true;
     });
 

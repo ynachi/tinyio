@@ -1,99 +1,52 @@
 #pragma once
+
 #include <unistd.h>
 
-#include "tinyio/error.hpp"
-#include "tinyio/net/net.hpp"
+#include <utility>
 
 namespace tinyio {
-class IO;  // forward declaration for typed back-pointer
 
 class UniqueFd {
-public:
-    using Closer = void (*)(int) noexcept;
-
-    static void DefaultCloser(const int fd) noexcept {
-        if (fd >= 0) {
-            ::close(fd);
-        }
-    }
-
 private:
     int fd_ = -1;
-    Closer closer_ = DefaultCloser;
 
 public:
     UniqueFd() noexcept = default;
 
-    explicit UniqueFd(const int fd, const Closer closer = DefaultCloser) noexcept
-        : fd_(fd), closer_(closer) {}
+    explicit UniqueFd(const int fd) noexcept : fd_(fd) {}
 
     UniqueFd(const UniqueFd&) = delete;
     UniqueFd& operator=(const UniqueFd&) = delete;
 
-    UniqueFd(UniqueFd&& other) noexcept
-        : fd_(std::exchange(other.fd_, -1)), closer_(std::exchange(other.closer_, DefaultCloser)) {}
+    UniqueFd(UniqueFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
 
     UniqueFd& operator=(UniqueFd&& other) noexcept {
         if (this != &other) {
             Reset();
             fd_ = std::exchange(other.fd_, -1);
-            closer_ = std::exchange(other.closer_, DefaultCloser);
         }
         return *this;
     }
 
-    ~UniqueFd() { Reset(); }
+    ~UniqueFd() noexcept { Reset(); }
 
     [[nodiscard]] int Get() const noexcept { return fd_; }
 
     [[nodiscard]] bool Valid() const noexcept { return fd_ >= 0; }
+    [[nodiscard]] explicit operator bool() const noexcept { return Valid(); }
 
-    void Reset(const int fd = -1, Closer closer = DefaultCloser) noexcept {
+    void Reset(const int fd = -1) noexcept {
         // Same fd: never close-and-rehold (that would store a closed fd
-        // and double-close it later); just install the closer.
+        // and double-close it later).
         if (fd_ == fd) {
-            closer_ = closer;
             return;
         }
-        if (fd_ >= 0 && closer_) {
-            closer_(fd_);
+        if (fd_ >= 0) {
+            ::close(fd_);
         }
         fd_ = fd;
-        closer_ = closer;
     }
 
-    int Release() noexcept {
-        closer_ = DefaultCloser;
-        return std::exchange(fd_, -1);
-    }
-
-    /// Single option
-    /// @code
-    /// io::UniqueFd sock{raw_fd};
-    /// if (auto r = sock.set_option(SockOpt::NoDelay{}); !r)
-    ///    return r;
-    /// @endcode
-    template <SocketOption Opt>
-    [[nodiscard]] Result<void> SetOption(const Opt& opt) const noexcept {
-        return opt.Apply(fd_);
-    }
-
-    /// Variadic — short-circuits on first error
-    /// @code
-    /// if (auto r = sock.set_options(
-    ///     SockOpt::ReuseAddr{},
-    ///     SockOpt::ReusePort{},
-    ///     SockOpt::NonBlocking{},
-    ///     SockOpt::RecvBuffer{256 * 1024},
-    ///     SockOpt::SendBuffer{256 * 1024}); !r)
-    /// return r;
-    /// @endcode
-    template <SocketOption... Opts>
-    [[nodiscard]] Result<void> SetOptions(Opts&&... opts) const noexcept {
-        Result<void> result;
-        static_cast<void>(
-            ((result = std::forward<Opts>(opts).Apply(fd_), result.has_value()) && ...));
-        return result;
-    }
+    int Release() noexcept { return std::exchange(fd_, -1); }
 };
 }  // namespace tinyio

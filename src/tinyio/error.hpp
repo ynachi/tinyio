@@ -15,19 +15,18 @@ namespace tinyio {
 // A deliberately small error value. `operation` is diagnostic context and
 // must have static storage duration; use a string literal.
 struct Error {
-    std::error_code code{};
+    int code = 0;
     const char* operation = "";
 
     /// Build an error from a positive errno value (POSIX category).
     [[nodiscard]] static Error FromErrno(const int value, const char* operation = "") noexcept {
-        return {.code = {value, std::generic_category()},
-                .operation = operation != nullptr ? operation : ""};
+        return {.code = value, .operation = operation != nullptr ? operation : ""};
     }
 
     /// Build an error from a std::errc value.
     [[nodiscard]] static Error FromErrc(const std::errc value,
                                         const char* operation = "") noexcept {
-        return {.code = std::make_error_code(value),
+        return {.code = static_cast<int>(value),
                 .operation = operation != nullptr ? operation : ""};
     }
 
@@ -44,26 +43,33 @@ struct Error {
     }
 
     /// True when this object carries a failure.
-    [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(code); }
+    [[nodiscard]] explicit operator bool() const noexcept { return code != 0; }
 
     /// The raw error value: the errno for FromErrno, the errc value for
     /// FromErrc.
-    [[nodiscard]] int Value() const noexcept { return code.value(); }
+    [[nodiscard]] int Value() const noexcept { return code; }
+
+    /// The error code in the generic (POSIX errno) category.
+    [[nodiscard]] std::error_code ErrorCode() const noexcept {
+        return {code, std::generic_category()};
+    }
 
     /// The system message for this error.
-    [[nodiscard]] std::string Message() const { return code.message(); }
+    [[nodiscard]] std::string Message() const { return std::generic_category().message(code); }
 
     /// The diagnostic context ("operation") this error was raised with.
     [[nodiscard]] std::string_view Context() const noexcept {
         return operation != nullptr ? operation : "";
     }
 
-    [[nodiscard]] bool operator==(const std::error_code& rhs) const noexcept { return code == rhs; }
+    [[nodiscard]] bool operator==(const std::error_code& rhs) const noexcept {
+        return ErrorCode() == rhs;
+    }
 
     // errc comparison without spelling make_error_code at every call site:
     // if (res.error() == std::errc::timed_out).
     [[nodiscard]] bool operator==(const std::errc e) const noexcept {
-        return code == std::make_error_code(e);
+        return code == static_cast<int>(e);
     }
 
     [[nodiscard]] bool operator==(const Error& rhs) const noexcept { return code == rhs.code; }

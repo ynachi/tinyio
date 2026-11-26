@@ -4,11 +4,15 @@
 #include <netinet/tcp.h>
 #include <unistd.h>
 
+#include <concepts>
 #include <cstdint>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 
 #include "tinyio/error.hpp"
+#include "tinyio/net/fd.hpp"
 
 namespace tinyio {
 template <typename Opt>
@@ -74,6 +78,34 @@ struct NonBlocking {
     }
 };
 }  // namespace sock_opt
+
+/// Single option
+/// @code
+/// tinyio::UniqueFd sock{raw_fd};
+/// if (auto r = tinyio::SetSocketOption(sock, tinyio::sock_opt::NoDelay{}); !r)
+///     return std::unexpected(r.error());
+/// @endcode
+template <SocketOption Opt>
+[[nodiscard]] Result<void> SetSocketOption(const UniqueFd& fd, const Opt& opt) noexcept {
+    return opt.Apply(fd.Get());
+}
+
+/// Variadic — short-circuits on first error
+/// @code
+/// if (auto r = tinyio::SetSocketOptions(
+///         sock, tinyio::sock_opt::ReuseAddr{}, tinyio::sock_opt::ReusePort{},
+///         tinyio::sock_opt::NonBlocking{}, tinyio::sock_opt::RecvBuffer{256 * 1024},
+///         tinyio::sock_opt::SendBuffer{256 * 1024});
+///     !r)
+///     return std::unexpected(r.error());
+/// @endcode
+template <SocketOption... Opts>
+[[nodiscard]] Result<void> SetSocketOptions(const UniqueFd& fd, Opts&&... opts) noexcept {
+    Result<void> result;
+    static_cast<void>(
+        ((result = std::forward<Opts>(opts).Apply(fd.Get()), result.has_value()) && ...));
+    return result;
+}
 ////////////////////////////////////////////////////////////////////////////////
 // SocketAddress - IPv4/IPv6 wrapper, data only
 ////////////////////////////////////////////////////////////////////////////////
@@ -117,7 +149,7 @@ struct SocketAddress {
     /// auto any = SocketAddress::V6(8080);         // Bind to all IPv6 interfaces
     /// auto local = SocketAddress::V6(8080, "::1"); // IPv6 localhost only
     /// @endcode
-    [[nodiscard]] static Result<SocketAddress> V6(uint16_t port, const char* ip = nullptr);
+    [[nodiscard]] static Result<SocketAddress> V6(std::uint16_t port, const char* ip = nullptr);
 
     /// @brief Returns the raw sockaddr pointer.
     [[nodiscard]] const sockaddr* Get() const { return reinterpret_cast<const sockaddr*>(&addr); }
@@ -129,7 +161,7 @@ struct SocketAddress {
     [[nodiscard]] std::optional<std::string> GetIp() const;
 
     /// @brief Retrieves the port number (host byte order).
-    [[nodiscard]] std::optional<uint16_t> GetPort() const;
+    [[nodiscard]] std::optional<std::uint16_t> GetPort() const;
 };
 
 /// @brief Synchronously resolves a hostname to an address (BLOCKING).
@@ -143,6 +175,6 @@ struct SocketAddress {
 /// @code
 ///   auto addr = ResolveIp("database.local", 5432);
 /// @endcode
-Result<SocketAddress> ResolveIp(std::string_view host, uint16_t port);
+Result<SocketAddress> ResolveIp(std::string_view host, std::uint16_t port);
 
 }  // namespace tinyio

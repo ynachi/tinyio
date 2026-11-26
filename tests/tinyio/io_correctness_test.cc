@@ -12,7 +12,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <format>
 #include <iterator>
+#include <sstream>
 #include <stop_token>
 #include <system_error>
 #include <thread>
@@ -20,8 +22,12 @@
 #include <gtest/gtest.h>
 
 #include "tinyio/detail/sanitizer_hooks.hpp"
+#include "tinyio/net/net.hpp"
 #include "tinyio/net/tcp_listener.hpp"
 #include "tinyio/runtime/runtime.hpp"
+
+static_assert(sizeof(tinyio::UniqueFd) == sizeof(int));
+static_assert(sizeof(tinyio::Error) == 16);
 
 using namespace tinyio;
 using namespace std::chrono_literals;
@@ -89,17 +95,30 @@ TEST(IOCorrectnessTest, FixedBufferWriteRead) {
         std::string_view test_data = "Fixed buffer data!";
         std::memcpy(fixed_buf.Ptr(), test_data.data(), test_data.size());
 
-        auto write_res = fio.WriteFixed(fd, fixed_buf, test_data.size(), 0);
+        auto write_res = fio.WriteFixed(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(write_res.has_value());
         EXPECT_EQ(*write_res, test_data.size());
 
         std::memset(fixed_buf.Ptr(), 0, test_data.size());
 
-        auto read_res = fio.ReadFixed(fd, fixed_buf, test_data.size(), 0);
+        auto read_res = fio.ReadFixed(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(read_res.has_value());
         EXPECT_EQ(*read_res, test_data.size());
         EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(fixed_buf.Ptr()), *read_res),
                   test_data);
+
+        // Whole-slot overloads read/write the full buffer.
+        std::memset(fixed_buf.Ptr(), 'W', fixed_buf.Size());
+        auto full_w = fio.WriteFixed(fd, fixed_buf, 0);
+        ASSERT_TRUE(full_w.has_value());
+        EXPECT_EQ(*full_w, fixed_buf.Size());
+
+        std::memset(fixed_buf.Ptr(), 0, fixed_buf.Size());
+        auto full_r = fio.ReadFixed(fd, fixed_buf, 0);
+        ASSERT_TRUE(full_r.has_value());
+        EXPECT_EQ(*full_r, fixed_buf.Size());
+        EXPECT_EQ(fixed_buf.Ptr()[0], std::byte{'W'});
+        EXPECT_EQ(fixed_buf.Ptr()[fixed_buf.Size() - 1], std::byte{'W'});
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path);
@@ -107,9 +126,7 @@ TEST(IOCorrectnessTest, FixedBufferWriteRead) {
     io.RunUntilDone();
 }
 
-// A range outside the slot is an EINVAL, not a wild pointer into the next
-// slot: the kernel resolves the buf_index against the registered table and
-// would happily write past the end of the buffer it was given.
+// Invalid offsets and zero-sized regions are rejected with EINVAL.
 TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
     IoOptions opts;
     opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
@@ -125,33 +142,29 @@ TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
         ASSERT_TRUE(buf_res.has_value());
         auto& fixed_buf = *buf_res;
 
-        // The buffer offset is past the end of the slot:
-        // ReadFixed(fd, buf, len, file_offset, buffer_offset).
-        auto read_res = fio.ReadFixed(fd, fixed_buf, 16, 0, 4096);
-        ASSERT_FALSE(read_res.has_value());
-        EXPECT_EQ(read_res.error().Value(), EINVAL);
+        // A zero-length region targeting a registered pool is rejected with EINVAL.
+        FixedRegion empty_region{
+            .pool = fixed_buf.Pool(),
+            .data = fixed_buf.Ptr(),
+            .size = 0,
+            .buf_index = fixed_buf.Index(),
+        };
+        auto zero_write = fio.WriteFixed(fd, empty_region, 0);
+        ASSERT_FALSE(zero_write.has_value());
+        EXPECT_EQ(zero_write.error().Value(), EINVAL);
 
-        // The length is zero.
-        auto write_res = fio.WriteFixed(fd, fixed_buf, 0, 0);
-        ASSERT_FALSE(write_res.has_value());
-        EXPECT_EQ(write_res.error().Value(), EINVAL);
+        auto zero_read = fio.ReadFixed(fd, empty_region, 0);
+        ASSERT_FALSE(zero_read.has_value());
+        EXPECT_EQ(zero_read.error().Value(), EINVAL);
 
-        // A length that runs past the end of the slot is clamped to what is
-        // left of it, so the transfer stays inside the registered buffer.
-        auto clamped = fio.WriteFixed(fd, fixed_buf, 8192, 0, 4090);
-        ASSERT_TRUE(clamped.has_value());
-        EXPECT_EQ(*clamped, 6u);
+        // Negative file_offset < -1 is rejected with EINVAL for both buffers and regions.
+        auto neg_buf_read = fio.ReadFixed(fd, fixed_buf, -2);
+        ASSERT_FALSE(neg_buf_read.has_value());
+        EXPECT_EQ(neg_buf_read.error().Value(), EINVAL);
 
-        // 2-argument convenience overload writes/reads the full slot, and
-        // 3-argument overload specifies length unambiguously.
-        auto three_arg = fio.WriteFixed(fd, fixed_buf, 16);
-        ASSERT_TRUE(three_arg.has_value());
-        EXPECT_EQ(*three_arg, 16u);
-
-        // Negative file_offset < -1 is rejected with EINVAL.
-        auto neg_off = fio.ReadFixed(fd, fixed_buf, 16, -2);
-        ASSERT_FALSE(neg_off.has_value());
-        EXPECT_EQ(neg_off.error().Value(), EINVAL);
+        auto neg_reg_write = fio.WriteFixed(fd, fixed_buf.Slice(0, 16), -2);
+        ASSERT_FALSE(neg_reg_write.has_value());
+        EXPECT_EQ(neg_reg_write.error().Value(), EINVAL);
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path);
@@ -429,4 +442,188 @@ TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
     (void)io.Spawn([&](IO&) noexcept { ran = true; });
     io.RunUntilDone();
     EXPECT_TRUE(ran);
+}
+
+TEST(IOCorrectnessTest, ErrorCompactAndInterop) {
+    Error ok;
+    EXPECT_FALSE(static_cast<bool>(ok));
+    EXPECT_EQ(ok.Value(), 0);
+    EXPECT_EQ(ok.Context(), "");
+
+    const Error e1 = Error::FromErrno(EINVAL, "open");
+    EXPECT_TRUE(static_cast<bool>(e1));
+    EXPECT_EQ(e1.Value(), EINVAL);
+    EXPECT_EQ(e1.Context(), "open");
+    EXPECT_EQ(e1, std::errc::invalid_argument);
+    EXPECT_EQ(e1, std::make_error_code(std::errc::invalid_argument));
+    EXPECT_EQ(e1.ErrorCode(), std::make_error_code(std::errc::invalid_argument));
+    EXPECT_EQ(e1.Message(), std::generic_category().message(EINVAL));
+
+    const Error e2 = Error::FromErrc(std::errc::invalid_argument, nullptr);
+    EXPECT_EQ(e2.Context(), "");
+    EXPECT_EQ(e1, e2);
+
+    std::ostringstream oss;
+    oss << e1;
+    const std::string formatted = std::format("{}", e1);
+    EXPECT_EQ(oss.str(), formatted);
+    EXPECT_NE(formatted.find("[open]"), std::string::npos);
+}
+
+TEST(IOCorrectnessTest, SetSocketOptionAndOptions) {
+    UniqueFd sock{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
+    ASSERT_TRUE(sock.Valid());
+    ASSERT_TRUE(static_cast<bool>(sock));
+
+    auto r1 = SetSocketOption(sock, sock_opt::NoDelay{true});
+    EXPECT_TRUE(r1.has_value());
+
+    auto r2 = SetSocketOptions(sock, sock_opt::ReuseAddr{true}, sock_opt::NonBlocking{true});
+    EXPECT_TRUE(r2.has_value());
+
+    const UniqueFd invalid;
+    auto r3 = SetSocketOptions(invalid, sock_opt::ReuseAddr{true}, sock_opt::NoDelay{true});
+    ASSERT_FALSE(r3.has_value());
+    EXPECT_EQ(r3.error().Value(), EBADF);
+}
+
+TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
+    int sv[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    UniqueFd a{sv[0]};
+    UniqueFd b{sv[1]};
+
+    IO io{0, IoOptions{}};
+    Result<void> send_res;
+    Result<void> recv_res;
+    Result<void> peek_res;
+    Result<void> eof_res;
+    Result<uint32_t> epipe_res = 0u;
+    Result<uint32_t> epipe_flags_res = 0u;
+    std::string received(128 * 1024, '\0');
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        std::string payload(128 * 1024, 'x');
+        for (size_t i = 0; i < payload.size(); ++i) {
+            payload[i] = static_cast<char>('A' + (i % 26));
+        }
+        send_res = fio.SendAll(a, std::as_bytes(std::span(payload)));
+        (void)fio.Close(std::move(a));
+    });
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        std::array<std::byte, 4> tmp{};
+        peek_res = fio.RecvExact(b, tmp, {}, MSG_PEEK);
+
+        recv_res = fio.RecvExact(b, std::as_writable_bytes(std::span(received)));
+        // Peer closed after payload, so expecting another byte must return EIO.
+        eof_res = fio.RecvExact(b, tmp);
+    });
+
+    io.RunUntilDone();
+    ASSERT_TRUE(send_res.has_value());
+    ASSERT_TRUE(recv_res.has_value());
+    EXPECT_EQ(received.front(), 'A');
+    EXPECT_EQ(received.back(), static_cast<char>('A' + ((128 * 1024 - 1) % 26)));
+    ASSERT_FALSE(peek_res.has_value());
+    EXPECT_EQ(peek_res.error().Value(), EINVAL);
+    ASSERT_FALSE(eof_res.has_value());
+    EXPECT_EQ(eof_res.error().Value(), EIO);
+
+    // Send on a socket whose peer closed fails cleanly with EPIPE (MSG_NOSIGNAL
+    // prevents SIGPIPE process termination). Passing other flags must not drop
+    // MSG_NOSIGNAL: without it the second Send would kill the test process.
+    int sv2[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2), 0);
+    UniqueFd writer{sv2[0]};
+    UniqueFd closed_reader{sv2[1]};
+    closed_reader.Reset();
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        const std::array<std::byte, 4> msg{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
+        epipe_res = fio.Send(writer, msg);
+        epipe_flags_res = fio.Send(writer, msg, {}, MSG_DONTWAIT);
+    });
+    io.RunUntilDone();
+    ASSERT_FALSE(epipe_res.has_value());
+    EXPECT_EQ(epipe_res.error().Value(), EPIPE);
+    ASSERT_FALSE(epipe_flags_res.has_value());
+    EXPECT_EQ(epipe_flags_res.error().Value(), EPIPE);
+}
+
+TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
+    // 1. RecvExact cumulative timeout
+    {
+        int sv[2]{-1, -1};
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+        UniqueFd rfd{sv[0]};
+        UniqueFd wfd{sv[1]};
+
+        IO io{0, IoOptions{}};
+        bool reader_done = false;
+        Result<void> recv_res;
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            std::array<std::byte, 6> buf{};
+            recv_res = fio.RecvExact(rfd, buf, 150ms);
+            reader_done = true;
+        });
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            const std::byte b{0x24};
+            for (int i = 0; i < 6 && !reader_done; ++i) {
+                (void)fio.SleepForNs(80ms);
+                if (reader_done) {
+                    break;
+                }
+                if (!fio.Send(wfd, std::span{&b, 1})) {
+                    break;
+                }
+            }
+        });
+
+        io.RunUntilDone();
+        ASSERT_FALSE(recv_res.has_value());
+        EXPECT_EQ(recv_res.error().Value(), ETIMEDOUT);
+    }
+
+    // 2. SendAll cumulative timeout
+    {
+        int sv[2]{-1, -1};
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+        UniqueFd rfd{sv[0]};
+        UniqueFd wfd{sv[1]};
+
+        ASSERT_TRUE(SetSocketOption(wfd, sock_opt::SendBuffer{4096}).has_value());
+        ASSERT_TRUE(SetSocketOption(rfd, sock_opt::RecvBuffer{4096}).has_value());
+        int sndbuf = 0;
+        socklen_t optlen = sizeof(sndbuf);
+        ASSERT_EQ(::getsockopt(wfd.Get(), SOL_SOCKET, SO_SNDBUF, &sndbuf, &optlen), 0);
+        const size_t chunk = std::max<size_t>(4096, static_cast<size_t>(sndbuf));
+
+        IO io{0, IoOptions{}};
+        bool writer_done = false;
+        Result<void> send_res;
+        std::vector<std::byte> payload(16 * chunk, std::byte{0x5a});
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            send_res = fio.SendAll(wfd, payload, 150ms);
+            writer_done = true;
+        });
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            std::vector<std::byte> sink(chunk);
+            while (!writer_done) {
+                (void)fio.SleepForNs(40ms);
+                if (writer_done) {
+                    break;
+                }
+                (void)fio.Recv(rfd, sink, 100ms);
+            }
+        });
+
+        io.RunUntilDone();
+        ASSERT_FALSE(send_res.has_value());
+        EXPECT_EQ(send_res.error().Value(), ETIMEDOUT);
+    }
 }

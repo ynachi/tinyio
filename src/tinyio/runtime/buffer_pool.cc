@@ -28,7 +28,8 @@ uint16_t FixedBuffer::Index() const noexcept {
 FixedBufferPool::FixedBufferPool(const size_t slot_size, const uint32_t slots)
     : slot_size_(slot_size), slots_(slots) {
     // Invariant 2: slot_size must be a power of two >= 4096 dividing 1 GiB.
-    if (slot_size < kPageSize || (slot_size & (slot_size - 1)) != 0 || (kOneGiB % slot_size) != 0) {
+    if (slot_size < k_page_size || (slot_size & (slot_size - 1)) != 0 ||
+        (k_one_gib % slot_size) != 0) {
         throw std::invalid_argument(
             "slot_size must be a power of two >= 4096 that evenly divides 1 GiB");
     }
@@ -45,7 +46,7 @@ FixedBufferPool::FixedBufferPool(const size_t slot_size, const uint32_t slots)
     // 2 MiB, carve an aligned base out of the mapping, and return the head and
     // tail slivers so the final mapping is exactly [base_, base_ +
     // allocated_bytes_) on a 2 MiB boundary.
-    allocated_bytes_ = (total_bytes_ + kHugePageSize - 1) & ~(kHugePageSize - 1);
+    allocated_bytes_ = (total_bytes_ + k_huge_page_size - 1) & ~(k_huge_page_size - 1);
 
     // Pre-reserve the free list so Release() stays noexcept in steady state.
     free_slots_.reserve(slots_);
@@ -53,7 +54,7 @@ FixedBufferPool::FixedBufferPool(const size_t slot_size, const uint32_t slots)
         free_slots_.push_back(i - 1);
     }
 
-    const size_t map_bytes = allocated_bytes_ + kHugePageSize;
+    const size_t map_bytes = allocated_bytes_ + k_huge_page_size;
     void* mapping =
         ::mmap(nullptr, map_bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (mapping == MAP_FAILED) {
@@ -61,7 +62,7 @@ FixedBufferPool::FixedBufferPool(const size_t slot_size, const uint32_t slots)
     }
 
     const auto raw = reinterpret_cast<uintptr_t>(mapping);
-    const auto aligned = (raw + kHugePageSize - 1) & ~(kHugePageSize - 1);
+    const auto aligned = (raw + k_huge_page_size - 1) & ~(k_huge_page_size - 1);
     base_ = reinterpret_cast<std::byte*>(aligned);
     (void)::munmap(mapping, aligned - raw);
     (void)::munmap(base_ + allocated_bytes_, (raw + map_bytes) - (aligned + allocated_bytes_));
@@ -144,8 +145,8 @@ uint16_t FixedBufferPool::AppendRegions(std::vector<iovec>& table) {
 
     // io_uring caps a registered iovec at 1 GiB, so the mapping is registered
     // as consecutive 1 GiB chunks (the last one shorter).
-    for (size_t offset = 0; offset < total_bytes_; offset += kOneGiB) {
-        const size_t length = std::min(kOneGiB, total_bytes_ - offset);
+    for (size_t offset = 0; offset < total_bytes_; offset += k_one_gib) {
+        const size_t length = std::min(k_one_gib, total_bytes_ - offset);
         TINYIO_CHECK(table.size() < 65535) << "registered buffer index space exhausted";
         table.push_back(iovec{.iov_base = base_ + offset, .iov_len = length});
     }

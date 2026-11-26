@@ -179,7 +179,7 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::span<const std::by
             });
         }
 
-        (void)group.Wait();
+        group.Wait();
     });
 
     io.RunUntilDone();

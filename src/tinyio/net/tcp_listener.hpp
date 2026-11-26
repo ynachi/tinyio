@@ -8,7 +8,7 @@ struct TcpListener {
     /// @brief Creates, binds, and listens on a socket with high-performance defaults.
     /// @param addr The SocketAddress to bind to (IPv4 or IPv6)
     /// @param backlog Pending connection queue size (default: 4096)
-    /// @return Result<Fd> with the listening socket or error
+    /// @return Result<UniqueFd> with the listening socket or error
     static Result<UniqueFd> Bind(const SocketAddress& addr, int backlog = 4096);
 
     /// @brief Convenience overload that automatically detects IPv4 vs IPv6.
@@ -16,7 +16,7 @@ struct TcpListener {
     /// @param ip IP string (e.g., "0.0.0.0", "127.0.0.1", or "::1").
     ///           Defaults to nullptr (INADDR_ANY / 0.0.0.0).
     /// @param backlog Pending connection queue size
-    /// @return Result<Fd> with the listening socket or error
-    static Result<UniqueFd> Bind(uint16_t port, const char* ip = nullptr, int backlog = 4096);
+    /// @return Result<UniqueFd> with the listening socket or error
+    static Result<UniqueFd> Bind(std::uint16_t port, const char* ip = nullptr, int backlog = 4096);
 };
 }  // namespace tinyio

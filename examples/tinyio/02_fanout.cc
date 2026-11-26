@@ -35,7 +35,7 @@ struct Target {
 std::vector<Target> targets;
 
 Result<double> probe_target(IO& io, const Target& t, Semaphore& gate) noexcept {
-    TRY_LOG_ERR_VOID(gate.Acquire(), "semaphore acquire");
+    gate.Acquire();
     const auto t0 = std::chrono::steady_clock::now();
     const UniqueFd sock{::socket(t.addr.addr.ss_family, SOCK_STREAM | SOCK_CLOEXEC, 0)};
 
@@ -66,10 +66,7 @@ void run_probes(IO& io) noexcept {
     }
 
     // everyone wait here, the line completed before we move on
-    if (auto res = probes.Wait(); !res) {
-        TINYIO_LOG(error, "probe group interrupted: [{}] {}", res.error().Context(),
-                   res.error().Message());
-    }
+    probes.Wait();
 
     for (size_t i = 0; i < targets.size(); ++i) {
         if (const auto& slot = probes.Results()[i]; slot && slot->has_value()) {

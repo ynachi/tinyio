@@ -18,8 +18,8 @@ Result<UniqueFd> TcpListener::Bind(const SocketAddress& addr, int backlog) {
     // Reuse your variadic SetOptions!
     // Note: TCP_NODELAY set on a listening socket is inherited by accepted clients in
     // Linux.
-    if (auto r = sock.SetOptions(sock_opt::ReuseAddr{true}, sock_opt::ReusePort{true},
-                                 sock_opt::NoDelay{true}, sock_opt::NonBlocking{true});
+    if (auto r = SetSocketOptions(sock, sock_opt::ReuseAddr{true}, sock_opt::ReusePort{true},
+                                  sock_opt::NoDelay{true}, sock_opt::NonBlocking{true});
         !r) {
         return std::unexpected(r.error());
     }
