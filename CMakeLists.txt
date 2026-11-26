@@ -55,9 +55,9 @@ endif ()
 # The library, tinyio::tinyio, and its install/export rules.
 add_subdirectory(src/tinyio)
 
-# Header-only helpers (argparse.hpp) shared by the examples and benchmarks.
+# Header-only helpers (argparse.hpp) shared by the examples, benchmarks and tests.
 # Never installed or exported: not part of the library's public surface.
-if (TINYIO_BUILD_EXAMPLES OR TINYIO_BUILD_BENCH)
+if (TINYIO_BUILD_EXAMPLES OR TINYIO_BUILD_BENCH OR TINYIO_BUILD_TESTS)
     add_library(tinyio_support INTERFACE)
     add_library(tinyio::support ALIAS tinyio_support)
     target_include_directories(tinyio_support INTERFACE "${PROJECT_SOURCE_DIR}/support")
