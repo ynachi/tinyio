@@ -261,10 +261,18 @@ The reasoning behind all of this is in `docs/buffer-pool.md`.
   without flushing `task_work` completions generated during
   `ResumeReadyFibers()` / `io_submit_sqes()`, delaying those completions by a
   full tick and regressing HTTP `p99` by ~8–11 % in every fast-tier sample.
-- **The kernel floor is 6.1**, and it is not negotiable: `DEFER_TASKRUN` is
-  in the default flags (6.1) and the shutdown path cancels every request
-  with `IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY` (5.19). There is
-  no fallback for an older kernel — raise the documented minimum instead.
+- **The kernel floor is 6.18**, and it is not negotiable: zero-VMA-split
+  guarded fiber stacks use `process_madvise(PIDFD_SELF_PROCESS, ...,
+  MADV_GUARD_INSTALL)`. `MADV_GUARD_INSTALL` and any advice on self need
+  6.13, and the `PIDFD_SELF_*` targets need 6.15. The value matters too:
+  6.15 and 6.16 define `PIDFD_SELF_PROCESS` as `-20000`, 6.17 redefined it
+  to `-10001`, and current kernels treat `-20000` as a plain fd (`EBADF`).
+  `stack.cc` therefore hard-codes `-10001` and never takes the macro from the
+  installed headers, which can be older than the running kernel.
+  `DEFER_TASKRUN` is in the default flags (6.1), and the shutdown path cancels
+  every request with `IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY`
+  (5.19). There is no fallback for an older kernel — raise the documented
+  minimum instead.
 - **The submit path survives `EBUSY`/`EAGAIN`.** The kernel could not flush
   the completion queue; the documented recovery is to reap and submit again,
   which `SubmitSqes()` does, and the blocking wait in `SubmitOrWait()` reaps

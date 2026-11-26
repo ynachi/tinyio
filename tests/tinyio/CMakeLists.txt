@@ -25,6 +25,10 @@ tinyio_add_test(timer_wheel_tests
         timer_wheel_test.cc
 )
 
+tinyio_add_test(stack_arena_tests
+        stack_arena_test.cc
+)
+
 tinyio_add_test(runtime_tests
         fiber_sync_test.cc
         fiber_lifecycle_test.cc

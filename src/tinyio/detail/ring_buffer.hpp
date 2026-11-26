@@ -44,8 +44,8 @@ class RingBuffer {
 
 public:
     static constexpr std::uint64_t k_default_initial_capacity = 64;
-    /// 8 MiB of pointers. Growing past this is a runaway enqueue, not a load.
-    static constexpr std::uint64_t k_max_capacity = 1ULL << 20U;
+    /// 128 MiB of pointers (16M ready fibers).
+    static constexpr std::uint64_t k_max_capacity = 1ULL << 24U;
 
     explicit RingBuffer(const std::uint64_t initial_capacity = k_default_initial_capacity) noexcept
         : initial_cap_(initial_capacity) {

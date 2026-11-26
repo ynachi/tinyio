@@ -10,6 +10,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
+#include <memory>
+#include <stdexcept>
 #include <stop_token>
 #include <system_error>
 #include <utility>
@@ -19,12 +21,28 @@
 #include "tinyio/logging.hpp"
 
 namespace tinyio {
+namespace {
+
+// Builds the default arena, rejecting option sizes the arena cannot represent
+// (its constructor would abort on them instead).
+std::unique_ptr<detail::stack::StackArena> MakeDefaultStackArena(const IoOptions& opts) {
+    if (!detail::stack::StackArena::SizesValid(opts.stack_size, opts.guard_size,
+                                               sizeof(detail::fiber::Fiber))) {
+        throw std::invalid_argument("IoOptions::stack_size or guard_size is too large");
+    }
+    return std::make_unique<detail::stack::StackArena>(opts.stack_size, opts.guard_size,
+                                                       sizeof(detail::fiber::Fiber));
+}
+
+}  // namespace
+
 IO::IO(const uint32_t id, const IoOptions& opts)
     : timer_wheel_(std::make_unique<detail::TimerWheel>()),
       post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
           opts.post_queue_capacity)),
       id_(id),
-      opts_(opts) {
+      opts_(opts),
+      default_stack_arena_(MakeDefaultStackArena(opts)) {
     if (!opts.buffer_pools.empty()) {
         buffer_pools_.reserve(opts.buffer_pools.size());
         for (const auto& cfg : opts.buffer_pools) {

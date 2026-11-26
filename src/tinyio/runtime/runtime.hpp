@@ -68,10 +68,15 @@ struct IoOptions {
     /// Number of submission queue entries requested from io_uring.
     std::uint32_t sq_entries = 4096;
 
-    /// Default usable stack size for newly spawned fibers.
+    /// Default usable stack size for newly spawned fibers. Every fiber gets at
+    /// least this much (rounded up to whole pages, at least four pages); the
+    /// Fiber control block is stored above it, not carved out of it. The IO
+    /// constructor throws std::invalid_argument for a size too large to map.
     std::size_t stack_size = 256 * 1024;
 
-    /// Guard bytes placed below each fiber stack with PROT_NONE.
+    /// Guard bytes below each fiber stack, installed with MADV_GUARD_INSTALL
+    /// (needs Linux 6.18+). An overflow into them raises SIGSEGV. 0 disables
+    /// guard pages.
     std::size_t guard_size = 4096;
 
     /// max resume per tick
@@ -150,8 +155,16 @@ public:
     /// returns Result.
     template <FiberTask Fn>
     [[nodiscard]] Result<FiberId> Spawn(Fn&& fn) noexcept {
+        return SpawnWithStack(opts_.stack_size, std::forward<Fn>(fn));
+    }
+
+    /// Spawns one stackful fiber with at least @p stack_size usable stack
+    /// bytes (rounded up to whole pages, at least four pages). 0 means
+    /// IoOptions::stack_size. Returns EINVAL for a size too large to map.
+    template <FiberTask Fn>
+    [[nodiscard]] Result<FiberId> SpawnWithStack(const std::size_t stack_size, Fn&& fn) noexcept {
         using Task = std::decay_t<Fn>;
-        TRY(fiber, AllocateFiber());
+        TRY(fiber, AllocateFiber(stack_size));
 
         constexpr std::size_t k_align = std::max<std::size_t>(alignof(Task), 16U);
         const auto high = reinterpret_cast<std::uintptr_t>(fiber->stack.high);
@@ -712,6 +725,10 @@ private:
     /// The fixed buffer pools, one per size class, registered with the ring
     /// (IoOptions::buffer_pools). Held by pointer so leases stay address-stable.
     std::vector<std::unique_ptr<FixedBufferPool>> buffer_pools_;
+    /// Slab-backed stack arena for default-sized fibers (and extra arenas for
+    /// custom SpawnWithStack() sizes). Fibers are embedded above stack.high.
+    std::unique_ptr<detail::stack::StackArena> default_stack_arena_;
+    std::vector<std::unique_ptr<detail::stack::StackArena>> extra_stack_arenas_;
     [[no_unique_address]] detail::ToolFiberState scheduler_tools_{};
 
     [[nodiscard]] bool EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept;
@@ -732,7 +749,9 @@ private:
         fiber->runtime->FinishCurrentFiber(fiber);
     }
 
-    [[nodiscard]] Result<detail::fiber::Fiber*> AllocateFiber() noexcept;
+    [[nodiscard]] detail::stack::StackArena* FindOrCreateStackArena(
+        std::size_t stack_size) noexcept;
+    [[nodiscard]] Result<detail::fiber::Fiber*> AllocateFiber(std::size_t stack_size) noexcept;
     void ReleaseOrRecycleFiber(detail::fiber::Fiber* fiber) noexcept;
     [[nodiscard]] FiberId EnqueueFiber(detail::fiber::Fiber* fiber, void* stack_top,
                                        detail::context::EntryFn entry) noexcept;
@@ -807,6 +826,10 @@ struct SchedulerAccess {
         fiber::WaitNode node{.fiber = io.RunningFiber()};
         waiters.PushBack(&node);
         io.ParkRunning(reason);
+    }
+
+    [[nodiscard]] static std::size_t DefaultStackSlabCount(const IO& io) noexcept {
+        return io.default_stack_arena_->SlabCount();
     }
 };
 }  // namespace detail

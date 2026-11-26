@@ -150,6 +150,9 @@ struct alignas(64) Fiber {
     /// The allocated memory region for the fiber's local execution stack.
     stack::Stack stack{};
 
+    /// Owning slab arena for this fiber slot (where Fiber itself is embedded).
+    stack::StackArena* arena = nullptr;
+
     /// Integration state for Address Sanitizer (ASAN) and Thread Sanitizer (TSAN).
     [[no_unique_address]] ToolFiberState tools{};
 

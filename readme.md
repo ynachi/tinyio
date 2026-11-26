@@ -35,7 +35,7 @@ TSan, plus a clang-format check.
 
 | Item               | Minimum           | Recommended |
 |--------------------|-------------------|-------------|
-| Linux kernel       | 6.1               | 6.6+        |
+| Linux kernel       | 6.18              | 6.18+       |
 | liburing           | 2.9               | 2.9+        |
 | Compiler (x86-64)  | Clang 20 / GCC 15 | Clang 22    |
 | Compiler (aarch64) | Clang 20 / GCC 16 | Clang 22    |
@@ -44,7 +44,7 @@ TSan, plus a clang-format check.
 The build pins liburing 2.9 and builds it in the tree; `TINYIO_FETCH_LIBURING=OFF` takes the system one through
 pkg-config (still >= 2.9).
 
-The kernel floor is set by the io_uring features the runtime actually uses, not by what io_uring could do:
+The kernel floor is set by the kernel features the runtime actually uses, not by what io_uring could do:
 
 | Feature                                    | Needs |
 |--------------------------------------------|-------|
@@ -52,9 +52,16 @@ The kernel floor is set by the io_uring features the runtime actually uses, not 
 | `IORING_SETUP_DEFER_TASKRUN`               | 6.1   |
 | `IORING_SETUP_TASKRUN_FLAG`                | 5.19  |
 | `IORING_ASYNC_CANCEL_ALL` / `_ANY`         | 5.19  |
+| `MADV_GUARD_INSTALL`                       | 6.13  |
+| Any advice on self via `process_madvise`   | 6.13  |
+| `PIDFD_SELF_PROCESS` as `-10001`           | 6.17  |
 
 `DEFER_TASKRUN` is in the default ring flags, and the shutdown path cancels every in-flight request with a single
-`IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY`. There is no fallback for an older kernel.
+`IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY`. Fiber stacks get their guard pages from
+`process_madvise(PIDFD_SELF_PROCESS, ..., MADV_GUARD_INSTALL)`, which keeps every stack slab one VMA. The
+`PIDFD_SELF_*` targets first shipped in 6.15 with `PIDFD_SELF_PROCESS = -20000`, then changed to `-10001` in 6.17;
+current kernels reject the old value, so the runtime uses `-10001` and needs 6.17 at least. 6.18 is the supported
+floor. There is no fallback for an older kernel; `IoOptions::guard_size = 0` turns guard pages off instead.
 
 ---
 
