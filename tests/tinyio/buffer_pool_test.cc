@@ -40,11 +40,6 @@ protected:
     IO io_{0, WithPool(4096, 1)};
 };
 
-// easylog writes the fatal record to the console (stdout), while a death
-// test captures stderr. Redirecting stdout to stderr inside the child puts
-// the message into the captured output, so the test can assert on it.
-void RedirectStdoutToStderr() { (void)::dup2(STDERR_FILENO, STDOUT_FILENO); }
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
@@ -303,28 +298,14 @@ TEST(FixedBufferPoolDeathTest, LeaseBoundsChecksTerminate) {
     auto buf = pool.Take();
     ASSERT_TRUE(buf.has_value());
 
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)buf->First(4097);
-        },
-        "exceeds slot size");
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)buf->Subspan(4000, 100);
-        },
-        "outside slot");
+    EXPECT_DEATH((void)buf->First(4097), "exceeds slot size");
+    EXPECT_DEATH((void)buf->Subspan(4000, 100), "outside slot");
 }
 
 TEST(FixedBufferPoolDeathTest, RegistrationIndexOutsideMappingTerminates) {
     FixedBufferPool pool(4096, 1);
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)pool.RegistrationIndex(pool.Base() + pool.TotalBytes());
-        },
-        "outside the pool mapping");
+    EXPECT_DEATH((void)pool.RegistrationIndex(pool.Base() + pool.TotalBytes()),
+                 "outside the pool mapping");
 }
 
 // The kernel resolves the buf_index against the registered table, so a lease
@@ -338,12 +319,7 @@ TEST(FixedBufferPoolDeathTest, ReadFixedOnAnUnregisteredPoolTerminates) {
     auto buf = foreign.Take();
     ASSERT_TRUE(buf.has_value());
 
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)io.ReadFixed(UniqueFd{}, *buf, 16, 0);
-        },
-        "not registered with this runtime");
+    EXPECT_DEATH((void)io.ReadFixed(UniqueFd{}, *buf, 16, 0), "not registered with this runtime");
 }
 
 // ---------------------------------------------------------------------------
@@ -526,12 +502,7 @@ TEST(FixedBufferPoolRuntimeTest, ExhaustedPoolReturnsEagain) {
 TEST(FixedBufferPoolDeathTest, TakeWithoutAPoolTerminates) {
     IO io{0, IoOptions{}};
 
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)io.TakeFixedBuffer(4096);
-        },
-        "no buffer pool configured");
+    EXPECT_DEATH((void)io.TakeFixedBuffer(4096), "no buffer pool configured");
 }
 
 // ---------------------------------------------------------------------------
@@ -664,7 +635,6 @@ TEST(FixedRegionDeathTest, EmptyLeaseConversionTerminates) {
 
     EXPECT_DEATH(
         {
-            RedirectStdoutToStderr();
             const FixedRegion region(empty);
             (void)region;
         },
@@ -677,12 +647,7 @@ TEST(FixedRegionDeathTest, SliceOutsideTheSlotTerminates) {
     auto buf = io.TakeFixedBuffer(4096);
     ASSERT_TRUE(buf.has_value());
 
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)buf->Slice(4096, 1);
-        },
-        "outside slot");
+    EXPECT_DEATH((void)buf->Slice(4096, 1), "outside slot");
 }
 
 TEST(FixedRegionDeathTest, EmptySliceTerminates) {
@@ -691,12 +656,7 @@ TEST(FixedRegionDeathTest, EmptySliceTerminates) {
     auto buf = io.TakeFixedBuffer(4096);
     ASSERT_TRUE(buf.has_value());
 
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            (void)buf->Slice(0, 0);
-        },
-        "outside slot");
+    EXPECT_DEATH((void)buf->Slice(0, 0), "outside slot");
 }
 
 // A region writes and reads back through the ring, at a file offset that is
@@ -761,10 +721,5 @@ TEST(FixedBufferPoolDeathTest, ParkedWaiterAtQuiesceAborts) {
         io.RunUntilDone();
     };
 
-    EXPECT_DEATH(
-        {
-            RedirectStdoutToStderr();
-            park_forever();
-        },
-        "parked fiber");
+    EXPECT_DEATH(park_forever(), "parked fiber");
 }

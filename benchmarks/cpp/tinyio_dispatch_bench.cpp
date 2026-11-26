@@ -16,12 +16,12 @@
 // isolate the cost of the dispatch mechanism.
 
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <future>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -31,6 +31,8 @@
 #include "tinyio/logging.hpp"
 #include "tinyio/net/tcp_listener.hpp"
 #include "tinyio/runtime/runtime.hpp"
+
+#include "argparse.hpp"
 
 namespace {
 
@@ -56,40 +58,20 @@ struct Options {
 
 void signal_handler(int) { g_stop_requested.store(true, std::memory_order_relaxed); }
 
-uint64_t parse_u64(std::string_view text) {
-    uint64_t v = 0;
-    auto [ptr, ec] = std::from_chars(text.data(), text.data() + text.size(), v);
-    if (ec != std::errc{} || ptr != text.data() + text.size()) {
-        throw std::invalid_argument("invalid integer argument");
-    }
-    return v;
-}
-
-Options parse_args(int argc, char** argv) {
-    Options opts;
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        auto value_for = [&](std::string_view name) -> std::string_view {
-            if (!arg.starts_with(name) || arg.size() <= name.size() || arg[name.size()] != '=') {
-                return {};
-            }
-            return arg.substr(name.size() + 1);
-        };
-
-        if (auto v = value_for("--port"); !v.empty()) {
-            opts.port = static_cast<uint16_t>(parse_u64(v));
-        } else if (auto v = value_for("--workers"); !v.empty()) {
-            opts.workers = static_cast<size_t>(parse_u64(v));
-        } else if (auto v = value_for("--stack-size"); !v.empty()) {
-            opts.stack_size = static_cast<size_t>(parse_u64(v));
-        } else {
-            throw std::invalid_argument(std::string("unknown argument: ") + std::string(arg));
-        }
+// Fills `opts`. Returns the exit code when the program must stop right away
+// (--help, or a usage error already reported on stderr).
+std::optional<int> parse_args(int argc, char** argv, Options& opts) {
+    argparse::ArgParser args("HTTP benchmark server: one acceptor dispatching to handler workers.");
+    args.Option("port", opts.port, "port to listen on")
+        .Option("workers", opts.workers, "worker threads")
+        .Option("stack-size", opts.stack_size, "fiber stack size in bytes");
+    if (auto exit_code = args.Parse(argc, argv)) {
+        return exit_code;
     }
     if (opts.workers == 0 || opts.stack_size == 0) {
         throw std::invalid_argument("workers and stack-size must be positive");
     }
-    return opts;
+    return std::nullopt;
 }
 
 // ---------------------------------------------------------------------------
@@ -177,12 +159,13 @@ void accept_and_dispatch(tinyio::IO& acceptor, std::vector<tinyio::IO*> handlers
 
 int main(int argc, char** argv) {
     try {
-        const Options opts = parse_args(argc, argv);
+        Options opts;
+        if (auto exit_code = parse_args(argc, argv, opts)) {
+            return *exit_code;
+        }
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
         std::signal(SIGPIPE, SIG_IGN);
-
-        easylog::set_console(false);
 
         const size_t n = opts.workers;
         std::cout << "tinyio_dispatch_bench port=" << opts.port << " workers=" << n

@@ -83,8 +83,8 @@ int main() {
 
     (void)io.Spawn([](IO& fio) noexcept {
         if (auto res = hello_fiber(fio); !res) {
-            ELOGFMT(ERROR, "hello failed: [{}] {}", res.error().Context(),
-                    res.error().Message());
+            TINYIO_LOG(error, "hello failed: [{}] {}", res.error().Context(),
+                       res.error().Message());
         }
     });
 
@@ -155,8 +155,8 @@ static Result<void> accept_loop(IO& fio, uint16_t port) {
 
         (void)fio.Spawn([client_fd = std::move(*client_res)](IO& cfio) mutable noexcept {
             if (auto res = handle_client(cfio, std::move(client_fd)); !res) {
-                ELOGFMT(ERROR, "client handler failed: [{}] {}", res.error().Context(),
-                        res.error().Message());
+                TINYIO_LOG(error, "client handler failed: [{}] {}", res.error().Context(),
+                           res.error().Message());
             }
         });
     }
@@ -293,7 +293,7 @@ if (!res) {
 
 // Rust ?-style propagation: bind the value, propagate the error on failure.
 TRY(n, io.Read(fd, buf));  // n is the unwrapped value; the error returns to the caller
-ELOGFMT(INFO, "read {} bytes", n);
+TINYIO_LOG(info, "read {} bytes", n);
 TRY_VOID(io.Fsync(fd));    // Result<void>: just propagate
 ```
 
@@ -348,9 +348,8 @@ TRY_VOID(results.Wait());
 ### Cross-thread dispatch
 
 ```cpp
-// From any thread — enqueues a task into a lock-free MPMC queue (the moodycamel
-// ConcurrentQueue YLT ships, wrapped in src/tinyio/detail/mpsc_queue.hpp)
-// and wakes the owner thread via eventfd.
+// From any thread — enqueues a task into a bounded MPSC ring
+// (src/tinyio/detail/mpsc_queue.hpp) and wakes the owner thread via eventfd.
 bool ok = io.Post([&](IO& fio) noexcept {
     (void)fio.Spawn(some_task);
 });
@@ -389,8 +388,7 @@ find_package(tinyio REQUIRED)
 target_link_libraries(my_app PRIVATE tinyio::tinyio)
 ```
 
-The installed package needs only Threads and a system liburing >= 2.9 (found through pkg-config); YLT's headers
-install alongside tinyio's own.
+The installed package needs only Threads and a system liburing >= 2.9 (found through pkg-config).
 
 ---
 
@@ -407,7 +405,7 @@ works on both Apple Silicon (arm64) and Intel/Rosetta (amd64) without any Linux 
 ### Image
 
 Ubuntu 26.04 with clang-22, GCC 15, and liburing 2.14 (the version Ubuntu 26.04 ships natively). The remaining
-dependencies (YLT, GTest, mimalloc when enabled) are fetched by CMake FetchContent on first run and cached in an
+dependencies (GTest, and mimalloc when enabled) are fetched by CMake FetchContent on first run and cached in an
 arch-specific named volume, so subsequent runs are fast.
 
 The container uses the same `dev` CMake preset as local builds. The build volume is mounted at `/workspace/build` (the

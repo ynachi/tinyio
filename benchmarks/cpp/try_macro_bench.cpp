@@ -37,7 +37,7 @@ inline Result<int> test_go_style_log_success() {
     auto res = dummy_success();
     if (!res) {
         const auto err = res.error();
-        ELOGFMT(ERROR, "{} failed: code={} failed", err.Context(), err.Value());
+        TINYIO_LOG(error, "{} failed: code={} failed", err.Context(), err.Value());
         return std::unexpected(err);
     }
     return *res;
@@ -65,7 +65,7 @@ inline Result<int> test_go_style_log_error() {
     auto res = dummy_error();
     if (!res) {
         const auto err = res.error();
-        ELOGFMT(ERROR, "{} failed: code={} failed", err.Context(), err.Value());
+        TINYIO_LOG(error, "{} failed: code={} failed", err.Context(), err.Value());
         return std::unexpected(err);
     }
     return *res;

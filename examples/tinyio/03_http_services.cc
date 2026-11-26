@@ -61,8 +61,8 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
                                 kHttpResponse.size());
 
         if (auto res = write_all(fio, client_fd, out_buf); !res) {
-            ELOGFMT(ERROR, "failed to write response: [{}] {}", res.error().Context(),
-                    res.error().Message());
+            TINYIO_LOG(error, "failed to write response: [{}] {}", res.error().Context(),
+                       res.error().Message());
             break;
         }
     }
@@ -74,7 +74,7 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
 static Result<void> server_loop(IO& fio, uint16_t port) {
     TRY_LOG_ERR(server_fd, TcpListener::Bind(port, "0.0.0.0", 4096), "failed to bind");
 
-    ELOGFMT(INFO, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
+    TINYIO_LOG(info, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
 
     // Accept until the runtime stops (Accept then fails with ECANCELED). Each
     // client gets its own fiber.
@@ -84,24 +84,22 @@ static Result<void> server_loop(IO& fio, uint16_t port) {
             if (fio.Stopping()) {
                 return {};
             }
-            ELOGFMT(ERROR, "Accept failed: [{}] {}", client_fd_res.error().Context(),
-                    client_fd_res.error().Message());
+            TINYIO_LOG(error, "Accept failed: [{}] {}", client_fd_res.error().Context(),
+                       client_fd_res.error().Message());
             continue;
         }
 
         (void)fio.Spawn([client_fd = std::move(*client_fd_res)](IO& client_fio) mutable noexcept {
             if (auto res = handle_client(client_fio, std::move(client_fd)); !res) {
-                ELOGFMT(ERROR, "Client handler failed: [{}] {}", res.error().Context(),
-                        res.error().Message());
+                TINYIO_LOG(error, "Client handler failed: [{}] {}", res.error().Context(),
+                           res.error().Message());
             }
         });
     }
 }
 
 int main() {
-    // Update ALOG namespace based on new logging
-    easylog::set_console(false);
-
+    tinyio::SetLogLevel(tinyio::LogLevel::info);
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
     // Ignore SIGPIPE to prevent the server from crashing when clients abruptly disconnect
@@ -129,8 +127,8 @@ int main() {
             // Spawn the initial accept loop fiber onto this worker
             (void)worker.Spawn([st](IO& fio) noexcept {
                 if (auto res = server_loop(fio, port); !res) {
-                    ELOGFMT(ERROR, "Server loop failed: [{}] {}", res.error().Context(),
-                            res.error().Message());
+                    TINYIO_LOG(error, "Server loop failed: [{}] {}", res.error().Context(),
+                               res.error().Message());
                 }
             });
 

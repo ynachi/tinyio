@@ -1,25 +1,56 @@
 #pragma once
 
+#include <sstream>
+#include <string>
+
 #include "tinyio/logging.hpp"
 
-// Abseil is gone from tinyio, and with it absl::CHECK. easylog has no
-// equivalent of its own, so this is the same contract on top of easylog's
-// fatal record: the message carries the file and the line, a stacktrace is
-// printed, the log is flushed, and the process exits.
-//
-// The difference with absl::CHECK is the way the process dies: easylog exits
-// with EXIT_FAILURE, absl calls abort() and therefore leaves a core dump.
-//
-// The macro is opt-in -- it is not pulled in by the other tinyio headers --
-// so it cannot collide with abseil's own CHECK in code that includes both.
-//
-// Like every if-shaped macro, an unbraced else binds to the inner if:
-//   if (a) CHECK(cond); else g();  // g() runs when cond held
-// Always brace the call site:
-//   if (a) { CHECK(cond); } else { g(); }
-#ifndef CHECK
-#    define CHECK(cond) \
-        if (cond) {     \
-        } else          \
-            ELOG(FATAL) << "Check failed: " #cond << " "
-#endif
+namespace tinyio::detail {
+
+class CheckFailure {
+public:
+    CheckFailure(const char* file, const int line, const char* expr) noexcept
+        : file_(file), line_(line) {
+        try {
+            stream_ << "Check failed: " << expr << ' ';
+        } catch (...) {
+        }
+    }
+
+    CheckFailure(const CheckFailure&) = delete;
+    CheckFailure& operator=(const CheckFailure&) = delete;
+    CheckFailure(CheckFailure&&) = delete;
+    CheckFailure& operator=(CheckFailure&&) = delete;
+
+    template <typename T>
+    CheckFailure& operator<<(const T& value) {
+        stream_ << value;
+        return *this;
+    }
+
+    ~CheckFailure() noexcept {
+        std::string msg;
+        try {
+            msg = stream_.str();
+        } catch (...) {
+            msg = "Check failed";
+        }
+        Fatal(file_, line_, msg);
+    }
+
+private:
+    const char* file_;
+    int line_;
+    std::ostringstream stream_;
+};
+
+struct CheckVoidify {
+    void operator&(const CheckFailure&) const noexcept {}
+};
+
+}  // namespace tinyio::detail
+
+#define TINYIO_CHECK(cond)                      \
+    (cond) ? static_cast<void>(0)               \
+           : ::tinyio::detail::CheckVoidify{} & \
+                 ::tinyio::detail::CheckFailure(__FILE__, __LINE__, #cond)

@@ -15,7 +15,8 @@ bool IO::TickCounted(int& consecutive_errors, const char* who) noexcept {
         consecutive_errors = 0;
         return true;
     }
-    ELOGFMT(ERROR, "{}: tick failed: [{}] {}", who, res.error().Context(), res.error().Message());
+    TINYIO_LOG(error, "{}: tick failed: [{}] {}", who, res.error().Context(),
+               res.error().Message());
     return ++consecutive_errors < k_max_tick_errors;
 }
 
@@ -49,7 +50,7 @@ Result<void> IO::Tick() noexcept {
     // CQ still have to wake their fibers. They only mark fibers ready; the
     // next iteration's phase 1 resumes them.
     const std::size_t count = DrainCompletions();
-    ELOGFMT(DEBUG, "drained {} io completions", count);
+    TINYIO_LOG(debug, "drained {} io completions", count);
 
     // Cancel overdue timed ops. Runs after DrainCompletions() on purpose:
     // ops that completed in this batch have already been disarmed, so we
@@ -79,8 +80,8 @@ void IO::DrainRemote() {
 
         for (size_t i = 0; i < dequeued; ++i) {
             if (auto res = Spawn(std::move(fns[i])); !res) {
-                ELOGFMT(ERROR, "failed to spawn posted task: [{}] {}", res.error().Context(),
-                        res.error().Message());
+                TINYIO_LOG(error, "failed to spawn posted task: [{}] {}", res.error().Context(),
+                           res.error().Message());
             }
         }
         total += dequeued;
@@ -239,8 +240,8 @@ std::size_t IO::DrainCompletions() noexcept {
 
     if (needs_rearm && !stopping_.load(std::memory_order_relaxed)) {
         if (auto res = ArmWakeRead(); !res) {
-            ELOGFMT(WARN, "failed to re-arm eventfd read: [{}] {}", res.error().Context(),
-                    res.error().Message());
+            TINYIO_LOG(warn, "failed to re-arm eventfd read: [{}] {}", res.error().Context(),
+                       res.error().Message());
         }
     }
 
@@ -275,8 +276,8 @@ void IO::ProcessExpiredTimers() noexcept {
         auto res = GetSqe();
         if (!res) {
             // Could not cancel now: re-arm one tick out and retry.
-            ELOGFMT(ERROR, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
-                    res.error().Message());
+            TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
+                       res.error().Message());
             timer_wheel_.Arm(fiber, now_ns + detail::TimerWheel::k_tick_ns);
             return;
         }
@@ -310,7 +311,7 @@ void IO::Wake() noexcept {
     // A non-blocking eventfd write never sleeps, so it cannot be interrupted.
     // EAGAIN means the counter is saturated, which already wakes the reader.
     if (::write(wake_fd_, &one, sizeof(one)) < 0 && errno != EAGAIN) {
-        ELOGFMT(WARN, "failed to wake io context with eventfd: {}", std::strerror(errno));
+        TINYIO_LOG(warn, "failed to wake io context with eventfd: {}", std::strerror(errno));
     }
 }
 

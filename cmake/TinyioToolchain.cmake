@@ -28,24 +28,15 @@ endif ()
 
 # tinyio_configure_stacktrace(<target>)
 #
-# easylog prints a stack trace when a fatal record is logged. It prefers
-# std::stacktrace (C++23) and falls back to YLT's own b_stacktrace helper
-# when the standard library does not offer it.
+# Fatal aborts print a stack trace. tinyio prefers std::stacktrace (C++23)
+# and falls back to POSIX backtrace_symbols_fd() when the standard library
+# does not offer linkable runtime support (for example GCC 15 headers paired
+# with a GCC 16 runtime).
 #
-# Some toolchains ship the <stacktrace> header without the matching runtime
-# support. On a box with GCC 15 headers and a GCC 16 runtime, every
-# translation unit that reaches easylog's fatal path fails to link with
-#
-#   undefined reference to `std::stacktrace_entry::_Info::_M_populate(long)'
-#   undefined reference to `std::__stacktrace_impl::_S_current(...)'
-#
-# The probe below compiles *and links* a program that uses std::stacktrace,
-# so it catches that class of breakage and not just a missing header. When
-# the probe fails, __cpp_lib_stacktrace is defined to 0 on <target>, which is
-# exactly the condition easylog (and YLT's ff_ptr) test before switching to
-# ylt::util::b_stacktrace_get_string(). That fallback is header-only and
-# needs no libstdc++ support at all. The definition is PUBLIC: easylog sits
-# in tinyio's public headers, so consumers need it as well.
+# The probe below compiles *and links* a program that uses std::stacktrace
+# (trying bare linkage first, then -lstdc++exp for GCC/libstdc++), setting
+# TINYIO_HAVE_STD_STACKTRACE privately on <target> so it never leaks reserved
+# standard macros into consumer builds.
 include(CheckCXXSourceCompiles)
 
 function(tinyio_configure_stacktrace target)
@@ -55,26 +46,39 @@ function(tinyio_configure_stacktrace target)
     if (DEFINED TINYIO_HAS_STD_STACKTRACE AND
             NOT "${TINYIO_STACKTRACE_COMPILER}" STREQUAL "${_compiler_id}")
         unset(TINYIO_HAS_STD_STACKTRACE CACHE)
+        unset(TINYIO_HAS_STD_STACKTRACE_EXP CACHE)
     endif ()
 
     set(CMAKE_CXX_STANDARD 23)
     set(CMAKE_CXX_STANDARD_REQUIRED ON)
-    check_cxx_source_compiles("
+    set(_probe_src "
 #include <stacktrace>
 int main() {
   const auto trace = std::stacktrace::current();
   return trace.size() > 0 ? 0 : 0;
 }
-" TINYIO_HAS_STD_STACKTRACE)
+")
+    check_cxx_source_compiles("${_probe_src}" TINYIO_HAS_STD_STACKTRACE)
+
+    if (NOT TINYIO_HAS_STD_STACKTRACE)
+        set(_saved_libs "${CMAKE_REQUIRED_LIBRARIES}")
+        set(CMAKE_REQUIRED_LIBRARIES "stdc++exp")
+        check_cxx_source_compiles("${_probe_src}" TINYIO_HAS_STD_STACKTRACE_EXP)
+        set(CMAKE_REQUIRED_LIBRARIES "${_saved_libs}")
+    endif ()
 
     set(TINYIO_STACKTRACE_COMPILER "${_compiler_id}" CACHE INTERNAL
             "compiler the std::stacktrace probe ran with")
 
     if (TINYIO_HAS_STD_STACKTRACE)
         message(STATUS "std::stacktrace: usable")
+        target_compile_definitions(${target} PRIVATE "TINYIO_HAVE_STD_STACKTRACE=1")
+    elseif (TINYIO_HAS_STD_STACKTRACE_EXP)
+        message(STATUS "std::stacktrace: usable (via -lstdc++exp)")
+        target_compile_definitions(${target} PRIVATE "TINYIO_HAVE_STD_STACKTRACE=1")
+        target_link_libraries(${target} PRIVATE stdc++exp)
     else ()
-        message(STATUS "std::stacktrace: not linkable, easylog uses YLT's "
-                "b_stacktrace instead")
-        target_compile_definitions(${target} PUBLIC "__cpp_lib_stacktrace=0")
+        message(STATUS "std::stacktrace: not linkable, using execinfo backtrace fallback")
+        target_compile_definitions(${target} PRIVATE "TINYIO_HAVE_STD_STACKTRACE=0")
     endif ()
 endfunction()

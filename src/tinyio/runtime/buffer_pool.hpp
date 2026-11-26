@@ -98,28 +98,30 @@ public:
 
     /// @brief The first n bytes of the slot. Same contract as std::span::first.
     [[nodiscard]] std::span<std::byte> First(const size_t n) noexcept {
-        CHECK(n <= size_) << "FixedBuffer::first: n=" << n << " exceeds slot size " << size_;
+        TINYIO_CHECK(n <= size_) << "FixedBuffer::first: n=" << n << " exceeds slot size " << size_;
         return Data().first(n);
     }
 
     /// @brief The first n bytes of the slot. Same contract as std::span::first.
     [[nodiscard]] std::span<const std::byte> First(const size_t n) const noexcept {
-        CHECK(n <= size_) << "FixedBuffer::first: n=" << n << " exceeds slot size " << size_;
+        TINYIO_CHECK(n <= size_) << "FixedBuffer::first: n=" << n << " exceeds slot size " << size_;
         return Data().first(n);
     }
 
     /// @brief The sub-range [off, off+n) of the slot. Same contract as std::span::subspan.
     [[nodiscard]] std::span<std::byte> Subspan(const size_t off, const size_t n) noexcept {
-        CHECK(off <= size_ && n <= size_ - off) << "FixedBuffer::subspan: [" << off << ", " << off
-                                                << "+" << n << ") outside slot of " << size_;
+        TINYIO_CHECK(off <= size_ && n <= size_ - off)
+            << "FixedBuffer::subspan: [" << off << ", " << off << "+" << n << ") outside slot of "
+            << size_;
         return Data().subspan(off, n);
     }
 
     /// @brief The sub-range [off, off+n) of the slot. Same contract as std::span::subspan.
     [[nodiscard]] std::span<const std::byte> Subspan(const size_t off,
                                                      const size_t n) const noexcept {
-        CHECK(off <= size_ && n <= size_ - off) << "FixedBuffer::subspan: [" << off << ", " << off
-                                                << "+" << n << ") outside slot of " << size_;
+        TINYIO_CHECK(off <= size_ && n <= size_ - off)
+            << "FixedBuffer::subspan: [" << off << ", " << off << "+" << n << ") outside slot of "
+            << size_;
         return Data().subspan(off, n);
     }
 
@@ -128,8 +130,8 @@ public:
     ///   TRY(n, io.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
     [[nodiscard]] FixedRegion Slice(const size_t off, const size_t n) const noexcept {
-        CHECK(pool_ != nullptr) << "FixedBuffer::slice on an empty lease";
-        CHECK(off <= size_ && n > 0 && n <= size_ - off)
+        TINYIO_CHECK(pool_ != nullptr) << "FixedBuffer::slice on an empty lease";
+        TINYIO_CHECK(off <= size_ && n > 0 && n <= size_ - off)
             << "FixedBuffer::slice: [" << off << ", " << off << "+" << n << ") outside slot of "
             << size_;
         return FixedRegion{
@@ -207,11 +209,11 @@ public:
     uint16_t AppendRegions(std::vector<iovec>& table);
 
     [[nodiscard]] uint16_t RegistrationIndex(const std::byte* ptr) const noexcept {
-        CHECK(ptr >= base_ && ptr < base_ + total_bytes_)
+        TINYIO_CHECK(ptr >= base_ && ptr < base_ + total_bytes_)
             << "RegistrationIndex on a pointer outside the pool mapping";
         const auto offset = static_cast<size_t>(ptr - base_);
         const size_t index = static_cast<size_t>(first_index_) + (offset >> 30U);
-        CHECK(index <= 65535) << "registered buffer index overflows the SQE buf_index field";
+        TINYIO_CHECK(index <= 65535) << "registered buffer index overflows the SQE buf_index field";
         return static_cast<uint16_t>(index);
     }
 

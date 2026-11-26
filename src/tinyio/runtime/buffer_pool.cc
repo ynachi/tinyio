@@ -21,7 +21,7 @@ void FixedBuffer::Release() noexcept {
 }
 
 uint16_t FixedBuffer::Index() const noexcept {
-    CHECK(pool_ != nullptr) << "FixedBuffer::index on an empty lease";
+    TINYIO_CHECK(pool_ != nullptr) << "FixedBuffer::index on an empty lease";
     return pool_->RegistrationIndex(data_);
 }
 
@@ -93,12 +93,12 @@ Result<FixedBuffer> FixedBufferPool::Take() noexcept {
 }
 
 Result<FixedBuffer> FixedBufferPool::Acquire(IO& io) noexcept {
-    CHECK(io.IsOwnerThread()) << "FixedBufferPool::acquire called from a foreign thread";
+    TINYIO_CHECK(io.IsOwnerThread()) << "FixedBufferPool::acquire called from a foreign thread";
 
     if (owner_ == nullptr) {
         owner_ = &io;
     }
-    CHECK(owner_ == &io) << "FixedBufferPool::acquire called with a foreign runtime";
+    TINYIO_CHECK(owner_ == &io) << "FixedBufferPool::acquire called with a foreign runtime";
 
     if (auto buffer = Take(); buffer.has_value()) {
         return buffer;
@@ -108,7 +108,7 @@ Result<FixedBuffer> FixedBufferPool::Acquire(IO& io) noexcept {
     }
 
     auto* fiber = io.RunningFiber();
-    CHECK(fiber != nullptr) << "FixedBufferPool::acquire called outside a fiber";
+    TINYIO_CHECK(fiber != nullptr) << "FixedBufferPool::acquire called outside a fiber";
 
     // Park until a slot is handed to us, or the pool is closed.
     fiber->has_handed_slot = false;
@@ -146,7 +146,7 @@ uint16_t FixedBufferPool::AppendRegions(std::vector<iovec>& table) {
     // as consecutive 1 GiB chunks (the last one shorter).
     for (size_t offset = 0; offset < total_bytes_; offset += kOneGiB) {
         const size_t length = std::min(kOneGiB, total_bytes_ - offset);
-        CHECK(table.size() < 65535) << "registered buffer index space exhausted";
+        TINYIO_CHECK(table.size() < 65535) << "registered buffer index space exhausted";
         table.push_back(iovec{.iov_base = base_ + offset, .iov_len = length});
     }
     return first_index_;

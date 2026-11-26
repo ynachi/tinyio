@@ -16,6 +16,7 @@ target_sources(tinyio
         detail/context.cc
         detail/mpsc_queue.hpp
         detail/stack.cc
+        logging.cc
         net/net.cc
         net/tcp_listener.cc
         runtime/buffer_pool.cc
@@ -71,9 +72,6 @@ target_link_libraries(tinyio
         PUBLIC
         tinyio::liburing
         Threads::Threads
-        # YLT is header-only and installs its headers next to tinyio's, so only
-        # the build tree needs its target.
-        "$<BUILD_INTERFACE:yalantinglibs>"
         PRIVATE
         # The strict warning set applies to tinyio's own sources only. Kept out
         # of the export: a static library records its private dependencies in

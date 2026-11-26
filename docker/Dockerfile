@@ -8,8 +8,6 @@ FROM ubuntu:24.04
 ARG LLVM=20
 ENV DEBIAN_FRONTEND=noninteractive
 
-# libgflags-dev is required: the examples link gflags::gflags.
-
 RUN apt-get update \
  && apt-get install -y --no-install-recommends \
         ca-certificates wget gnupg lsb-release software-properties-common \
@@ -21,7 +19,6 @@ RUN apt-get update \
         cmake ninja-build make git pkg-config \
         ccache mold \
         gdb wrk \
-        libgflags-dev \
  && rm -rf /var/lib/apt/lists/* /tmp/llvm.sh
 
 # Unversioned names, so the Makefile and editors need no version suffix.

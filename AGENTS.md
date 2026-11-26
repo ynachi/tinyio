@@ -23,11 +23,8 @@ command per task.
   context switch is hand-written assembly in `src/tinyio/detail/context.cc`);
   verify on a Linux box, not on macOS.
 - Every dependency is declared in `cmake/TinyioDependencies.cmake` and
-  nowhere else. Fetched: liburing, **YLT** (yalantinglibs) for logging and
-  serialization, googletest, and mimalloc when enabled. From the system:
-  gflags, for the examples only. YLT is header-only here and only the easylog
-  and struct_pack modules are reachable; every optional YLT backend is off
-  through the `YLT_ENABLE_*` switches.
+  nowhere else. Fetched: liburing, googletest, and mimalloc when enabled. No
+  other third-party libraries are required at runtime or build time.
 - The pinned liburing is downloaded and configured during CMake configure, so
   `<liburing.h>` resolves for an IDE before the first build.
 - One library target, `tinyio::tinyio`: static by default, shared with
@@ -77,9 +74,6 @@ lists are the specification.
   `tinyio.hpp` is the umbrella and the only include a consumer needs; the
   individual headers moved when the tree was split into folders, so
   `<tinyio/runtime.hpp>` is now `<tinyio/runtime/runtime.hpp>`.
-- `include/ylt/` — YLT's own headers, because the public headers include
-  `<ylt/easylog.hpp>`. YLT's thirdparty and standalone trees (asio, frozen,
-  cinatra, iguana) are not installed.
 - `lib/libtinyio.{a,so}` and `lib/cmake/tinyio/` — the library and its CMake
   package.
 
@@ -99,7 +93,8 @@ visibility would leave the `.so` with nothing to link against.
 
 ## Errors and logging
 
-tinyio uses kio's error handling and YLT's easylog for logging.
+tinyio uses kio's `Result<T>`/`Error` error handling and its own zero-dependency
+logger (`src/tinyio/logging.{hpp,cc}`).
 
 ### Errors
 
@@ -109,7 +104,7 @@ operation that failed, wrapped in `std::expected` as `Result<T>`.
 ```cpp
 auto listener = TcpListener::Bind(8080);
 if (!listener) {
-  ELOGFMT(ERROR, "bind failed: {}", listener.error().Message());
+  TINYIO_LOG(error, "bind failed: {}", listener.error().Message());
   return std::unexpected(listener.error());
 }
 ```
@@ -128,51 +123,31 @@ source location that failed.
 
 ### Logging
 
-Log with easylog's macros directly — `ELOGFMT(INFO, "… {}", value)` — there is
-no tinyio logging wrapper. `ELOGFMT` is the format style, `ELOG`/`ELOGV` the
-stream style. Use `ELOGFMT` when the message needs format specs (`{:<24}`,
-`{:>6.1f}`) and the stream style otherwise.
+tinyio ships a minimal `std::format`-based logger in
+`src/tinyio/logging.{hpp,cc}`:
 
-Three things are worth knowing before touching a log call:
-
-- **easylog has to be initialized.** `src/tinyio/logging.hpp` does it once,
-  before `main`, with INFO and above on the console, no log file and
-  synchronous writes; every public header that pulls in easylog includes it,
-  so logging works out of the box. A program that wants other settings calls
-  `easylog::init_log()` in `main`, which replaces them. Without an
-  `init_log()` call easylog silently drops every record: its default logger
-  never starts the writer thread.
-- **The format backend is pinned to `std::format`.** easylog would use the
-  host's fmt whenever `<fmt/format.h>` is installed, and the fmt that ships
-  with Ubuntu 25.04 (10.1.1) does not compile with clang 21 in the
-  header-only mode easylog forces. `src/tinyio/logging.hpp` keeps fmt out of
-  the include and points `ELOGFMT` at `std::format`, so **always include
-  `tinyio/logging.hpp`, never `<ylt/easylog.hpp>` directly**: a direct include
-  that comes first brings the host's fmt back.
-- **YLT is pinned to the `0.6.1` release tag**, not to a branch. 0.6.1 has the
-  easylog fix for a lost wakeup in `appender::stop()`: the old code set the
-  stop flag while holding the file mutex instead of the queue mutex the writer
-  thread waits on, so the notification could be dropped and `~appender()`
-  would block forever in `join()` — any tinyio program that logged and exited
-  could hang at exit. The same release dropped the `start_thread()` call from
-  easylog's default logger, which is why the initialization above matters.
+- `TINYIO_LOG(level, fmt, ...)` logs at `debug`, `info`, `warn`, or `error`.
+  `fatal` and `off` are rejected at compile time — use `TINYIO_FATAL(...)` for
+  fatal aborts. The level check runs before arguments are evaluated.
+- `TINYIO_FATAL(fmt, ...)` and `TINYIO_CHECK(cond) << ...` (`src/tinyio/check.hpp`)
+  invoke any installed `LogHandler` with `LogLevel::fatal`, write
+  `[FATAL] <basename>:<line>: <message>` and a stack trace to `stderr`, and
+  terminate via `std::abort()`.
+- The default level is `LogLevel::warn` (runtime libraries stay quiet on happy
+  paths), and the default handler prints `<basename>:<line>` to `stderr`.
+  Applications customize both with `SetLogLevel()` and `SetLogHandler()`.
+- `check.hpp` defines `TINYIO_CHECK(...)` only — public headers never define an
+  unprefixed `CHECK` macro.
 
 ### Stack traces
 
-easylog prints a stack trace on a fatal record, from `std::stacktrace` when
-the standard library can link it and from YLT's own backtrace helper
-otherwise. `cmake/TinyioToolchain.cmake` probes which one works at configure
-time: some toolchains ship the `<stacktrace>` header without the matching
-runtime support (GCC 15 headers on a GCC 16 runtime), and then every
-translation unit that reaches easylog's fatal path fails to link.
-
-When the probe fails — for example GCC 15 headers on a GCC 16 runtime, where
-libstdc++ exports no stacktrace symbols at all — the fallback is used and the
-trace shows bare addresses: YLT's `b_stacktrace` zeroes the module base before
-handing the address to `addr2line`, so nothing resolves. On a box whose
-headers and runtime match, `std::stacktrace` is used instead and the trace
-carries function names. The executables are linked with `-rdynamic` so the
-main binary's symbols are in the dynamic symbol table.
+`detail::Fatal()` prints a stack trace on fatal errors and `TINYIO_CHECK`
+failures, from `std::stacktrace` when the standard library links it and from
+POSIX `backtrace_symbols_fd()` otherwise. `cmake/TinyioToolchain.cmake` probes
+`std::stacktrace` at configure time (first bare, then with `-lstdc++exp`) and
+sets `TINYIO_HAVE_STD_STACKTRACE` privately on `tinyio` so no reserved standard
+macro leaks into consumer builds. Executables in top-level builds are linked
+with `-rdynamic` so symbols are visible in the dynamic symbol table.
 
 ## Performance work: tinyio is the baseline
 
@@ -256,7 +231,7 @@ Invariants worth knowing before touching this code:
   one, a stackful runtime does not.
 - **`ReadFixed`/`WriteFixed` only take this runtime's slots.** The kernel
   resolves `buf_index` against this ring's table, so a slot from any other
-  pool is a CHECK failure. A buffer offset outside the slot or a zero length
+  pool is a TINYIO_CHECK failure. A buffer offset outside the slot or a zero length
   is EINVAL; a length past the slot is clamped.
 - **The pool is detached before the fibers are destroyed.** `Detach()` drops
   the waiters and the owner link, so the pool's destructor wakes nobody.

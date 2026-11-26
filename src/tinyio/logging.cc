@@ -1,0 +1,119 @@
+#include "tinyio/logging.hpp"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <mutex>
+
+#if TINYIO_HAVE_STD_STACKTRACE
+#    include <stacktrace>
+#else
+#    include <execinfo.h>
+#    include <unistd.h>
+#endif
+
+namespace tinyio {
+
+namespace {
+
+std::atomic<LogHandler> g_log_handler{nullptr};
+std::mutex g_stderr_mutex;
+
+[[nodiscard]] const char* LevelName(const LogLevel level) noexcept {
+    switch (level) {
+        case LogLevel::debug:
+            return "DEBUG";
+        case LogLevel::info:
+            return "INFO";
+        case LogLevel::warn:
+            return "WARN";
+        case LogLevel::error:
+            return "ERROR";
+        case LogLevel::fatal:
+            return "FATAL";
+        case LogLevel::off:
+            return "OFF";
+    }
+    return "UNKNOWN";
+}
+
+[[nodiscard]] const char* BaseName(const char* path) noexcept {
+    if (path == nullptr) {
+        return "";
+    }
+    const char* slash = std::strrchr(path, '/');
+    return slash != nullptr ? slash + 1 : path;
+}
+
+void DefaultLogHandler(const LogLevel level, const char* file, const int line,
+                       const std::string_view message) noexcept {
+    std::lock_guard<std::mutex> lock(g_stderr_mutex);
+    std::fprintf(stderr, "[%s] %s:%d: %.*s\n", LevelName(level), BaseName(file), line,
+                 static_cast<int>(message.size()), message.data());
+}
+
+void PrintStacktraceToStderr() noexcept {
+#if TINYIO_HAVE_STD_STACKTRACE
+    try {
+        const std::string trace = std::to_string(std::stacktrace::current());
+        if (!trace.empty()) {
+            std::fwrite(trace.data(), 1, trace.size(), stderr);
+            if (trace.back() != '\n') {
+                std::fputc('\n', stderr);
+            }
+        }
+    } catch (...) {
+    }
+#else
+    void* frames[64];
+    const int count = ::backtrace(frames, 64);
+    if (count > 0) {
+        ::backtrace_symbols_fd(frames, count, STDERR_FILENO);
+    }
+#endif
+}
+
+}  // namespace
+
+void SetLogLevel(const LogLevel level) noexcept {
+    detail::g_log_level.store(level, std::memory_order_relaxed);
+}
+
+LogLevel GetLogLevel() noexcept { return detail::g_log_level.load(std::memory_order_relaxed); }
+
+void SetLogHandler(const LogHandler handler) noexcept {
+    g_log_handler.store(handler, std::memory_order_release);
+}
+
+namespace detail {
+
+std::atomic<LogLevel> g_log_level{LogLevel::warn};
+
+void EmitLog(const LogLevel level, const char* file, const int line,
+             const std::string_view message) noexcept {
+    const LogHandler handler = g_log_handler.load(std::memory_order_acquire);
+    if (handler != nullptr) {
+        handler(level, file, line, message);
+        return;
+    }
+    DefaultLogHandler(level, file, line, message);
+}
+
+[[noreturn]] void Fatal(const char* file, const int line, const std::string_view message) noexcept {
+    if (const LogHandler handler = g_log_handler.load(std::memory_order_acquire);
+        handler != nullptr) {
+        handler(LogLevel::fatal, file, line, message);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_stderr_mutex);
+        std::fprintf(stderr, "[FATAL] %s:%d: %.*s\n", BaseName(file), line,
+                     static_cast<int>(message.size()), message.data());
+        std::fflush(stderr);
+        PrintStacktraceToStderr();
+        std::fflush(stderr);
+    }
+    std::abort();
+}
+
+}  // namespace detail
+}  // namespace tinyio

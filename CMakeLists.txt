@@ -19,6 +19,7 @@ list(APPEND CMAKE_MODULE_PATH "${PROJECT_SOURCE_DIR}/cmake")
 option(TINYIO_BUILD_SHARED "Build tinyio as a shared library instead of a static one" OFF)
 option(TINYIO_BUILD_TESTS "Build the test suite" ${PROJECT_IS_TOP_LEVEL})
 option(TINYIO_BUILD_EXAMPLES "Build the example programs" ${PROJECT_IS_TOP_LEVEL})
+option(TINYIO_INSTALL_EXAMPLES "Install example binaries" OFF)
 option(TINYIO_BUILD_BENCH "Build the benchmark servers" OFF)
 option(TINYIO_USE_MIMALLOC "Link mimalloc as the global allocator" OFF)
 option(TINYIO_FETCH_LIBURING "Build a pinned liburing instead of the system one" ON)
@@ -42,17 +43,25 @@ tinyio_configure_sanitizers()
 tinyio_configure_warnings()
 tinyio_configure_dependencies()
 
-# easylog prints a stack trace on a fatal record. Resolving the addresses in
-# it needs the executable's symbols to be in the dynamic symbol table, so every
-# executable is linked with -rdynamic. Without it a crash prints bare
-# addresses and the trace is close to useless.
-set(CMAKE_ENABLE_EXPORTS ON)
+# Fatal aborts print a stacktrace. Resolving executable symbols needs them in the
+# dynamic symbol table (-rdynamic), enabled only for top-level builds.
+if (PROJECT_IS_TOP_LEVEL)
+    set(CMAKE_ENABLE_EXPORTS ON)
+endif ()
 
 #-----------------------------------------
 # Targets
 #----------------------------------------
 # The library, tinyio::tinyio, and its install/export rules.
 add_subdirectory(src/tinyio)
+
+# Header-only helpers (argparse.hpp) shared by the examples and benchmarks.
+# Never installed or exported: not part of the library's public surface.
+if (TINYIO_BUILD_EXAMPLES OR TINYIO_BUILD_BENCH)
+    add_library(tinyio_support INTERFACE)
+    add_library(tinyio::support ALIAS tinyio_support)
+    target_include_directories(tinyio_support INTERFACE "${PROJECT_SOURCE_DIR}/support")
+endif ()
 
 if (TINYIO_BUILD_EXAMPLES)
     add_subdirectory(examples)

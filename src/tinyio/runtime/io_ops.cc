@@ -36,7 +36,7 @@ bool IO::OwnsPool(const FixedBufferPool* pool) const noexcept {
 }
 
 Result<FixedBuffer> IO::TakeFixedBuffer(const size_t slot_size) noexcept {
-    CHECK(!buffer_pools_.empty())
+    TINYIO_CHECK(!buffer_pools_.empty())
         << "take_fixed_buffer: no buffer pool configured (IoOptions::buffer_pools)";
     // No fallback: a slot comes from the class of that exact size, or not at
     // all. A full class never borrows from another one.
@@ -48,7 +48,7 @@ Result<FixedBuffer> IO::TakeFixedBuffer(const size_t slot_size) noexcept {
 }
 
 Result<FixedBuffer> IO::AcquireFixedBuffer(const size_t slot_size) noexcept {
-    CHECK(!buffer_pools_.empty())
+    TINYIO_CHECK(!buffer_pools_.empty())
         << "acquire_fixed_buffer: no buffer pool configured (IoOptions::buffer_pools)";
     // No fallback: the fiber waits for a slot of that exact size. A full
     // class never borrows from another one.
@@ -65,7 +65,8 @@ Result<unsigned int> IO::FixedRange(const FixedBuffer& buf, const size_t len,
     // The slot has to come from one of this runtime's pools: the kernel
     // resolves the buf_index against the table registered with this ring, and
     // a foreign index would name the wrong buffer.
-    CHECK(OwnsPool(buf.Pool())) << op_name << ": the buffer is not registered with this runtime";
+    TINYIO_CHECK(OwnsPool(buf.Pool()))
+        << op_name << ": the buffer is not registered with this runtime";
     // The buffer offset has to land inside the slot, and the length must not
     // be zero: either is an EINVAL. A length that runs past the slot is
     // clamped to what is left of it, so the kernel never touches the next
@@ -80,7 +81,8 @@ Result<unsigned int> IO::FixedRegionRange(const FixedRegion& region,
                                           const char* op_name) const noexcept {
     // Same ownership rule as FixedRange(): the region names a pool, and only
     // a pool of this runtime is registered with this ring.
-    CHECK(OwnsPool(region.Pool())) << op_name << ": the buffer is not registered with this runtime";
+    TINYIO_CHECK(OwnsPool(region.Pool()))
+        << op_name << ": the buffer is not registered with this runtime";
     if (region.Size() == 0) {
         return Error::FailErrno(EINVAL, op_name);
     }

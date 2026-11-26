@@ -1,9 +1,9 @@
 #include <atomic>
-#include <charconv>
 #include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <iostream>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -13,6 +13,8 @@
 #include "tinyio/logging.hpp"
 #include "tinyio/net/tcp_listener.hpp"
 #include "tinyio/runtime/runtime.hpp"
+
+#include "argparse.hpp"
 
 namespace {
 std::atomic_bool g_stop_requested{false};
@@ -33,43 +35,20 @@ struct Options {
 
 void signal_handler(int) { g_stop_requested.store(true, std::memory_order_relaxed); }
 
-uint64_t parse_u64(std::string_view text) {
-    uint64_t value = 0;
-    const auto* first = text.data();
-    const auto* last = text.data() + text.size();
-    const auto [ptr, ec] = std::from_chars(first, last, value);
-    if (ec != std::errc{} || ptr != last) {
-        throw std::invalid_argument("invalid integer argument");
+// Fills `opts`. Returns the exit code when the program must stop right away
+// (--help, or a usage error already reported on stderr).
+std::optional<int> parse_args(int argc, char** argv, Options& opts) {
+    argparse::ArgParser args("Keep-alive HTTP benchmark server.");
+    args.Option("port", opts.port, "port to listen on")
+        .Option("workers", opts.workers, "worker threads")
+        .Option("stack-size", opts.stack_size, "fiber stack size in bytes");
+    if (auto exit_code = args.Parse(argc, argv)) {
+        return exit_code;
     }
-    return value;
-}
-
-Options parse_args(int argc, char** argv) {
-    Options opts;
-    for (int i = 1; i < argc; ++i) {
-        std::string_view arg = argv[i];
-        auto value_for = [&](std::string_view name) -> std::string_view {
-            if (!arg.starts_with(name) || arg.size() <= name.size() || arg[name.size()] != '=') {
-                return {};
-            }
-            return arg.substr(name.size() + 1);
-        };
-
-        if (auto value = value_for("--port"); !value.empty()) {
-            opts.port = static_cast<uint16_t>(parse_u64(value));
-        } else if (auto value = value_for("--workers"); !value.empty()) {
-            opts.workers = static_cast<size_t>(parse_u64(value));
-        } else if (auto value = value_for("--stack-size"); !value.empty()) {
-            opts.stack_size = static_cast<size_t>(parse_u64(value));
-        } else {
-            throw std::invalid_argument("unknown argument");
-        }
-    }
-
     if (opts.workers == 0 || opts.stack_size == 0) {
         throw std::invalid_argument("workers and stack-size must be positive");
     }
-    return opts;
+    return std::nullopt;
 }
 
 tinyio::Result<void> write_all(tinyio::IO& fio, tinyio::UniqueFd& fd,
@@ -127,12 +106,13 @@ void accept_loop(tinyio::IO& worker, uint16_t port, size_t stack_size) {
 
 int main(int argc, char** argv) {
     try {
-        const Options opts = parse_args(argc, argv);
+        Options opts;
+        if (auto exit_code = parse_args(argc, argv, opts)) {
+            return *exit_code;
+        }
         std::signal(SIGINT, signal_handler);
         std::signal(SIGTERM, signal_handler);
         std::signal(SIGPIPE, SIG_IGN);
-
-        easylog::set_console(false);
 
         std::vector<std::jthread> threads;
         std::vector<std::stop_source> stop_sources;

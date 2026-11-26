@@ -163,8 +163,8 @@ decltype(auto) UnwrapExpected(Exp&& exp) noexcept(
     auto&& TINYIO_DETAIL_CAT(_tinyio_try_, id) = (expr);                       \
     if (!TINYIO_DETAIL_CAT(_tinyio_try_, id).has_value()) [[unlikely]] {       \
         const auto& _tinyio_err = TINYIO_DETAIL_CAT(_tinyio_try_, id).error(); \
-        ELOGFMT(ERROR, "{} failed: code={} " fmt, _tinyio_err.Context(),       \
-                _tinyio_err.Value() __VA_OPT__(, ) __VA_ARGS__);               \
+        TINYIO_LOG(error, "{} failed: code={} " fmt, _tinyio_err.Context(),    \
+                   _tinyio_err.Value() __VA_OPT__(, ) __VA_ARGS__);            \
         return std::unexpected(_tinyio_err);                                   \
     }                                                                          \
     auto var = ::tinyio::detail::UnwrapExpected(                               \
@@ -179,8 +179,8 @@ decltype(auto) UnwrapExpected(Exp&& exp) noexcept(
     if (auto&& TINYIO_DETAIL_CAT(_tinyio_try_, id) = (expr);                   \
         !TINYIO_DETAIL_CAT(_tinyio_try_, id).has_value()) [[unlikely]] {       \
         const auto& _tinyio_err = TINYIO_DETAIL_CAT(_tinyio_try_, id).error(); \
-        ELOGFMT(ERROR, "{} failed: code={} " fmt, _tinyio_err.Context(),       \
-                _tinyio_err.Value() __VA_OPT__(, ) __VA_ARGS__);               \
+        TINYIO_LOG(error, "{} failed: code={} " fmt, _tinyio_err.Context(),    \
+                   _tinyio_err.Value() __VA_OPT__(, ) __VA_ARGS__);            \
         return std::unexpected(_tinyio_err);                                   \
     }
 

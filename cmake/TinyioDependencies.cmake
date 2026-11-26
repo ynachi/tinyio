@@ -4,65 +4,14 @@
 #
 #   tinyio::liburing   liburing >= 2.9, pinned and built in the tree by default
 #   Threads::Threads
-#   yalantinglibs      YLT, header-only: easylog, struct_pack
 #   mimalloc-static    TINYIO_USE_MIMALLOC
 #   GTest::gtest       TINYIO_BUILD_TESTS
-#   gflags::gflags     TINYIO_BUILD_EXAMPLES
 include(FetchContent)
 
 function(tinyio_configure_dependencies)
     find_package(Threads REQUIRED)
 
     tinyio_configure_liburing()
-
-    #
-    # YLT (yalantinglibs)
-    #
-    # tinyio uses two YLT modules: easylog for logging and struct_pack for
-    # serialization. YLT is header-only the way we embed it here (FetchContent
-    # -> add_subdirectory): none of it is compiled, the interface target only
-    # carries the include path. The YLT_ENABLE_* switches below turn off every
-    # optional backend YLT could otherwise pull in (OpenSSL, ibverbs, io_uring,
-    # CUDA, PMR, ...), so the only reachable parts are the header modules we
-    # actually use.
-    #
-    message(STATUS "Setting up YLT (yalantinglibs)")
-
-    set(YLT_ENABLE_SSL OFF)
-    set(YLT_ENABLE_NTLS OFF)
-    set(YLT_ENABLE_IBV OFF)
-    set(YLT_ENABLE_URMA OFF)
-    set(YLT_ENABLE_IO_URING OFF)
-    set(YLT_ENABLE_FILE_IO_URING OFF)
-    set(YLT_ENABLE_OWN_RING OFF)
-    set(YLT_ENABLE_CUDA OFF)
-    set(YLT_ENABLE_NVCOMP OFF)
-    set(YLT_ENABLE_ND OFF)
-    set(YLT_ENABLE_PMR OFF)
-    # YLT's own stacktrace support links dl; the YLT_ENABLE_LD macro that
-    # actually turns dladdr on is not one of YLT's switches.
-    set(YLT_ENABLE_DL ON)
-
-    # YLT installs its own headers (include/ylt/...) because tinyio's public
-    # headers include <ylt/easylog.hpp>. Its thirdparty and standalone trees
-    # (asio, frozen, cinatra, iguana) are not reachable from easylog and are
-    # several hundred files, so they stay out of the install.
-    set(INSTALL_THIRDPARTY OFF)
-    set(INSTALL_STANDALONE OFF)
-
-    # Pinned to the 0.6.1 release tag, not the v0.6.1 branch: the branch moves,
-    # the tag does not. 0.6.1 is the first release with the easylog fix for a
-    # lost wakeup in appender::stop(): it set the stop flag while holding the
-    # file mutex instead of the queue mutex the writer thread waits on, so the
-    # notification could be dropped and ~appender() would block forever in
-    # join(). Any tinyio program that logs and exits could hang at exit.
-    FetchContent_Declare(
-            yalantinglibs
-            SYSTEM
-            GIT_REPOSITORY https://github.com/alibaba/yalantinglibs.git
-            GIT_TAG 0.6.1
-            GIT_SHALLOW TRUE)
-    FetchContent_MakeAvailable(yalantinglibs)
 
     #
     # MIMALLOC
@@ -91,18 +40,6 @@ function(tinyio_configure_dependencies)
                 GIT_TAG v1.17.0
                 GIT_SHALLOW TRUE)
         FetchContent_MakeAvailable(googletest)
-    endif ()
-
-    #
-    # GFLAGS
-    #
-    # Only the examples parse flags. gflags comes from the system (libgflags-dev
-    # in the toolchain image); it never reaches the library.
-    if (TINYIO_BUILD_EXAMPLES)
-        # gflags 2.2 only creates the namespaced target (gflags::gflags) when
-        # this is set before find_package.
-        set(GFLAGS_USE_TARGET_NAMESPACE TRUE)
-        find_package(gflags REQUIRED)
     endif ()
 endfunction()
 

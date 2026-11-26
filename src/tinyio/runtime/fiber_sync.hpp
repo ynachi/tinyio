@@ -88,8 +88,7 @@ struct Baton {
                 // The first waiter is parked inside this call, so only a
                 // second fiber can get here. One-shot means one waiter; a
                 // second one would have to be silently dropped.
-                ELOGFMT(FATAL, "Baton: second concurrent Wait() is not allowed (one-shot)");
-                std::abort();
+                TINYIO_FATAL("Baton: second concurrent Wait() is not allowed (one-shot)");
             case State::empty:
                 waiter_ = io_.RunningFiber();
                 state_ = State::waiting;
@@ -122,8 +121,7 @@ struct Baton {
 
     ~Baton() {
         if (state_ == State::waiting) {
-            ELOGFMT(FATAL, "Baton destroyed with its waiter still parked");
-            std::abort();
+            TINYIO_FATAL("Baton destroyed with its waiter still parked");
         }
     }
 
@@ -176,8 +174,7 @@ struct Latch {
 
     ~Latch() {
         if (!waiters_.Empty()) {
-            ELOGFMT(FATAL, "Latch destroyed with fibers waiting");
-            std::abort();
+            TINYIO_FATAL("Latch destroyed with fibers waiting");
         }
     }
 
@@ -242,8 +239,7 @@ struct Semaphore {
 
     ~Semaphore() {
         if (!waiters_.Empty()) {
-            ELOGFMT(FATAL, "Semaphore destroyed with fibers waiting");
-            std::abort();
+            TINYIO_FATAL("Semaphore destroyed with fibers waiting");
         }
     }
 
@@ -334,8 +330,7 @@ struct Mutex {
 
     ~Mutex() {
         if (!waiters_.Empty()) {
-            ELOGFMT(FATAL, "Mutex destroyed with fibers waiting");
-            std::abort();
+            TINYIO_FATAL("Mutex destroyed with fibers waiting");
         }
     }
 
@@ -401,9 +396,8 @@ struct TaskGroup<void> {
         // later invoke on_task_done() through a dangling `this` — a UAF inside
         // a fiber callback is strictly worse than aborting here.
         if (active_tasks_ != 0) {
-            ELOGFMT(FATAL, "TaskGroup destroyed with {} live task(s); call wait() first",
-                    active_tasks_);
-            std::abort();
+            TINYIO_FATAL("TaskGroup destroyed with {} live task(s); call wait() first",
+                         active_tasks_);
         }
     }
 

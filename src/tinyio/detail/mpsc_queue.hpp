@@ -1,28 +1,58 @@
 #pragma once
 
-#ifdef BLOCK_SIZE
-#    undef BLOCK_SIZE
-#endif
+#include <algorithm>
+#include <atomic>
+#include <bit>
+#include <cstddef>
 #include <memory>
+#include <new>
+#include <type_traits>
 #include <utility>
-
-#include <ylt/util/concurrentqueue.h>
 
 namespace tinyio::detail {
 
-/// A bounded, lock-free Multi-Producer Single-Consumer (MPSC) queue.
-/// Wait-free for the consumer, lock-free for producers.
-/// Wraps moodycamel::ConcurrentQueue, taken from YLT: easylog pulls the same
-/// header in, and two copies of it cannot live in one translation unit.
-/// YLT keeps moodycamel under ylt::detail, hence the qualified name.
+/// A bounded Multi-Producer Single-Consumer (MPSC) ring buffer (Vyukov design).
+/// Producers claim a slot with a CAS on enqueue_pos_ and publish it with a release
+/// store on the slot's sequence counter. Not strictly lock-free for the consumer:
+/// a producer preempted between its CAS and its publish store holds up that slot
+/// and everything after it until it resumes (and while IO::post_state_ still
+/// counts the entry, the event loop stays awake until it is published).
 template <typename T>
 class MpscQueue {
-    ylt::detail::moodycamel::ConcurrentQueue<T> queue_;
+    static_assert(std::is_nothrow_move_constructible_v<T>);
+    static_assert(std::is_nothrow_move_assignable_v<T>);
+    static_assert(std::is_nothrow_destructible_v<T>);
+
+    struct alignas(64) Slot {
+        std::atomic<std::size_t> sequence{0};
+        alignas(T) std::byte storage[sizeof(T)]{};
+    };
 
 public:
-    explicit MpscQueue(const size_t capacity = 4096) : queue_(capacity) {}
+    explicit MpscQueue(const std::size_t capacity = 4096)
+        : capacity_(std::bit_ceil(std::max<std::size_t>(capacity, 2U))),
+          mask_(capacity_ - 1U),
+          slots_(std::make_unique<Slot[]>(capacity_)) {  // NOLINT(modernize-avoid-c-arrays)
+        for (std::size_t i = 0; i < capacity_; ++i) {
+            slots_[i].sequence.store(i, std::memory_order_relaxed);
+        }
+    }
 
-    // Disable copy and move
+    ~MpscQueue() noexcept {
+        if (!slots_) {
+            return;
+        }
+        for (;;) {
+            Slot& slot = slots_[dequeue_pos_ & mask_];
+            const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
+            if (static_cast<std::ptrdiff_t>(seq - (dequeue_pos_ + 1U)) != 0) {
+                break;
+            }
+            std::destroy_at(std::launder(reinterpret_cast<T*>(slot.storage)));
+            ++dequeue_pos_;
+        }
+    }
+
     MpscQueue(const MpscQueue&) = delete;
     MpscQueue& operator=(const MpscQueue&) = delete;
     MpscQueue(MpscQueue&&) = delete;
@@ -31,22 +61,56 @@ public:
     /// Enqueue an item. Can be called from any thread.
     /// Returns true on success, false if the queue is full.
     bool Enqueue(T&& data) noexcept {
-        // try_enqueue does not allocate memory. It will fail if the pre-allocated
-        // capacity is exhausted.
-        return queue_.try_enqueue(std::move(data));
+        std::size_t pos = enqueue_pos_.load(std::memory_order_relaxed);
+        for (;;) {
+            Slot& slot = slots_[pos & mask_];
+            const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
+            const auto diff = static_cast<std::ptrdiff_t>(seq - pos);
+            if (diff == 0) {
+                if (enqueue_pos_.compare_exchange_weak(pos, pos + 1U, std::memory_order_relaxed)) {
+                    std::construct_at(reinterpret_cast<T*>(slot.storage), std::move(data));
+                    slot.sequence.store(pos + 1U, std::memory_order_release);
+                    return true;
+                }
+            } else if (diff < 0) {
+                return false;
+            } else {
+                pos = enqueue_pos_.load(std::memory_order_relaxed);
+            }
+        }
     }
 
     /// Try to dequeue an item. Must ONLY be called from the single consumer thread.
-    bool TryDequeue(T& out_data) noexcept { return queue_.try_dequeue(out_data); }
-
-    /// Dequeue up to max_count items. Must ONLY be called from the single consumer thread.
-    size_t TryDequeueBulk(T* out_items, const size_t max_count) noexcept {
-        return queue_.try_dequeue_bulk(out_items, max_count);
+    bool TryDequeue(T& out_data) noexcept {
+        Slot& slot = slots_[dequeue_pos_ & mask_];
+        const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
+        const auto diff = static_cast<std::ptrdiff_t>(seq - (dequeue_pos_ + 1U));
+        if (diff != 0) {
+            return false;
+        }
+        T* ptr = std::launder(reinterpret_cast<T*>(slot.storage));
+        out_data = std::move(*ptr);
+        std::destroy_at(ptr);
+        slot.sequence.store(dequeue_pos_ + capacity_, std::memory_order_release);
+        ++dequeue_pos_;
+        return true;
     }
 
-    /// Consumer-only. Conservative: returns false if any slot has been
-    /// *claimed*, even if its payload isn't published yet.
-    bool Empty() const noexcept { return queue_.size_approx() == 0; }
+    /// Dequeue up to max_count items. Must ONLY be called from the single consumer thread.
+    std::size_t TryDequeueBulk(T* out_items, const std::size_t max_count) noexcept {
+        std::size_t count = 0;
+        while (count < max_count && TryDequeue(out_items[count])) {
+            ++count;
+        }
+        return count;
+    }
+
+private:
+    std::size_t capacity_;
+    std::size_t mask_;
+    std::unique_ptr<Slot[]> slots_;  // NOLINT(modernize-avoid-c-arrays)
+    alignas(64) std::atomic<std::size_t> enqueue_pos_{0};
+    alignas(64) std::size_t dequeue_pos_{0};
 };
 
 }  // namespace tinyio::detail

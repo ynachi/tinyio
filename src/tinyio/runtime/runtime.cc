@@ -66,7 +66,7 @@ IO::~IO() noexcept {
     // Discard any tasks that were posted but not yet spawned.
     // Their destructors release any captured resources before we tear down the ring.
     {
-        ELOGFMT(INFO, "discarding ready tasks, worker {}", id_);
+        TINYIO_LOG(info, "discarding ready tasks, worker {}", id_);
         std::move_only_function<void(IO&) noexcept> fn;
         while (post_queue_->TryDequeue(fn)) {
         }
@@ -87,28 +87,27 @@ IO::~IO() noexcept {
 
     if (is_activated_ && !was_stopping && has_live_work) {
         if (!IsOwnerThread()) {
-            ELOGFMT(ERROR,
-                    "IO #{} destroyed from a non-owner thread with {} live fiber(s) "
-                    "and {} op(s) in-flight — aborting to prevent kernel UAF",
-                    id_, live_fibers_, inflight_ops_);
-            std::abort();
+            TINYIO_FATAL(
+                "IO #{} destroyed from a non-owner thread with {} live fiber(s) "
+                "and {} op(s) in-flight — aborting to prevent kernel UAF",
+                id_, live_fibers_, inflight_ops_);
         }
 
-        ELOGFMT(WARN, "IO #{} destroyed with {} live fiber(s); issuing cancels and draining", id_,
-                live_fibers_);
+        TINYIO_LOG(warn, "IO #{} destroyed with {} live fiber(s); issuing cancels and draining",
+                   id_, live_fibers_);
         CancelAndDrain();
     }
 
     // Only a runtime that never ran gets here with live fibers (spawned, never
     // started): a drain aborts on fibers that are still parked.
     if (live_fibers_ > 0) {
-        ELOGFMT(WARN, "IO #{} teardown: {} fiber(s) never ran", id_, live_fibers_);
+        TINYIO_LOG(warn, "IO #{} teardown: {} fiber(s) never ran", id_, live_fibers_);
     }
 
     // The constructor throws when setup fails, so the ring and the eventfd
     // always exist here.
     io_uring_queue_exit(&ring_);
-    ELOGFMT(INFO, "exited io-uring ring, worker {}", id_);
+    TINYIO_LOG(info, "exited io-uring ring, worker {}", id_);
     {
         // Take the same lock Wake() uses: a poster may still be inside write().
         std::lock_guard<std::mutex> lock(wake_mutex_);
@@ -175,24 +174,25 @@ Result<void> IO::Initialize() noexcept {
         for (auto& pool : buffer_pools_) {
             pool->AppendRegions(table);
             pinned_bytes += pool->AllocatedBytes();
-            ELOGFMT(INFO, "registered a buffer pool of {} x {} bytes", pool->Capacity(),
-                    pool->SlotSize());
+            TINYIO_LOG(info, "registered a buffer pool of {} x {} bytes", pool->Capacity(),
+                       pool->SlotSize());
         }
         if (const int ret = io_uring_register_buffers(&ring_, table.data(),
                                                       static_cast<unsigned int>(table.size()));
             ret < 0) {
-            ELOGFMT(ERROR, "io_uring_register_buffers failed: {} ({} regions, {} bytes pinned){}",
-                    std::strerror(-ret), table.size(), pinned_bytes,
-                    ret == -ENOMEM ? "; check `ulimit -l` (RLIMIT_MEMLOCK) or LimitMEMLOCK= "
-                                     "in the unit file"
-                                   : "");
+            TINYIO_LOG(error,
+                       "io_uring_register_buffers failed: {} ({} regions, {} bytes pinned){}",
+                       std::strerror(-ret), table.size(), pinned_bytes,
+                       ret == -ENOMEM ? "; check `ulimit -l` (RLIMIT_MEMLOCK) or LimitMEMLOCK= "
+                                        "in the unit file"
+                                      : "");
             return Error::FailErrno(-ret, "io_uring_register_buffers");
         }
     }
 
-    ELOGFMT(INFO, "Initialized IO context with {} submission entries (SQPOLL: {})",
-            opts_.sq_entries,
-            (opts_.additional_uring_flags & IORING_SETUP_SQPOLL) ? "enabled" : "disabled");
+    TINYIO_LOG(info, "Initialized IO context with {} submission entries (SQPOLL: {})",
+               opts_.sq_entries,
+               (opts_.additional_uring_flags & IORING_SETUP_SQPOLL) ? "enabled" : "disabled");
 
     return {};
 }
@@ -226,8 +226,8 @@ void IO::CancelAndDrain() noexcept {
             ++inflight_ops_;
             (void)SubmitSqes(false);
         } else {
-            ELOGFMT(ERROR, "cancel SQE alloc failed: [{}] {}", sqe.error().Context(),
-                    sqe.error().Message());
+            TINYIO_LOG(error, "cancel SQE alloc failed: [{}] {}", sqe.error().Context(),
+                       sqe.error().Message());
         }
     }
 
@@ -247,11 +247,10 @@ void IO::DriveToQuiescence(const char* who) noexcept {
         // the ring is torn down, and the kernel would then reference Operation
         // objects that live inside the fibers about to be freed.
         if (!TickCounted(consecutive_errors, who)) {
-            ELOGFMT(FATAL,
-                    "IO #{} {}: {} operation(s) still in flight after {} failed ticks; "
-                    "tearing the ring down now would be a kernel use-after-free",
-                    id_, who, inflight_ops_, consecutive_errors);
-            std::abort();
+            TINYIO_FATAL(
+                "IO #{} {}: {} operation(s) still in flight after {} failed ticks; "
+                "tearing the ring down now would be a kernel use-after-free",
+                id_, who, inflight_ops_, consecutive_errors);
         }
     }
     drain_to_completion_ = false;
@@ -290,9 +289,8 @@ void IO::AbortIfParkedFibers() const noexcept {
                         counts[kind] == 1 ? "" : "s", ids[kind]);
     }
 
-    ELOGFMT(FATAL, "IO #{} quiesced with {} parked fiber(s) and no one left to wake them: {}", id_,
-            live_fibers_, report.empty() ? "unknown" : report);
-    std::abort();
+    TINYIO_FATAL("IO #{} quiesced with {} parked fiber(s) and no one left to wake them: {}", id_,
+                 live_fibers_, report.empty() ? "unknown" : report);
 }
 
 //
@@ -324,8 +322,8 @@ Result<void> IO::Activate() noexcept {
 
     // The eventfd read that lets Wake() interrupt a sleeping loop.
     if (auto res = ArmWakeRead(); !res) {
-        ELOGFMT(WARN, "failed to arm eventfd read: [{}] {}", res.error().Context(),
-                res.error().Message());
+        TINYIO_LOG(warn, "failed to arm eventfd read: [{}] {}", res.error().Context(),
+                   res.error().Message());
     } else {
         (void)SubmitSqes(false);
     }
@@ -351,15 +349,15 @@ void IO::PinToCpu() const {
 
     if (const int rc = pthread_setaffinity_np(pthread_self(), sizeof(cpu_set_t), &cpuset);
         rc != 0) {
-        ELOGFMT(INFO, "Warning: Failed to pin to physical CPU {}: {}", cpu,
-                std::generic_category().message(rc));
+        TINYIO_LOG(warn, "Failed to pin to physical CPU {}: {}", cpu,
+                   std::generic_category().message(rc));
     }
 }
 
 void IO::Run(const std::stop_token& st) noexcept {
     if (auto res = Activate(); !res) {
-        ELOGFMT(ERROR, "failed to activate io uring: [{}] {}", res.error().Context(),
-                res.error().Message());
+        TINYIO_LOG(error, "failed to activate io uring: [{}] {}", res.error().Context(),
+                   res.error().Message());
         return;
     }
 
@@ -369,22 +367,22 @@ void IO::Run(const std::stop_token& st) noexcept {
     int consecutive_errors = 0;
     while (!st.stop_requested()) {
         if (!TickCounted(consecutive_errors, "run")) {
-            ELOGFMT(ERROR, "{} consecutive tick failures; stopping the loop to drain",
-                    consecutive_errors);
+            TINYIO_LOG(error, "{} consecutive tick failures; stopping the loop to drain",
+                       consecutive_errors);
             break;
         }
     }
 
     post_state_.fetch_or(k_post_closed_bit, std::memory_order_acq_rel);
     stopping_.store(true, std::memory_order_release);
-    ELOGFMT(INFO, "Worker {} quiescing...", id_);
+    TINYIO_LOG(info, "Worker {} quiescing...", id_);
     CancelAndDrain();
 }
 
 void IO::RunUntilDone() noexcept {
     if (auto res = Activate(); !res) {
-        ELOGFMT(ERROR, "failed to activate io worker: [{}] {}", res.error().Context(),
-                res.error().Message());
+        TINYIO_LOG(error, "failed to activate io worker: [{}] {}", res.error().Context(),
+                   res.error().Message());
         return;
     }
 

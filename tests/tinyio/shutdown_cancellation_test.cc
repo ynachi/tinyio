@@ -3,6 +3,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <csignal>
 #include <cstdio>
 #include <thread>
 
@@ -115,7 +116,7 @@ Result<void> (IO::* get(ActivateTag))() noexcept;
 // 4. destructor_aborts_wrong_thread
 TEST(ShutdownCancellationTest, DestructorAbortsWrongThread) {
     IoOptions opts;
-    EXPECT_DEATH(
+    EXPECT_EXIT(
         {
             auto io = std::make_unique<IO>(0, opts);
 
@@ -129,7 +130,7 @@ TEST(ShutdownCancellationTest, DestructorAbortsWrongThread) {
             std::thread t([io_ptr = io.release()]() { delete io_ptr; });
             t.join();
         },
-        "");
+        ::testing::KilledBySignal(SIGABRT), "non-owner thread");
 }
 
 // 5. syscall_returns_ecanceled
@@ -223,13 +224,6 @@ static void RunAndStopAfter50ms(IO& io) {
     t.join();
 }
 
-// The runtime's FATAL path exits through easylog's handler, which may turn
-// the abort into a plain non-zero exit: accept any death but a hang.
-static bool DiedWithoutHanging(const int status) {
-    return !WIFEXITED(status) ||
-           (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != k_hung_exit_code);
-}
-
 // 7. A fiber parked on a sync primitive nobody will signal is a deadlock:
 // once the I/O fibers are cancelled the runtime quiesces and aborts. It used
 // to block forever on the eventfd.
@@ -245,7 +239,7 @@ TEST(AbandonedParkTest, StopAbortsInsteadOfHanging) {
             });
             RunAndStopAfter50ms(io);
         },
-        DiedWithoutHanging, "");
+        ::testing::KilledBySignal(SIGABRT), "quiesced with");
 }
 
 TEST(AbandonedParkTest, RunUntilDoneAbortsInsteadOfHanging) {
@@ -258,7 +252,7 @@ TEST(AbandonedParkTest, RunUntilDoneAbortsInsteadOfHanging) {
             ShutdownWatchdog watchdog;
             io.RunUntilDone();
         },
-        DiedWithoutHanging, "");
+        ::testing::KilledBySignal(SIGABRT), "quiesced with");
 }
 
 // 7b. The shutdown abort names the primitive the fiber is stuck on. The
@@ -268,9 +262,6 @@ TEST(ShutdownCancellationTest, AbortNamesTheStuckPrimitive) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(
         {
-            // easylog writes the fatal record to stdout; a death test captures
-            // stderr.
-            (void)::dup2(STDERR_FILENO, STDOUT_FILENO);
             IoOptions opts;
             IO io(0, opts);
             Mutex mu(io);
@@ -283,7 +274,7 @@ TEST(ShutdownCancellationTest, AbortNamesTheStuckPrimitive) {
             (void)io.Spawn([&](IO&) noexcept { (void)mu.Lock(); });
             RunAndStopAfter50ms(io);
         },
-        DiedWithoutHanging, "1 on Mutex \\(fiber [0-9]+\\)");
+        ::testing::KilledBySignal(SIGABRT), "1 on Mutex \\(fiber [0-9]+\\)");
 }
 
 // A pool with a single slot: the holder takes it and the waiter parks.
@@ -297,7 +288,6 @@ TEST(ShutdownCancellationTest, AbortNamesEveryStuckPrimitive) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(
         {
-            (void)::dup2(STDERR_FILENO, STDOUT_FILENO);
             IoOptions opts;
             opts.buffer_pools = {OneSlotPool()};
             IO io(0, opts);
@@ -312,7 +302,7 @@ TEST(ShutdownCancellationTest, AbortNamesEveryStuckPrimitive) {
             (void)io.Spawn([&](IO& rt) noexcept { (void)rt.AcquireFixedBuffer(4096); });
             RunAndStopAfter50ms(io);
         },
-        DiedWithoutHanging,
+        ::testing::KilledBySignal(SIGABRT),
         "1 on Latch \\(fiber [0-9]+\\), 1 on FixedBufferPool \\(fiber [0-9]+\\)");
 }
 

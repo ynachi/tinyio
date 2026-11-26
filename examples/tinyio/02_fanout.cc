@@ -6,12 +6,14 @@
 #include <sys/socket.h>
 
 #include <chrono>
+#include <format>
+#include <iostream>
 #include <string>
 #include <vector>
 
-#include <gflags/gflags.h>
-
 #include "tinyio/tinyio.hpp"
+
+#include "argparse.hpp"
 
 using tinyio::IO;
 using tinyio::Result;
@@ -23,7 +25,7 @@ using tinyio::UniqueFd;
 using namespace std::chrono_literals;
 
 namespace {
-DEFINE_uint64(port, 443, "Port to connect to");
+uint16_t g_port = 443;
 
 struct Target {
     std::string host;
@@ -58,58 +60,63 @@ void run_probes(IO& io) noexcept {
                 return probe_target(fio, t, gate);
             });
             !res) {
-            ELOGFMT(ERROR, "failed to spawn probe for {}: [{}] {}", t.host, res.error().Context(),
-                    res.error().Message());
+            TINYIO_LOG(error, "failed to spawn probe for {}: [{}] {}", t.host,
+                       res.error().Context(), res.error().Message());
         }
     }
 
     // everyone wait here, the line completed before we move on
     if (auto res = probes.Wait(); !res) {
-        ELOGFMT(ERROR, "probe group interrupted: [{}] {}", res.error().Context(),
-                res.error().Message());
+        TINYIO_LOG(error, "probe group interrupted: [{}] {}", res.error().Context(),
+                   res.error().Message());
     }
 
     for (size_t i = 0; i < targets.size(); ++i) {
         if (const auto& slot = probes.Results()[i]; slot && slot->has_value()) {
-            ELOGFMT(INFO, "{:<24} UP    {:>6.1f} ms", targets[i].host, slot->value());
+            std::cout << std::format("{:<24} UP    {:>6.1f} ms\n", targets[i].host, slot->value());
         } else if (slot) {
-            ELOGFMT(INFO, "{:<24} DOWN  ({})", targets[i].host,
-                    slot->error().Value() == ETIMEDOUT ? "timeout" : "refused");
+            std::cout << std::format("{:<24} DOWN  ({})\n", targets[i].host,
+                                     slot->error().Value() == ETIMEDOUT ? "timeout" : "refused");
         }
     }
 }
 }  // namespace
 
 int main(int argc, char** argv) {
-    gflags::ParseCommandLineFlags(&argc, &argv, true);
+    tinyio::SetLogLevel(tinyio::LogLevel::info);
+    std::vector<std::string> hosts;
+    argparse::ArgParser args("Probe hosts concurrently and report UP/DOWN with latency.");
+    args.Option("port", g_port, "TCP port to probe").Positionals(hosts, "HOST", "hosts to probe");
+    if (auto exit_code = args.Parse(argc, argv)) {
+        return *exit_code;
+    }
 
-    if (argc < 2) {
-        ELOGFMT(ERROR, "usage: {} [flags] website1.com website2.com...", argv[0]);
+    if (hosts.empty()) {
+        TINYIO_LOG(error, "usage: {} [--port=443] website1.com website2.com...", argv[0]);
         return 1;
     }
 
     // DNS is blocking -> resolve up front, before the event loop runs.
-    for (int i = 1; i < argc; ++i) {
-        std::string host = argv[i];
-        auto a = tinyio::ResolveIp(host, static_cast<uint16_t>(FLAGS_port));
+    for (const auto& host : hosts) {
+        auto a = tinyio::ResolveIp(host, g_port);
         if (!a) {
-            ELOGFMT(ERROR, "{:<24} resolve failed ({})", host, a.error().Value());
+            TINYIO_LOG(error, "{:<24} resolve failed ({})", host, a.error().Value());
             continue;
         }
-        targets.push_back({std::move(host), *a});
+        targets.push_back({host, *a});
     }
 
     if (targets.empty()) {
-        ELOGFMT(ERROR, "no valid targets to probe");
+        TINYIO_LOG(error, "no valid targets to probe");
         return 1;
     }
 
-    ELOGFMT(INFO, "probing {} target(s) on port {}", targets.size(), FLAGS_port);
+    TINYIO_LOG(info, "probing {} target(s) on port {}", targets.size(), g_port);
 
     IO io{0, tinyio::IoOptions{}};
 
     if (auto res = io.Spawn(run_probes); !res.has_value()) {
-        ELOGFMT(ERROR, "failed to spawn: [{}] {}", res.error().Context(), res.error().Message());
+        TINYIO_LOG(error, "failed to spawn: [{}] {}", res.error().Context(), res.error().Message());
         return 1;
     }
 

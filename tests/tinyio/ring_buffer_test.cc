@@ -112,7 +112,5 @@ TEST(RingBufferTest, WorksWithPointers) {
 }
 
 TEST(RingBufferDeathTest, RejectsNonPowerOfTwoCapacity) {
-    // No message match: easylog may write the fatal record to a sink other
-    // than stderr. Dying at all is the contract.
-    EXPECT_DEATH(RingBuffer<int>{3}, "");
+    EXPECT_DEATH(RingBuffer<int>{3}, "power of two");
 }

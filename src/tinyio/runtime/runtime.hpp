@@ -73,7 +73,7 @@ struct IoOptions {
     /// max resume per tick
     std::size_t batch_max_size = 128;
 
-    /// Capacity for the cross-thread post queue (must be power of 2)
+    /// Capacity for the cross-thread post queue (rounded up to a power of two)
     std::size_t post_queue_capacity = 4096;
 
     // Liburing auto wakeup the kernel thread so no need to manually do it
@@ -542,7 +542,7 @@ private:
     /// Aborts if called on a fiber parked in IO::Syscall (WaitKind::io),
     /// preventing premature wakeup while the kernel still holds &fiber->operation.
     void Unpark(detail::fiber::Fiber* f) noexcept {
-        CHECK(f != nullptr && f->wait_kind != detail::fiber::WaitKind::io)
+        TINYIO_CHECK(f != nullptr && f->wait_kind != detail::fiber::WaitKind::io)
             << "IO::Unpark called on a fiber waiting on in-flight kernel I/O";
         f->wait_kind = detail::fiber::WaitKind::none;
         PushReady(f);
@@ -599,8 +599,9 @@ private:
     //   current_fiber_.
     // - Outside a fiber there is nothing to suspend.
     void CheckCanSubmit(const char* op_name) const noexcept {
-        CHECK(IsOwnerThread()) << op_name << ": called from a thread that does not own this IO";
-        CHECK(current_fiber_ != nullptr) << op_name << ": called outside a fiber";
+        TINYIO_CHECK(IsOwnerThread())
+            << op_name << ": called from a thread that does not own this IO";
+        TINYIO_CHECK(current_fiber_ != nullptr) << op_name << ": called outside a fiber";
     }
 
     // Internal executor for I/O operations: SQE acquisition, fiber suspension

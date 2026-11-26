@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -17,6 +18,8 @@
 #include "tinyio/net/fd.hpp"
 #include "tinyio/runtime/fiber_sync.hpp"
 #include "tinyio/runtime/runtime.hpp"
+
+#include "argparse.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -27,42 +30,20 @@ struct Options {
     std::size_t block = 64ull * 1024ull;
 };
 
-std::uint64_t parse_size(std::string_view s) {
-    std::uint64_t multiplier = 1;
-    if (!s.empty()) {
-        const char suffix = s.back();
-        if (suffix == 'k' || suffix == 'K') {
-            multiplier = 1024;
-            s.remove_suffix(1);
-        } else if (suffix == 'm' || suffix == 'M') {
-            multiplier = 1024ull * 1024ull;
-            s.remove_suffix(1);
-        } else if (suffix == 'g' || suffix == 'G') {
-            multiplier = 1024ull * 1024ull * 1024ull;
-            s.remove_suffix(1);
-        }
-    }
-    return std::stoull(std::string{s}) * multiplier;
-}
-
-Options parse_args(int argc, char** argv) {
-    Options opts;
-    for (int i = 1; i < argc; ++i) {
-        const std::string arg = argv[i];
-        if (arg.starts_with("--path=")) {
-            opts.path = arg.substr(std::strlen("--path="));
-        } else if (arg.starts_with("--bytes=")) {
-            opts.bytes = parse_size(arg.substr(std::strlen("--bytes=")));
-        } else if (arg.starts_with("--block=")) {
-            opts.block = static_cast<std::size_t>(parse_size(arg.substr(std::strlen("--block="))));
-        } else {
-            throw std::invalid_argument("unknown argument: " + arg);
-        }
+// Fills `opts`. Returns the exit code when the program must stop right away
+// (--help, or a usage error already reported on stderr).
+std::optional<int> parse_args(int argc, char** argv, Options& opts) {
+    argparse::ArgParser args("Sequential O_DIRECT write benchmark. Sizes accept k/M/G suffixes.");
+    args.Option("path", opts.path, "file to write")
+        .Option("bytes", opts.bytes, "total bytes to write", argparse::ParseByteSize<std::uint64_t>)
+        .Option("block", opts.block, "bytes per write", argparse::ParseByteSize<std::size_t>);
+    if (auto exit_code = args.Parse(argc, argv)) {
+        return exit_code;
     }
     if (opts.block == 0 || opts.bytes == 0) {
         throw std::invalid_argument("bytes and block must be positive");
     }
-    return opts;
+    return std::nullopt;
 }
 
 void prepare_file(const std::filesystem::path& path, std::uint64_t bytes) {
@@ -213,15 +194,16 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::span<const std::by
 int main(int argc, char** argv) {
     void* ptr = nullptr;
     try {
-        const auto opts = parse_args(argc, argv);
+        Options opts;
+        if (auto exit_code = parse_args(argc, argv, opts)) {
+            return *exit_code;
+        }
 
         if (::posix_memalign(&ptr, 4096, opts.block) != 0) {
             throw std::runtime_error("posix_memalign failed");
         }
         std::memset(ptr, 0x42, opts.block);
         std::span<const std::byte> block(static_cast<const std::byte*>(ptr), opts.block);
-
-        easylog::set_console(false);
 
         std::cout << "Benchmarking disk write (O_DIRECT, sequential per fiber):\n"
                   << "  Total bytes : " << opts.bytes << '\n'

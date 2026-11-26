@@ -211,9 +211,6 @@ TEST(CrossThreadPostTest, PostQueueFull) {
         }
     }
 
-    // With moodycamel::ConcurrentQueue, capacity is a hint.
-    // try_enqueue does not allocate, so it will eventually fail.
-    // But blocks are size 32, so capacity 16 usually yields 32 slots.
-    EXPECT_GE(success_count, 16);
-    EXPECT_LT(success_count, 100);
+    // MpscQueue rounds capacity to a power of two; 16 is exact.
+    EXPECT_EQ(success_count, 16);
 }

@@ -86,7 +86,7 @@ Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
 
 Result<void> server_loop(IO& fio, uint16_t port) {
     TRY_LOG_ERR(server_fd, TcpListener::Bind(port, "0.0.0.0", 4096), "bind");
-    ELOGFMT(INFO, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
+    TINYIO_LOG(info, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
 
     // Accept until the runtime stops (Accept then fails with ECANCELED). Each
     // client gets its own fiber.
@@ -105,7 +105,6 @@ Result<void> server_loop(IO& fio, uint16_t port) {
 }
 
 int main(int argc, char* argv[]) {
-    easylog::set_console(false);
     std::signal(SIGINT, signal_handler);
     std::signal(SIGTERM, signal_handler);
     std::signal(SIGPIPE, SIG_IGN);
@@ -139,6 +138,7 @@ int main(int argc, char* argv[]) {
         worker.Run(st.get_token());
         t.join();
     } else if (mode == "server") {
+        tinyio::SetLogLevel(tinyio::LogLevel::info);
         constexpr size_t num_threads = 4;
         constexpr uint16_t port = 8082;
         std::vector<std::jthread> threads;

@@ -23,7 +23,6 @@
 
 #include <algorithm>
 #include <array>
-#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -34,7 +33,6 @@
 #include <span>
 #include <stdexcept>
 #include <string>
-#include <string_view>
 #include <system_error>
 #include <vector>
 
@@ -42,6 +40,8 @@
 #include "tinyio/net/fd.hpp"
 #include "tinyio/runtime/fiber_sync.hpp"
 #include "tinyio/runtime/runtime.hpp"
+
+#include "argparse.hpp"
 
 namespace {
 using Clock = std::chrono::steady_clock;
@@ -350,47 +350,22 @@ bool print_summary(const char* scenario, const char* backend, std::size_t depth,
     return errors == 0 && short_reads == 0 && corrupt == 0;
 }
 
-std::size_t number(std::string_view text) {
-    std::size_t value = 0;
-    auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
-    if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size()) {
-        throw std::invalid_argument("expected a positive integer");
-    }
-    return value;
-}
-
 }  // namespace
 
 int main(int argc, char** argv) {
     try {
         Config config;
-        for (int index = 1; index < argc; ++index) {
-            std::string_view option(argv[index]);
-            if (option == "--help") {
-                std::puts(
-                    "tinyio_disk_read_bench [--operations N] [--repeats N] [--file-mib N]\n"
-                    "Mirrors coro_io's coro_file_bench: 4 KiB O_DIRECT, QD 1/32/128.\n"
-                    "The data file is created in the current working directory.");
-                return 0;
-            }
-            if (++index == argc) {
-                throw std::invalid_argument("missing option value");
-            }
-            if (option == "--operations") {
-                config.operations = number(argv[index]);
-            } else if (option == "--repeats") {
-                config.repeats = number(argv[index]);
-            } else if (option == "--file-mib") {
-                config.file_mib = number(argv[index]);
-            } else if (option == "--uring-flags") {
-                config.flags = static_cast<unsigned>(number(argv[index]));
-            } else if (option == "--file") {
-                config.file_path = argv[index];
-            } else if (option == "--scenario") {
-                config.scenario = static_cast<int>(number(argv[index]));
-            } else {
-                throw std::invalid_argument("unknown option");
-            }
+        argparse::ArgParser args(
+            "Mirrors coro_io's coro_file_bench: 4 KiB O_DIRECT, QD 1/32/128.\n"
+            "The data file is created in the current working directory.");
+        args.Option("operations", config.operations, "reads per run (128..2000000)")
+            .Option("repeats", config.repeats, "runs per scenario (1..20)")
+            .Option("file-mib", config.file_mib, "data file size in MiB (1..1024)")
+            .Option("uring-flags", config.flags, "io_uring setup flags, 0 = tinyio's default")
+            .Option("file", config.file_path, "read this existing file instead of creating one")
+            .Option("scenario", config.scenario, "run only scenario 0..4, -1 = all");
+        if (auto exit_code = args.Parse(argc, argv)) {
+            return *exit_code;
         }
         if (config.operations < 128 || config.operations > 2000000 || !config.repeats ||
             config.repeats > 20 || !config.file_mib || config.file_mib > 1024) {
@@ -399,7 +374,6 @@ int main(int argc, char** argv) {
         }
 
         DataFile data(config.file_mib * 1024 * 1024 / kBlockSize, config.file_path);
-        easylog::set_console(false);
         std::printf(
             "tinyio disk bench, operations/run=%zu, repeats=%zu, file=%zu MiB, cwd=%s, "
             "uring_flags=%u\n",

@@ -1,8 +1,6 @@
 @PACKAGE_INIT@
 
-# tinyio's public headers include <ylt/easylog.hpp> and <liburing.h>.
-# YLT installs its own headers into the same include directory as tinyio's,
-# so liburing is what a consumer still has to provide.
+# tinyio depends only on Threads and liburing (>= 2.9).
 include(CMakeFindDependencyMacro)
 
 find_dependency(Threads)

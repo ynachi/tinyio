@@ -2,6 +2,14 @@ tinyio_add_test(buffer_pool_tests
         buffer_pool_test.cc
 )
 
+tinyio_add_test(logging_tests
+        logging_test.cc
+)
+
+tinyio_add_test(mpsc_queue_tests
+        mpsc_queue_test.cc
+)
+
 tinyio_add_test(context_tests
         context_test.cc
         # Switch() calls a .hidden symbol, so a shared libtinyio.so cannot

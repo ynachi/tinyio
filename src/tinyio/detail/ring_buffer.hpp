@@ -50,8 +50,7 @@ public:
     explicit RingBuffer(const std::uint64_t initial_capacity = k_default_initial_capacity) noexcept
         : initial_cap_(initial_capacity) {
         if (initial_capacity == 0 || (initial_capacity & (initial_capacity - 1)) != 0) {
-            ELOGFMT(FATAL, "RingBuffer capacity must be a power of two, got {}", initial_capacity);
-            std::abort();
+            TINYIO_FATAL("RingBuffer capacity must be a power of two, got {}", initial_capacity);
         }
     }
 
@@ -95,9 +94,8 @@ private:
     void Grow() noexcept {
         const std::uint64_t new_cap = cap_ == 0 ? initial_cap_ : cap_ * 2;
         if (new_cap > k_max_capacity) {
-            ELOGFMT(FATAL, "RingBuffer refuses to grow past {} entries (runaway enqueue?)",
-                    k_max_capacity);
-            std::abort();
+            TINYIO_FATAL("RingBuffer refuses to grow past {} entries (runaway enqueue?)",
+                         k_max_capacity);
         }
 
         // for_overwrite: no point zeroing slots that are written before read.
