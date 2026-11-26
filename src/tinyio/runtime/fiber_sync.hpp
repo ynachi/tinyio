@@ -82,7 +82,8 @@ struct Baton {
     /// baton is already posted.
     void Wait() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Baton::Wait called from a foreign thread";
-        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Baton::Wait called outside a fiber";
+        auto* fiber = detail::SchedulerAccess::RunningFiber(io_);
+        TINYIO_CHECK(fiber != nullptr) << "Baton::Wait called outside a fiber";
         switch (state_) {
             case State::posted:
                 return;
@@ -92,9 +93,9 @@ struct Baton {
                 // second one would have to be silently dropped.
                 TINYIO_FATAL("Baton: second concurrent Wait() is not allowed (one-shot)");
             case State::empty:
-                waiter_ = io_.RunningFiber();
+                waiter_ = fiber;
                 state_ = State::waiting;
-                io_.ParkRunning(detail::fiber::WaitKind::baton);
+                detail::SchedulerAccess::ParkRunning(io_, detail::fiber::WaitKind::baton);
                 return;
         }
     }
@@ -116,7 +117,7 @@ struct Baton {
         }
         state_ = State::posted;
         if (waiter_ != nullptr) {
-            io_.Unpark(std::exchange(waiter_, nullptr));
+            detail::SchedulerAccess::Unpark(io_, std::exchange(waiter_, nullptr));
         }
     }
 
@@ -175,9 +176,10 @@ struct Latch {
 
     void Wait() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Latch::Wait called from a foreign thread";
-        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Latch::Wait called outside a fiber";
+        TINYIO_CHECK(detail::SchedulerAccess::RunningFiber(io_) != nullptr)
+            << "Latch::Wait called outside a fiber";
         if (count_ > 0) {
-            io_.ParkOn(waiters_, detail::fiber::WaitKind::latch);
+            detail::SchedulerAccess::ParkOn(io_, waiters_, detail::fiber::WaitKind::latch);
         }
     }
 
@@ -190,13 +192,14 @@ struct Latch {
 private:
     void DrainWaiters() noexcept {
         while (!waiters_.Empty()) {
-            io_.Unpark(waiters_.PopFront());
+            auto* fiber = waiters_.PopFront()->fiber;
+            detail::SchedulerAccess::Unpark(io_, fiber);
         }
     }
 
     IO& io_;
     std::ptrdiff_t count_;
-    FiberWaitQueue waiters_;
+    detail::fiber::FiberWaitQueue waiters_;
 };
 
 /// @brief A counting gate. Limits how many fibers may be in a critical section
@@ -227,18 +230,20 @@ struct Semaphore {
     // Decrements count. Suspends if count == 0.
     void Acquire() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Semaphore::Acquire called from a foreign thread";
-        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Semaphore::Acquire called outside a fiber";
+        TINYIO_CHECK(detail::SchedulerAccess::RunningFiber(io_) != nullptr)
+            << "Semaphore::Acquire called outside a fiber";
         if (count_ > 0) {
             --count_;
             return;
         }
-        io_.ParkOn(waiters_, detail::fiber::WaitKind::semaphore);
+        detail::SchedulerAccess::ParkOn(io_, waiters_, detail::fiber::WaitKind::semaphore);
     }
 
     // Increments count. Wakes one waiter if any.
     void Release() noexcept {
         if (!waiters_.Empty()) {
-            io_.Unpark(waiters_.PopFront());
+            auto* fiber = waiters_.PopFront()->fiber;
+            detail::SchedulerAccess::Unpark(io_, fiber);
         } else {
             ++count_;
         }
@@ -262,7 +267,7 @@ struct Semaphore {
 private:
     IO& io_;
     std::ptrdiff_t count_;
-    FiberWaitQueue waiters_;
+    detail::fiber::FiberWaitQueue waiters_;
 };
 
 /// @brief Mutual exclusion for shared state across fibers
@@ -290,12 +295,13 @@ struct Mutex {
 
     void Lock() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "Mutex::Lock called from a foreign thread";
-        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Mutex::Lock called outside a fiber";
+        TINYIO_CHECK(detail::SchedulerAccess::RunningFiber(io_) != nullptr)
+            << "Mutex::Lock called outside a fiber";
         if (!held_) {
             held_ = true;
             return;
         }
-        io_.ParkOn(waiters_, detail::fiber::WaitKind::mutex);
+        detail::SchedulerAccess::ParkOn(io_, waiters_, detail::fiber::WaitKind::mutex);
     }
 
     void Unlock() noexcept {
@@ -303,7 +309,8 @@ struct Mutex {
         if (!waiters_.Empty()) {
             // Ownership transfers directly to the woken fiber, so held_
             // intentionally stays true.
-            io_.Unpark(waiters_.PopFront());
+            auto* fiber = waiters_.PopFront()->fiber;
+            detail::SchedulerAccess::Unpark(io_, fiber);
         } else {
             held_ = false;
         }
@@ -357,7 +364,7 @@ struct Mutex {
 private:
     IO& io_;
     bool held_{false};
-    FiberWaitQueue waiters_;
+    detail::fiber::FiberWaitQueue waiters_;
 };
 
 /// @brief Ties fiber lifetime to a lexical scope. Ensures that spawned child fibers
@@ -409,9 +416,10 @@ struct TaskGroup<void> {
     // Suspends calling fiber until all spawned children have finished.
     void Wait() noexcept {
         TINYIO_CHECK(io_.IsOwnerThread()) << "TaskGroup::Wait called from a foreign thread";
-        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "TaskGroup::Wait called outside a fiber";
+        TINYIO_CHECK(detail::SchedulerAccess::RunningFiber(io_) != nullptr)
+            << "TaskGroup::Wait called outside a fiber";
         if (active_tasks_ > 0) {
-            io_.ParkOn(waiters_, detail::fiber::WaitKind::task_group);
+            detail::SchedulerAccess::ParkOn(io_, waiters_, detail::fiber::WaitKind::task_group);
         }
     }
 
@@ -430,14 +438,15 @@ private:
         --active_tasks_;
         if (active_tasks_ == 0) {
             while (!waiters_.Empty()) {
-                io_.Unpark(waiters_.PopFront());
+                auto* fiber = waiters_.PopFront()->fiber;
+                detail::SchedulerAccess::Unpark(io_, fiber);
             }
         }
     }
 
     IO& io_;
     std::ptrdiff_t active_tasks_ = 0;
-    FiberWaitQueue waiters_;
+    detail::fiber::FiberWaitQueue waiters_;
 };
 
 // Deduction guide for TaskGroup (deduces to TaskGroup<void>)

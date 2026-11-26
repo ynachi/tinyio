@@ -77,6 +77,16 @@ public:
         return true;
     }
 
+    /// Peeks the item at @p offset slots from the head without popping it.
+    /// Returns false when @p offset >= Size().
+    [[nodiscard]] bool Peek(const std::uint64_t offset, T& out) const noexcept {
+        if (offset >= Size()) {
+            return false;
+        }
+        out = slots_[(head_ + offset) & (cap_ - 1)];
+        return true;
+    }
+
     /// Drops every item and keeps the storage.
     void Clear() noexcept { head_ = tail_ = 0; }
 

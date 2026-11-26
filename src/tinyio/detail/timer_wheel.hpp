@@ -8,6 +8,7 @@
 #include <optional>
 #include <vector>
 
+#include "tinyio/check.hpp"
 #include "tinyio/detail/fiber.hpp"
 
 namespace tinyio::detail {
@@ -66,9 +67,11 @@ public:
         }
         const size_t idx = SlotOf(deadline_ns);
         Slot& slot = slots_[idx];
+        TINYIO_CHECK(slot.size() < std::numeric_limits<std::uint32_t>::max())
+            << "TimerWheel slot overflow";
         f->operation.deadline_ns = deadline_ns;
         f->timer_armed = true;
-        f->timer_index = slot.size();
+        f->timer_index = static_cast<std::uint32_t>(slot.size());
         slot.push_back(f);
         occupied_[idx >> 6U] |= (uint64_t{1} << (idx & 63U));
         ++armed_;

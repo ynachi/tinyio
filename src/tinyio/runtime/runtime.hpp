@@ -11,7 +11,6 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
-#include <mutex>
 #include <new>
 #include <optional>
 #include <thread>
@@ -37,6 +36,7 @@ struct SocketAddress;
 namespace detail {
 template <typename T>
 class MpscQueue;
+struct SchedulerAccess;
 }  // namespace detail
 
 template <class Fn>
@@ -116,18 +116,7 @@ struct IoOptions {
 };
 
 class IO final {
-    friend class FixedBuffer;
-    friend class FixedBufferPool;
-    friend struct Baton;
-    friend struct Latch;
-    friend struct Mutex;
-    friend struct Semaphore;
-    template <typename T>
-    friend struct TaskGroup;
-    // The fiber lifecycle test checks that a large capture is built on the
-    // fiber's own stack, which needs the running fiber. Keeping the hook
-    // private means the test has to be a friend.
-    friend class FiberTest;
+    friend struct detail::SchedulerAccess;
 
 public:
     /// Constructs an uninitialized Runtime shell; create() performs actual initialization.
@@ -168,7 +157,7 @@ public:
         const auto high = reinterpret_cast<std::uintptr_t>(fiber->stack.high);
         const auto low = reinterpret_cast<std::uintptr_t>(fiber->stack.low);
         if (sizeof(Task) > (high - low) / 2U) {
-            RecycleUnstartedFiber(fiber);
+            ReleaseOrRecycleFiber(fiber);
             return Error::FailErrno(ENOMEM, "spawn");
         }
 
@@ -179,10 +168,10 @@ public:
         try {
             placed = ::new (task_mem) Task(std::forward<Fn>(fn));
         } catch (const std::bad_alloc&) {
-            RecycleUnstartedFiber(fiber);
+            ReleaseOrRecycleFiber(fiber);
             return Error::FailErrno(ENOMEM, "spawn");
         } catch (...) {
-            RecycleUnstartedFiber(fiber);
+            ReleaseOrRecycleFiber(fiber);
             return Error::FailErrno(EINVAL, "spawn");
         }
 
@@ -214,7 +203,13 @@ public:
     /// The callable is enqueued in a bounded MPSC ring and will be spawned
     /// as a fiber on the next tick() on the owner thread. The owner thread is
     /// woken up via the internal eventfd if it is currently sleeping.
-    /// Callers must ensure all Post() calls happen-before ~IO() starts.
+    ///
+    /// Lifetime: a Post() still in progress when Run() stops is safe. Run()
+    /// refuses new posts, then waits for in-progress ones to land before it
+    /// returns, and Post() touches nothing in this IO after the task is
+    /// published. Even so, no Post() may start once ~IO() has begun. An IO
+    /// driven only by RunUntilDone() never closes its queue, so there every
+    /// Post() must return before ~IO() begins.
     ///
     /// @return true if the task was successfully enqueued; false on OOM or when stopping.
     template <class Fn>
@@ -523,18 +518,20 @@ private:
     static constexpr uint64_t k_wakeup_sentinel = 0xDEAD'C0DE'DEAD'C0DEULL;
     static constexpr uint64_t k_fiber_cancel_sentinel = 0xDEAD'C0DE'DEAD'C0CCULL;
     static constexpr uint64_t k_post_closed_bit = 1ULL << 63U;
+    static constexpr uint64_t k_sleeping_bit = 1ULL << 62U;
+    static constexpr uint64_t k_post_count_mask = ~(k_post_closed_bit | k_sleeping_bit);
 
     /// Consecutive tick failures tolerated before the runtime gives up on a
     /// drain. A tick error used to abandon the drain on the first one, which
     /// left operations in flight while the ring was torn down.
     static constexpr int k_max_tick_errors = 3;
 
-    /// @name Internal scheduler hooks for synchronization primitives.
+    /// @name Internal scheduler hooks exposed via detail::SchedulerAccess.
     /// @note Not for application code. Owner-thread only.
     ///@{
     [[nodiscard]] detail::fiber::Fiber* RunningFiber() const noexcept { return current_fiber_; }
 
-    /// Park the running fiber. Caller must have enqueued it on a wait list first.
+    /// Park the running fiber. Caller must have enqueued its wait node first.
     ///
     /// @p reason says WHAT the fiber is parked on. It costs nothing: the
     /// reason is written into the fiber that is parking, and a runtime that
@@ -550,31 +547,18 @@ private:
 
     /// Make a sync-parked fiber runnable again.
     /// Aborts if called on a fiber parked in IO::Syscall (WaitKind::io),
-    /// preventing premature wakeup while the kernel still holds &fiber->operation.
+    /// preventing premature wakeup while the kernel still holds this Fiber*.
     void Unpark(detail::fiber::Fiber* f) noexcept {
         TINYIO_CHECK(f != nullptr && f->wait_kind != detail::fiber::WaitKind::io)
             << "IO::Unpark called on a fiber waiting on in-flight kernel I/O";
         f->wait_kind = detail::fiber::WaitKind::none;
         PushReady(f);
     }
-
-    /// Parks the running fiber on @p waiters until someone pops and unparks it.
-    ///
-    /// A park is not cancelled by shutdown: only the primitive wakes it. A fiber
-    /// still parked once the runtime has quiesced has no one left to wake it,
-    /// and the runtime aborts (see IO::AbortIfParkedFibers()).
-    ///
-    /// @p reason names the primitive the fiber is parked on, so a runtime that
-    /// aborts can say WHICH primitive is stuck instead of printing a count.
-    void ParkOn(FiberWaitQueue& waiters, const detail::fiber::WaitKind reason) noexcept {
-        waiters.PushBack(RunningFiber());
-        ParkRunning(reason);
-    }
+    ///@}
 
     //
     // IO Uring management
     //
-    io_uring ring_{};
     /// Submits pending SQEs and, when nothing is runnable, sleeps until a
     /// completion arrives.
     Result<void> SubmitOrWait() noexcept;
@@ -623,7 +607,7 @@ private:
                       const std::chrono::nanoseconds timeout = {}) noexcept {
         CheckCanSubmit(op_name);
 
-        if (stopping_) {
+        if (stopping_.load(std::memory_order_relaxed)) {
             return Error::FailErrno(ECANCELED, op_name);
         }
 
@@ -632,15 +616,14 @@ private:
         TRY_LOG_ERR(sqe, GetSqe(), "failed to get sqe: io ops [{}]", op_name);
 
         detail::fiber::Operation& op = current_fiber_->operation;
-        op = detail::fiber::Operation{};
-        op.fiber = current_fiber_;
+        op.timed_out = false;
 
         std::forward<Prep>(prep)(sqe);
-        io_uring_sqe_set_data64(sqe, reinterpret_cast<__u64>(&op));
+        io_uring_sqe_set_data64(sqe, reinterpret_cast<__u64>(current_fiber_));
 
         if (timeout.count() > 0) {
-            timer_wheel_.Arm(current_fiber_, detail::SaturatingAddNs(
-                                                 NowNs(), static_cast<uint64_t>(timeout.count())));
+            timer_wheel_->Arm(current_fiber_, detail::SaturatingAddNs(
+                                                  NowNs(), static_cast<uint64_t>(timeout.count())));
         }
 
         current_fiber_->state = detail::fiber::FiberState::waiting;
@@ -676,73 +659,60 @@ private:
     }
 
     [[nodiscard]] bool HasPendingPosts() const noexcept {
-        return (post_state_.load(std::memory_order_acquire) & ~k_post_closed_bit) != 0;
+        return (post_state_.load(std::memory_order_acquire) & k_post_count_mask) != 0;
     }
 
-    /// Per-op timeout bookkeeping. Owner-thread only.
-    detail::TimerWheel timer_wheel_;
+    // -----------------------------------------------------------------------
+    // 1. Owner-thread hot loop state
+    // -----------------------------------------------------------------------
+    alignas(64) io_uring ring_{};
+    detail::context::Context scheduler_context_{};
+    detail::fiber::Fiber* current_fiber_ = nullptr;
+    std::size_t live_fibers_ = 0;
+    std::size_t inflight_ops_ = 0;
     uint64_t cached_now_ns_ = 0;
-
-    //
-    // event fd for cross-thread signaling
-    //
-    // wake_mutex_ serializes Wake() against the destructor: a thread that is
-    // still inside Wake() must not write to an eventfd the destructor has
-    // already closed (and whose number may already have been recycled).
-    //
-    int wake_fd_{-1};
+    FiberId next_fiber_id_ = 1;
+    /// Fibers waiting for CPU time, oldest first.
+    detail::RingBuffer<detail::fiber::Fiber*> ready_queue_{1024};
+    /// Finished fibers kept with their stack for reuse (LIFO).
+    std::vector<detail::fiber::Fiber*> idle_fibers_;
+    /// Per-op timeout bookkeeping. Owner-thread only (allocated separately to
+    /// keep the 12 KiB wheel out of IO's hot cache lines).
+    std::unique_ptr<detail::TimerWheel> timer_wheel_;
     uint64_t wake_value_{0};
-    std::mutex wake_mutex_;
-
-    //
-    // Lifecycle
-    //
-    bool ring_initialized_{false};
     bool wake_armed_{false};
-    bool is_activated_{false};
     /// When true, a tick returns instead of sleeping once the runtime has
     /// nothing left to do. RunUntilDone() and CancelAndDrain() turn this on:
     /// those callers drive their own loop and decide when to stop, so a tick
     /// must not block on a completion that can never arrive.
     bool drain_to_completion_{false};
-    std::atomic<bool> stopping_{false};
-    /// Low 63 bits: pending posted tasks; bit 63 (k_post_closed_bit): closed.
-    std::atomic<uint64_t> post_state_{0};
+    bool ring_initialized_{false};
+    bool is_activated_{false};
+
+    // -----------------------------------------------------------------------
+    // 2. Cross-thread Post() / Wake() state (own cache line to stop false sharing)
+    // -----------------------------------------------------------------------
+    /// Low 62 bits: pending posted tasks; bit 62: sleeping; bit 63: closed.
+    alignas(64) std::atomic<uint64_t> post_state_{0};
+    /// MPSC queue for tasks posted from remote threads via Post().
+    /// Drained on the owner thread inside Tick().
+    std::unique_ptr<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>> post_queue_;
+    int wake_fd_{-1};
+
+    // -----------------------------------------------------------------------
+    // 3. Cold configuration, lifecycle & teardown state
+    // -----------------------------------------------------------------------
+    alignas(64) std::atomic<bool> stopping_{false};
     std::thread::id owner_tid_;
-
-    //
-    // Configs
-    //
-    std::uint32_t id_;  ///  Id of the worker in a multi-threaded context
+    std::uint32_t id_;  ///< Id of the worker in a multi-threaded context
     IoOptions opts_;
-
-    /// The fixed buffer pools, one per size class, registered with the ring
-    /// (IoOptions::buffer_pools).
-    ///
-    /// The pools are held by pointer because a pool maps pinned memory: it
-    /// cannot be moved, and a lease holds a raw pointer to its pool.
-    std::vector<std::unique_ptr<FixedBufferPool>> buffer_pools_;
-
-    //
-    // Fiber management
-    //
-    detail::context::Context scheduler_context_{};
-    detail::ToolFiberState scheduler_tools_{};
     /// Every fiber this runtime owns, running, waiting or idle. Unordered:
     /// removal swaps the last fiber into the hole (Fiber::all_fibers_index).
     std::vector<detail::fiber::Fiber*> all_fibers_;
-    /// Fibers waiting for CPU time, oldest first.
-    detail::RingBuffer<detail::fiber::Fiber*> ready_queue_{1024};
-    /// Finished fibers kept with their stack for reuse (LIFO).
-    std::vector<detail::fiber::Fiber*> idle_fibers_;
-    detail::fiber::Fiber* current_fiber_ = nullptr;
-    FiberId next_fiber_id_ = 1;
-    std::size_t live_fibers_ = 0;
-    std::size_t inflight_ops_ = 0;
-
-    /// MPSC queue for tasks posted from remote threads via post().
-    /// Drained on the owner thread inside tick().
-    std::unique_ptr<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>> post_queue_;
+    /// The fixed buffer pools, one per size class, registered with the ring
+    /// (IoOptions::buffer_pools). Held by pointer so leases stay address-stable.
+    std::vector<std::unique_ptr<FixedBufferPool>> buffer_pools_;
+    [[no_unique_address]] detail::ToolFiberState scheduler_tools_{};
 
     [[nodiscard]] bool EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept;
 
@@ -763,7 +733,7 @@ private:
     }
 
     [[nodiscard]] Result<detail::fiber::Fiber*> AllocateFiber() noexcept;
-    void RecycleUnstartedFiber(detail::fiber::Fiber* fiber) noexcept;
+    void ReleaseOrRecycleFiber(detail::fiber::Fiber* fiber) noexcept;
     [[nodiscard]] FiberId EnqueueFiber(detail::fiber::Fiber* fiber, void* stack_top,
                                        detail::context::EntryFn entry) noexcept;
 
@@ -815,5 +785,30 @@ private:
 
     void PinToCpu() const;
 };
+
+namespace detail {
+/// Narrow internal gate exposing fiber scheduling primitives to
+/// synchronization primitives, fixed-buffer pools, and lifecycle tests.
+struct SchedulerAccess {
+    [[nodiscard]] static fiber::Fiber* RunningFiber(const IO& io) noexcept {
+        return io.RunningFiber();
+    }
+
+    static void ParkRunning(IO& io, const fiber::WaitKind reason) noexcept {
+        io.ParkRunning(reason);
+    }
+
+    static void Unpark(IO& io, fiber::Fiber* f) noexcept { io.Unpark(f); }
+
+    /// Parks the calling fiber on @p waiters using a stack-allocated WaitNode.
+    /// The node is unlinked before Unpark() resumes the fiber.
+    static void ParkOn(IO& io, fiber::FiberWaitQueue& waiters,
+                       const fiber::WaitKind reason) noexcept {
+        fiber::WaitNode node{.fiber = io.RunningFiber()};
+        waiters.PushBack(&node);
+        io.ParkRunning(reason);
+    }
+};
+}  // namespace detail
 
 }  // namespace tinyio

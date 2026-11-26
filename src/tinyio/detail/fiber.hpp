@@ -80,13 +80,10 @@ struct Fiber;
 
 /// \brief State for a single asynchronous I/O operation.
 ///
-/// A pointer to this struct is passed to `io_uring_sqe_set_data()`. When the kernel
-/// finishes the operation, the scheduler reads this pointer from the Completion Queue
-/// Entry (CQE) to wake up the associated fiber.
+/// The owning Fiber* is passed directly to `io_uring_sqe_set_data64()`. When the
+/// kernel finishes the operation, the scheduler recovers the Fiber* directly
+/// from the CQE without an extra pointer hop.
 struct Operation {
-    /// Pointer back to the fiber that initiated this operation.
-    Fiber* fiber = nullptr;
-
     /// Absolute CLOCK_MONOTONIC deadline (ns) while this op is armed in the
     /// runtime's TimerWheel; 0 when no timeout is attached.
     uint64_t deadline_ns = 0;
@@ -105,8 +102,9 @@ struct Operation {
 /// \brief Represents a single cooperative thread of execution (fiber).
 ///
 /// Fields are ordered so the hot CQE-drain and context-switch path
-/// (context, runtime, state, wait_kind, timer_armed, operation) fits inside
-/// a single 64-byte cache line in release builds.
+/// (context, runtime, state, wait_kind, timer_armed, timer_index, operation,
+/// id, all_fibers_index, task_ptr) fits inside a single 64-byte cache line in
+/// release builds.
 struct alignas(64) Fiber {
     /// Holds the CPU register state (Stack Pointer) when the fiber is suspended.
     context::Context context{};
@@ -124,11 +122,8 @@ struct alignas(64) Fiber {
     /// True while the fiber is armed in the TimerWheel.
     bool timer_armed = false;
 
-    /// True when FixedBufferPool::Release() handed a slot directly to this fiber.
-    bool has_handed_slot = false;
-
-    /// The slot ordinal handed to this fiber by FixedBufferPool::Release().
-    std::uint32_t handed_slot = 0;
+    /// Position in its TimerWheel slot while timer_armed (O(1) disarm).
+    std::uint32_t timer_index = 0;
 
     /// The pre-allocated I/O operation data. By embedding this inside the fiber,
     /// we avoid heap allocations for every single read/write operation.
@@ -140,20 +135,8 @@ struct alignas(64) Fiber {
     /// `state == FiberState::running` in IO::Syscall() makes this explicit.
     Operation operation{};
 
-    /// Intrusive next-pointer while parked in a FiberWaitQueue.
-    Fiber* wait_next = nullptr;
-
     /// A unique, monotonically increasing identifier for debugging.
     FiberId id = 0;
-
-    /// Integration state for Address Sanitizer (ASAN) and Thread Sanitizer (TSAN).
-    [[no_unique_address]] ToolFiberState tools{};
-
-    /// The allocated memory region for the fiber's local execution stack.
-    stack::Stack stack{};
-
-    /// Position in its TimerWheel slot while timer_armed (O(1) disarm).
-    std::size_t timer_index = 0;
 
     /// Position in the runtime's all_fibers_ vector (O(1) removal).
     std::size_t all_fibers_index = 0;
@@ -163,6 +146,12 @@ struct alignas(64) Fiber {
 
     /// Type-erased destructor for the stack-allocated callable; cleared once run.
     void (*destroy_task)(void*) noexcept = nullptr;
+
+    /// The allocated memory region for the fiber's local execution stack.
+    stack::Stack stack{};
+
+    /// Integration state for Address Sanitizer (ASAN) and Thread Sanitizer (TSAN).
+    [[no_unique_address]] ToolFiberState tools{};
 
     void DestroyTask() noexcept {
         if (destroy_task != nullptr) {
@@ -175,47 +164,51 @@ struct alignas(64) Fiber {
     }
 };
 
-/// \brief Zero-allocation intrusive FIFO queue of parked fibers.
-///
-/// Uses Fiber::wait_next as the link pointer. A fiber can be parked on at most
-/// one synchronization primitive at a time, and is popped from the wait queue
-/// before being pushed to the runtime's ready queue.
-class FiberWaitQueue {
-public:
-    constexpr FiberWaitQueue() noexcept = default;
+static_assert(sizeof(Operation) == 16);
+static_assert(offsetof(Fiber, timer_index) + sizeof(Fiber::timer_index) <= 64);
+static_assert(offsetof(Fiber, operation) + sizeof(Operation) <= 64);
 
-    FiberWaitQueue(const FiberWaitQueue&) = delete;
-    FiberWaitQueue& operator=(const FiberWaitQueue&) = delete;
-    FiberWaitQueue(FiberWaitQueue&&) = delete;
-    FiberWaitQueue& operator=(FiberWaitQueue&&) = delete;
+/// \brief Zero-allocation intrusive FIFO queue of stack-allocated wait nodes.
+///
+/// Requires `Node::next` (`Node*`). A node lives on the waiting fiber's stack
+/// while parked and must be popped from the queue before Unpark().
+template <typename Node>
+class IntrusiveQueue {
+public:
+    constexpr IntrusiveQueue() noexcept = default;
+
+    IntrusiveQueue(const IntrusiveQueue&) = delete;
+    IntrusiveQueue& operator=(const IntrusiveQueue&) = delete;
+    IntrusiveQueue(IntrusiveQueue&&) = delete;
+    IntrusiveQueue& operator=(IntrusiveQueue&&) = delete;
 
     [[nodiscard]] bool Empty() const noexcept { return head_ == nullptr; }
     [[nodiscard]] std::size_t Size() const noexcept { return size_; }
 
-    void PushBack(Fiber* fiber) noexcept {
-        assert(fiber != nullptr && fiber->wait_next == nullptr);
+    void PushBack(Node* node) noexcept {
+        assert(node != nullptr && node->next == nullptr);
         if (tail_ != nullptr) {
-            tail_->wait_next = fiber;
+            tail_->next = node;
         } else {
-            head_ = fiber;
+            head_ = node;
         }
-        tail_ = fiber;
+        tail_ = node;
         ++size_;
     }
 
     /// The oldest waiter, or nullptr when there is none.
-    [[nodiscard]] Fiber* PopFront() noexcept {
-        Fiber* fiber = head_;
-        if (fiber == nullptr) {
+    [[nodiscard]] Node* PopFront() noexcept {
+        Node* node = head_;
+        if (node == nullptr) {
             return nullptr;
         }
-        head_ = fiber->wait_next;
+        head_ = node->next;
         if (head_ == nullptr) {
             tail_ = nullptr;
         }
-        fiber->wait_next = nullptr;
+        node->next = nullptr;
         --size_;
-        return fiber;
+        return node;
     }
 
     void Clear() noexcept {
@@ -224,12 +217,15 @@ public:
     }
 
 private:
-    Fiber* head_ = nullptr;
-    Fiber* tail_ = nullptr;
+    Node* head_ = nullptr;
+    Node* tail_ = nullptr;
     std::size_t size_ = 0;
 };
-}  // namespace tinyio::detail::fiber
 
-namespace tinyio {
-using FiberWaitQueue = detail::fiber::FiberWaitQueue;
-}  // namespace tinyio
+struct WaitNode {
+    Fiber* fiber = nullptr;
+    WaitNode* next = nullptr;
+};
+
+using FiberWaitQueue = IntrusiveQueue<WaitNode>;
+}  // namespace tinyio::detail::fiber

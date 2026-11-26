@@ -66,12 +66,7 @@ Result<FixedBufferPool*> IO::RequirePool(const size_t slot_size, const char* op_
 }
 
 bool IO::OwnsPool(const FixedBufferPool* pool) const noexcept {
-    for (const auto& owned : buffer_pools_) {
-        if (owned.get() == pool) {
-            return true;
-        }
-    }
-    return false;
+    return pool != nullptr && pool->Owner() == this && pool->Registered();
 }
 
 Result<FixedBuffer> IO::TakeFixedBuffer(const size_t slot_size) noexcept {

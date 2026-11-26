@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <concepts>
+#include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -323,6 +324,20 @@ TEST(FixedBufferPoolDeathTest, ReadFixedOnAnUnregisteredPoolTerminates) {
     ASSERT_TRUE(buf.has_value());
 
     EXPECT_DEATH((void)io.ReadFixed(UniqueFd{}, *buf, 0), "not registered with this runtime");
+}
+
+TEST(FixedBufferPoolDeathTest, ReadFixedOnStandaloneAcquiredPoolTerminates) {
+    const auto run = [] {
+        IO io{0, WithPool(4096, 1)};
+        FixedBufferPool foreign{4096, 1};
+        (void)io.Spawn([&](IO& rt) noexcept {
+            auto buf = foreign.Acquire(rt);
+            ASSERT_TRUE(buf.has_value());
+            (void)rt.ReadFixed(UniqueFd{}, *buf, 0);
+        });
+        io.RunUntilDone();
+    };
+    EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGABRT), "not registered with this runtime");
 }
 
 // ---------------------------------------------------------------------------

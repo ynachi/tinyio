@@ -71,12 +71,21 @@ TinyioSwitchContext:
   .cfi_adjust_cfa_offset 8
   stmxcsr (%rsp)
   fnstcw  4(%rsp)
+  movl    (%rsp), %eax
+  movzwl  4(%rsp), %ecx
 
   movq    %rsp, (%rdi)
   movq    %rsi, %rsp
 
+  cmpl    (%rsp), %eax
+  je      1f
   ldmxcsr (%rsp)
+1:
+  movzwl  4(%rsp), %edx
+  cmpl    %edx, %ecx
+  je      2f
   fldcw   4(%rsp)
+2:
   addq    $8, %rsp
   .cfi_adjust_cfa_offset -8
   popq    %r15
@@ -150,12 +159,15 @@ TinyioSwitchContext:
   mrs     x9, fpcr
   str     x9, [sp, #160]
 
-  mov     x9, sp
-  str     x9, [x0]
+  mov     x10, sp
+  str     x10, [x0]
   mov     sp, x1
 
-  ldr     x9, [sp, #160]
-  msr     fpcr, x9
+  ldr     x10, [sp, #160]
+  cmp     x9, x10
+  b.eq    1f
+  msr     fpcr, x10
+1:
   ldp     x19, x20, [sp, #0]
   ldp     x21, x22, [sp, #16]
   ldp     x23, x24, [sp, #32]

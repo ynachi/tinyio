@@ -220,6 +220,7 @@ public:
 
     void Detach() noexcept {
         owner_ = nullptr;
+        registered_ = false;
         waiters_.Clear();
     }
 
@@ -236,6 +237,8 @@ public:
 
     void SetOwner(IO* io) noexcept { owner_ = io; }
     [[nodiscard]] IO* Owner() const noexcept { return owner_; }
+    void MarkRegistered() noexcept { registered_ = true; }
+    [[nodiscard]] bool Registered() const noexcept { return registered_; }
     [[nodiscard]] size_t SlotSize() const noexcept { return slot_size_; }
     [[nodiscard]] uint32_t Capacity() const noexcept { return slots_; }
     [[nodiscard]] uint32_t Available() const noexcept {
@@ -249,6 +252,13 @@ public:
 
 private:
     friend class FixedBuffer;
+
+    struct WaitNode {
+        detail::fiber::Fiber* fiber = nullptr;
+        WaitNode* next = nullptr;
+        uint32_t handed_slot = 0;
+        bool has_handed_slot = false;
+    };
 
     void Release(uint32_t ordinal) noexcept;
 
@@ -264,8 +274,9 @@ private:
     size_t allocated_bytes_ = 0;
     uint16_t first_index_ = 0;
     bool closed_ = false;
+    bool registered_ = false;
     std::vector<uint32_t> free_slots_;
-    FiberWaitQueue waiters_;
+    detail::fiber::IntrusiveQueue<WaitNode> waiters_;
     IO* owner_ = nullptr;
 };
 

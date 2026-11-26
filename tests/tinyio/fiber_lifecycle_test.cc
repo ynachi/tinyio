@@ -1,4 +1,5 @@
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <vector>
@@ -9,10 +10,16 @@
 
 using namespace tinyio;
 
+static_assert(sizeof(tinyio::detail::fiber::Operation) == 16);
+static_assert(offsetof(tinyio::detail::fiber::Fiber, timer_index) +
+                  sizeof(tinyio::detail::fiber::Fiber::timer_index) <=
+              64);
+static_assert(offsetof(tinyio::detail::fiber::Fiber, operation) +
+                  sizeof(tinyio::detail::fiber::Operation) <=
+              64);
+static_assert(sizeof(tinyio::IO) < 2048);
+
 namespace tinyio {
-// In namespace tinyio so that IO's `friend class FiberTest;` names this
-// fixture: the test needs the running fiber to check that a large capture
-// lives on the fiber's stack, and the runtime keeps that hook private.
 class FiberTest : public ::testing::Test {
 protected:
     IoOptions opts_;
@@ -20,12 +27,8 @@ protected:
 
     /// True when @p addr points into the stack of the fiber running on the
     /// calling thread.
-    ///
-    /// The runtime keeps its fiber hook private, and friendship is not
-    /// inherited by the class GoogleTest derives from this fixture, so the
-    /// check has to live in a member of the fixture itself.
     static bool OnFiberStack(IO& rt, const void* addr) {
-        const auto* self = rt.RunningFiber();
+        const auto* self = detail::SchedulerAccess::RunningFiber(rt);
         if (self == nullptr) {
             return false;
         }

@@ -42,6 +42,10 @@ TEST(CrossThreadPostTest, PostWakesSleepingThread) {
         thread_started = true;
         // Since there are no fibers, Run() will just wait for eventfd wakeup.
         io.Run(ss.get_token());
+        // No handshake before ~IO(): the posted task stops the loop, possibly
+        // while Post() is still returning on the main thread. Post() must not
+        // touch this IO after publishing the task, so destroying it here is
+        // safe. TSan flags a regression.
     });
 
     while (!thread_started) {
@@ -213,4 +217,26 @@ TEST(CrossThreadPostTest, PostQueueFull) {
 
     // MpscQueue rounds capacity to a power of two; 16 is exact.
     EXPECT_EQ(success_count, 16);
+}
+
+TEST(CrossThreadPostTest, RepeatedSleepWakeCyclesLoseNoPosts) {
+    constexpr int k_rounds = 200;
+    IO io(0, IoOptions{});
+    std::stop_source ss;
+    std::atomic<int> round_done{0};
+
+    std::thread runner([&]() { io.Run(ss.get_token()); });
+
+    for (int r = 1; r <= k_rounds; ++r) {
+        std::this_thread::sleep_for(std::chrono::microseconds(200));
+        ASSERT_TRUE(io.Post(
+            [&round_done](IO&) noexcept { round_done.fetch_add(1, std::memory_order_release); }));
+        while (round_done.load(std::memory_order_acquire) < r) {
+            std::this_thread::yield();
+        }
+    }
+
+    (void)ss.request_stop();
+    runner.join();
+    EXPECT_EQ(round_done.load(), k_rounds);
 }

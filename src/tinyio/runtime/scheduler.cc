@@ -43,17 +43,7 @@ void IO::DestroyFiber(detail::fiber::Fiber* fiber) noexcept {
     fiber->DestroyTask();
 
     detail::ToolsDestroyFiber(fiber->tools);
-
-    if (idle_fibers_.size() >= opts_.max_idle_fibers) {
-        // Over the cache limit: give the stack back to the OS.
-        RemoveFromAllFibers(fiber);
-        detail::stack::ReleaseStack(fiber->stack);
-        delete fiber;
-    } else {
-        // Keep it, stack included, for the next spawn. It stays in all_fibers_.
-        idle_fibers_.push_back(fiber);
-    }
-
+    ReleaseOrRecycleFiber(fiber);
     --live_fibers_;
 }
 
@@ -101,12 +91,14 @@ Result<detail::fiber::Fiber*> IO::AllocateFiber() noexcept {
     return owned.release();
 }
 
-void IO::RecycleUnstartedFiber(detail::fiber::Fiber* fiber) noexcept {
+void IO::ReleaseOrRecycleFiber(detail::fiber::Fiber* fiber) noexcept {
     if (idle_fibers_.size() >= opts_.max_idle_fibers) {
+        // Over the cache limit: give the stack back to the OS.
         RemoveFromAllFibers(fiber);
         detail::stack::ReleaseStack(fiber->stack);
         delete fiber;
     } else {
+        // Keep it, stack included, for the next spawn. It stays in all_fibers_.
         idle_fibers_.push_back(fiber);
     }
 }
@@ -148,7 +140,7 @@ TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void IO::SuspendFiber(detail::fiber::Fiber*
 [[nodiscard]] Result<void> IO::Yield() noexcept {
     CheckCanSubmit("yield");
 
-    if (stopping_) {
+    if (stopping_.load(std::memory_order_relaxed)) {
         return Error::FailErrno(ECANCELED, "yield");
     }
 

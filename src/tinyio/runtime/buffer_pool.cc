@@ -108,19 +108,19 @@ Result<FixedBuffer> FixedBufferPool::Acquire(IO& io) noexcept {
         return Error::FailErrc(std::errc::operation_canceled, "pool closed");
     }
 
-    auto* fiber = io.RunningFiber();
+    auto* fiber = detail::SchedulerAccess::RunningFiber(io);
     TINYIO_CHECK(fiber != nullptr) << "FixedBufferPool::acquire called outside a fiber";
 
-    // Park until a slot is handed to us, or the pool is closed.
-    fiber->has_handed_slot = false;
-    waiters_.PushBack(fiber);
-    io.ParkRunning(detail::fiber::WaitKind::buffer_pool);
+    // Park until a slot is handed to us, or the pool is closed. The wait node
+    // lives on the suspended fiber's stack and is popped before Unpark().
+    WaitNode node{.fiber = fiber};
+    waiters_.PushBack(&node);
+    detail::SchedulerAccess::ParkRunning(io, detail::fiber::WaitKind::buffer_pool);
 
     // Resumed. A slot handed over is ours even if the pool closed before we
     // ran: checking closed_ first would strand it for good.
-    if (fiber->has_handed_slot) {
-        fiber->has_handed_slot = false;
-        return MakeLease(fiber->handed_slot);
+    if (node.has_handed_slot) {
+        return MakeLease(node.handed_slot);
     }
     // Woken without a slot: only Close() does that.
     return Error::FailErrc(std::errc::operation_canceled, "pool closed");
@@ -133,9 +133,10 @@ void FixedBufferPool::Close() noexcept {
     closed_ = true;
 
     // Wake every parked fiber: each one resumes with operation_canceled.
-    while (detail::fiber::Fiber* fiber = waiters_.PopFront()) {
+    while (WaitNode* node = waiters_.PopFront()) {
+        auto* fiber = node->fiber;
         if (owner_ != nullptr) {
-            owner_->Unpark(fiber);
+            detail::SchedulerAccess::Unpark(*owner_, fiber);
         }
     }
 }
@@ -162,11 +163,12 @@ void FixedBufferPool::Release(const uint32_t ordinal) noexcept {
 
     // Direct handoff (Invariant 4): the slot goes to the oldest waiter instead
     // of back on the free list, so a new arrival cannot steal it.
-    if (detail::fiber::Fiber* fiber = waiters_.PopFront(); fiber != nullptr) {
-        fiber->handed_slot = ordinal;
-        fiber->has_handed_slot = true;
+    if (WaitNode* node = waiters_.PopFront(); node != nullptr) {
+        node->handed_slot = ordinal;
+        node->has_handed_slot = true;
+        auto* fiber = node->fiber;
         if (owner_ != nullptr) {
-            owner_->Unpark(fiber);
+            detail::SchedulerAccess::Unpark(*owner_, fiber);
         }
         return;
     }

@@ -80,6 +80,33 @@ TEST(RingBufferTest, GrowWhileWrappedKeepsOrder) {
     EXPECT_EQ(Drain(ring), (std::vector{2, 3, 4, 5, 6, 7, 8, 9, 10, 11}));
 }
 
+TEST(RingBufferTest, PeekInspectsWithoutPopping) {
+    RingBuffer<int> ring{4};
+    int out = -1;
+    EXPECT_FALSE(ring.Peek(0, out));
+    EXPECT_EQ(out, -1);
+
+    ring.Push(10);
+    ring.Push(20);
+    ring.Push(30);
+    ASSERT_TRUE(ring.Pop(out));
+    EXPECT_EQ(out, 10);
+    // Advance across wrap-around: head_ = 1, push 40 and 50.
+    ring.Push(40);
+    ring.Push(50);
+
+    ASSERT_TRUE(ring.Peek(0, out));
+    EXPECT_EQ(out, 20);
+    ASSERT_TRUE(ring.Peek(1, out));
+    EXPECT_EQ(out, 30);
+    ASSERT_TRUE(ring.Peek(2, out));
+    EXPECT_EQ(out, 40);
+    ASSERT_TRUE(ring.Peek(3, out));
+    EXPECT_EQ(out, 50);
+    EXPECT_FALSE(ring.Peek(4, out));
+    EXPECT_EQ(ring.Size(), 4u);
+}
+
 TEST(RingBufferTest, ClearEmptiesAndRingStaysUsable) {
     RingBuffer<int> ring{4};
     ring.Push(1);

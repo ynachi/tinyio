@@ -198,8 +198,9 @@ int main(int argc, char** argv) {
                 promise.set_value(&worker);
 
                 worker.Run(st);
-                // worker destroyed here — safe because stop has been requested
-                // before threads.clear() in main, so no Post() can arrive late.
+                // worker destroyed here. For a handler that is only safe
+                // because main joins worker 0, the one thread that Posts to
+                // handlers, before it stops any handler.
             });
         }
 
@@ -230,8 +231,16 @@ int main(int argc, char** argv) {
             std::this_thread::sleep_for(std::chrono::milliseconds(100));
         }
 
-        for (auto& src : stop_sources) {
-            src.request_stop();
+        // Shut down in dependency order. Worker 0's acceptor Posts to the
+        // handlers, and no Post() may start once its target's ~IO() has begun.
+        // Stopping everything at once would let a handler finish Run() and be
+        // destroyed while the acceptor is still dispatching to it. So stop
+        // and join worker 0 first. The handlers it posted to are then free to
+        // stop, and their jthreads join when `threads` goes out of scope.
+        stop_sources[0].request_stop();
+        threads[0].join();
+        for (size_t i = 1; i < n; ++i) {
+            stop_sources[i].request_stop();
         }
     } catch (const std::exception& e) {
         std::cerr << "error: " << e.what() << '\n';

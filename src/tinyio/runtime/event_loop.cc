@@ -56,8 +56,7 @@ Result<void> IO::Tick() noexcept {
     // Phase 3: reap, even when the submit failed: completions already in the
     // CQ still have to wake their fibers. They only mark fibers ready; the
     // next iteration's phase 1 resumes them.
-    const std::size_t count = DrainCompletions();
-    TINYIO_LOG(debug, "drained {} io completions", count);
+    (void)DrainCompletions();
 
     // Cancel overdue timed ops. Runs after DrainCompletions() on purpose:
     // ops that completed in this batch have already been disarmed, so we
@@ -99,19 +98,32 @@ void IO::DrainRemote() {
 }
 
 bool IO::EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept {
+    // One CAS claims a pending-post slot and takes the sleeping bit. The owner
+    // sets that bit with an RMW on this same atomic, so a CAS ordered after it
+    // sees the bit here, and one ordered before it raises the count that the
+    // owner re-checks before sleeping. Either way no wakeup is lost.
     uint64_t cur = post_state_.load(std::memory_order_relaxed);
+    uint64_t next = 0;
     do {
         if ((cur & k_post_closed_bit) != 0) {
             return false;
         }
-    } while (!post_state_.compare_exchange_weak(cur, cur + 1, std::memory_order_acq_rel,
+        next = (cur + 1) & ~k_sleeping_bit;
+    } while (!post_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
                                                 std::memory_order_relaxed));
 
+    // Wake BEFORE publishing the task. Once Enqueue() publishes it, the owner
+    // may run it, stop, drain and destroy this IO, so the publishing store must
+    // be the last thing this thread touches here. Until then the raised count
+    // keeps the owner from sleeping or finishing its drain: at worst it spins
+    // a few ticks waiting for the push to land.
+    if ((cur & k_sleeping_bit) != 0) {
+        Wake();
+    }
     if (!post_queue_->Enqueue(std::move(task))) {
         post_state_.fetch_sub(1, std::memory_order_acq_rel);
         return false;
     }
-    Wake();
     return true;
 }
 
@@ -120,6 +132,16 @@ void IO::ResumeReadyFibers() {
         auto* fiber = PopReady();
         if (fiber == nullptr) {
             break;
+        }
+
+        detail::fiber::Fiber* next1 = nullptr;
+        if (ready_queue_.Peek(0, next1)) {
+            __builtin_prefetch(next1, 1, 3);
+            __builtin_prefetch(next1->context.sp, 0, 3);
+            detail::fiber::Fiber* next2 = nullptr;
+            if (ready_queue_.Peek(1, next2)) {
+                __builtin_prefetch(next2, 0, 3);
+            }
         }
 
         ResumeFiber(fiber);
@@ -131,18 +153,29 @@ void IO::ResumeReadyFibers() {
 }
 
 Result<void> IO::SubmitOrWait() noexcept {
-    // Only block when there is no local work to do.
-    const bool runnable =
-        io_uring_cq_ready(&ring_) > 0 || !ready_queue_.Empty() || HasPendingPosts();
+    // Always pass IORING_ENTER_GETEVENTS when DEFER_TASKRUN is enabled, even
+    // when IORING_SETUP_TASKRUN_FLAG is also set: submitting a batch of SQEs on
+    // a runnable tick already enters the kernel, and IORING_ENTER_GETEVENTS
+    // flushes any task_work completions generated during ResumeReadyFibers()
+    // or io_submit_sqes() in the same syscall instead of delaying them by a
+    // full tick (which adds ~8-11% to HTTP p99 under saturation).
+    const bool get_events = (opts_.additional_uring_flags & IORING_SETUP_DEFER_TASKRUN) != 0;
 
-    if (runnable) {
-        // Always pass IORING_ENTER_GETEVENTS when DEFER_TASKRUN is enabled, even
-        // when IORING_SETUP_TASKRUN_FLAG is also set: submitting a batch of SQEs
-        // on a runnable tick already enters the kernel, and IORING_ENTER_GETEVENTS
-        // flushes any task_work completions generated during ResumeReadyFibers()
-        // or io_submit_sqes() in the same syscall instead of delaying them by a
-        // full tick (which adds ~8-11% to HTTP p99 under saturation).
-        const bool get_events = (opts_.additional_uring_flags & IORING_SETUP_DEFER_TASKRUN) != 0;
+    // Only block when there is no local work to do.
+    if (io_uring_cq_ready(&ring_) > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
+        if (const int ret = SubmitSqes(get_events); ret < 0) {
+            return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit");
+        }
+        return {};
+    }
+
+    // Announce sleep BEFORE re-checking pending posts and entering the kernel.
+    // Any concurrent EnqueuePost() either increments the count before this
+    // fetch_or (caught via `prev` below) or afterwards (its count CAS sees
+    // k_sleeping_bit, clears it, and calls Wake() to write eventfd).
+    const uint64_t prev = post_state_.fetch_or(k_sleeping_bit, std::memory_order_acq_rel);
+    if ((prev & k_post_count_mask) != 0) {
+        post_state_.fetch_and(~k_sleeping_bit, std::memory_order_relaxed);
         if (const int ret = SubmitSqes(get_events); ret < 0) {
             return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit");
         }
@@ -154,8 +187,8 @@ Result<void> IO::SubmitOrWait() noexcept {
     // (IORING_ENTER_EXT_ARG) - no timeout SQE exists anywhere.
     __kernel_timespec ts{};
     __kernel_timespec* tsp = nullptr;
-    if (timer_wheel_.HasArmed()) {
-        if (const auto ns = timer_wheel_.NsUntilNext(NowNs()); ns.has_value()) {
+    if (timer_wheel_->HasArmed()) {
+        if (const auto ns = timer_wheel_->NsUntilNext(NowNs()); ns.has_value()) {
             ts.tv_sec = static_cast<long long>(*ns / 1'000'000'000ULL);
             ts.tv_nsec = static_cast<long long>(*ns % 1'000'000'000ULL);
             tsp = &ts;
@@ -165,6 +198,11 @@ Result<void> IO::SubmitOrWait() noexcept {
     io_uring_cqe* cqe = nullptr;
     const auto ret = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, tsp, nullptr);
     cached_now_ns_ = 0;
+
+    if ((post_state_.load(std::memory_order_relaxed) & k_sleeping_bit) != 0) {
+        post_state_.fetch_and(~k_sleeping_bit, std::memory_order_relaxed);
+    }
+
     if (ret >= 0 || ret == -EINTR || ret == -ETIME) {
         return {};
     }
@@ -234,12 +272,14 @@ std::size_t IO::DrainCompletions() noexcept {
             continue;
         }
 
-        // Anything else is the Operation embedded in the fiber that submitted it.
-        auto* op = reinterpret_cast<detail::fiber::Operation*>(data);
-        op->cqe_res = cqe->res;
+        // Anything else is the Fiber* passed directly as sqe->user_data.
+        auto* fiber = reinterpret_cast<detail::fiber::Fiber*>(data);
+        fiber->operation.cqe_res = cqe->res;
         // The common case of a timed op beating its deadline. O(1) unlink.
-        timer_wheel_.Disarm(op->fiber);
-        PushReady(op->fiber);
+        if (fiber->timer_armed) [[unlikely]] {
+            timer_wheel_->Disarm(fiber);
+        }
+        PushReady(fiber);
     }
 
     io_uring_cq_advance(&ring_, count);
@@ -272,17 +312,18 @@ Result<io_uring_sqe*> IO::GetSqe() noexcept {
 }
 
 void IO::ProcessExpiredTimers() noexcept {
-    if (!timer_wheel_.HasArmed()) {
+    if (!timer_wheel_->HasArmed()) {
         return;
     }
 
     const uint64_t now_ns = NowNs();
     std::vector<detail::fiber::Fiber*> expired;
-    timer_wheel_.Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
+    timer_wheel_->Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
         try {
             expired.push_back(fiber);
         } catch (...) {
-            timer_wheel_.Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
+            timer_wheel_->Arm(fiber,
+                              detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
         }
     });
 
@@ -307,11 +348,12 @@ void IO::ProcessExpiredTimers() noexcept {
             // Could not cancel now: re-arm one tick out and retry.
             TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
                        res.error().Message());
-            timer_wheel_.Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
+            timer_wheel_->Arm(fiber,
+                              detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
             continue;
         }
         fiber->operation.timed_out = true;
-        io_uring_prep_cancel64(res.value(), reinterpret_cast<__u64>(&fiber->operation), 0);
+        io_uring_prep_cancel64(res.value(), reinterpret_cast<__u64>(fiber), 0);
         io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
         ++inflight_ops_;
         issued = true;
@@ -319,8 +361,8 @@ void IO::ProcessExpiredTimers() noexcept {
 
     if (issued) {
         // Submit immediately (rare path, cheap insurance): the cancel must
-        // reach the kernel before any future SQE that reuses this fiber's
-        // &Operation as user_data, so it can never match a successor op.
+        // reach the kernel before any future SQE that reuses this Fiber*
+        // as user_data, so it can never match a successor op.
         (void)SubmitSqes(false);
     }
 }
@@ -331,10 +373,10 @@ void IO::ProcessExpiredTimers() noexcept {
 
 void IO::Wake() noexcept {
     constexpr uint64_t one = 1;
-    // The lock keeps the write from racing with the destructor's close().
-    std::lock_guard<std::mutex> lock(wake_mutex_);
+    // wake_fd_ stays open until ~IO(). EnqueuePost() calls this before it
+    // publishes its task, while its pending count still holds the owner in
+    // the loop, and Run() destroys its stop_callback before returning.
     if (wake_fd_ < 0) {
-        // The IO is being torn down; there is nobody left to wake up.
         return;
     }
     // A non-blocking eventfd write never sleeps, so it cannot be interrupted.

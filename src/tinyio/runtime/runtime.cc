@@ -10,7 +10,6 @@
 #include <cstdlib>
 #include <cstring>
 #include <format>
-#include <mutex>
 #include <stop_token>
 #include <system_error>
 #include <utility>
@@ -21,10 +20,11 @@
 
 namespace tinyio {
 IO::IO(const uint32_t id, const IoOptions& opts)
-    : id_(id),
-      opts_(opts),
+    : timer_wheel_(std::make_unique<detail::TimerWheel>()),
       post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
-          opts.post_queue_capacity)) {
+          opts.post_queue_capacity)),
+      id_(id),
+      opts_(opts) {
     if (!opts.buffer_pools.empty()) {
         buffer_pools_.reserve(opts.buffer_pools.size());
         for (const auto& cfg : opts.buffer_pools) {
@@ -110,9 +110,7 @@ IO::~IO() noexcept {
         ring_initialized_ = false;
         TINYIO_LOG(info, "exited io-uring ring, worker {}", id_);
     }
-    {
-        // Take the same lock Wake() uses: a poster may still be inside write().
-        std::lock_guard<std::mutex> lock(wake_mutex_);
+    if (wake_fd_ >= 0) {
         ::close(wake_fd_);
         wake_fd_ = -1;
     }
@@ -190,6 +188,9 @@ Result<void> IO::Initialize() noexcept {
                                         "in the unit file"
                                       : "");
             return Error::FailErrno(-ret, "io_uring_register_buffers");
+        }
+        for (auto& pool : buffer_pools_) {
+            pool->MarkRegistered();
         }
     }
 
