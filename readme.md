@@ -116,30 +116,19 @@ constexpr std::string_view kResponse =
     "\r\n"
     "Hello, io_uring!";
 
-static Result<void> write_all(IO& fio, const UniqueFd& fd, std::span<const std::byte> data) {
-    while (!data.empty()) {
-        TRY(written, fio.Write(fd, data));
-        if (written == 0) {
-            return Error::FailErrno(EIO, "write");
-        }
-        data = data.subspan(written);
-    }
-    return {};
-}
-
 // Handle a single client connection
 static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
     std::byte buf[1024];
 
     while (true) {
-        TRY(r_n, fio.Read(client_fd, std::span{buf}));
+        TRY(r_n, fio.Recv(client_fd, std::span{buf}));
         if (r_n == 0) {
             break;  // peer closed
         }
 
         const std::span response(reinterpret_cast<const std::byte*>(kResponse.data()),
                                  kResponse.size());
-        if (auto res = write_all(fio, client_fd, response); !res) {
+        if (auto res = fio.SendAll(client_fd, response); !res) {
             return res;
         }
     }
@@ -182,7 +171,7 @@ int main() {
 
         threads.emplace_back([i, st] {
             IO worker(i, IoOptions{});
-            (void)worker.Spawn([st](IO& fio) noexcept { (void)accept_loop(fio, 8080); });
+            (void)worker.Spawn([](IO& fio) noexcept { (void)accept_loop(fio, 8080); });
             worker.Run(st);
         });
     }
@@ -205,6 +194,7 @@ IO io(0, IoOptions{});
 
 // Spawn a fiber on the owner thread.
 Result<FiberId> io.Spawn([](IO& io) noexcept { ... });
+Result<FiberId> io.SpawnWithStack(size_t stack_size, [](IO& io) noexcept { ... });
 
 // Run until all fibers finish. No stop token needed.
 void io.RunUntilDone();
@@ -249,16 +239,32 @@ Result<UniqueFd>  io.Accept(const UniqueFd& server, SocketAddress& client_addr,
                             int flags = ..., std::chrono::nanoseconds timeout = {})
 Result<void>      io.Connect(const UniqueFd&, const SocketAddress&)
 Result<uint32_t>  io.Poll(const UniqueFd&, unsigned poll_mask)
+Result<uint32_t>  io.Recv(const UniqueFd&, std::span<std::byte>,
+                          std::chrono::nanoseconds timeout = {}, int flags = 0)
+Result<void>      io.RecvExact(const UniqueFd&, std::span<std::byte>,
+                               std::chrono::nanoseconds timeout = {}, int flags = 0)
+Result<uint32_t>  io.Send(const UniqueFd&, std::span<const std::byte>,
+                          std::chrono::nanoseconds timeout = {}, int flags = 0)  // adds MSG_NOSIGNAL
+Result<void>      io.SendAll(const UniqueFd&, std::span<const std::byte>,
+                             std::chrono::nanoseconds timeout = {}, int flags = 0)  // adds MSG_NOSIGNAL
 
 // Fixed (registered) buffers — faster I/O path
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedRegion, off_t file_offset = -1)
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, off_t file_offset = -1)
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1)
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1)
+Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedRegion, off_t file_offset = -1,
+                               std::chrono::nanoseconds timeout = {})
+Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, off_t file_offset = -1,
+                               std::chrono::nanoseconds timeout = {})
+Result<uint32_t>  io.WriteFixed(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1,
+                                std::chrono::nanoseconds timeout = {}, int rw_flags = 0)
+Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1,
+                                std::chrono::nanoseconds timeout = {}, int rw_flags = 0)
 
 // Timers
 Result<void>      io.SleepForNs(std::chrono::nanoseconds)
 ```
+
+Optional I/O timeouts use the runtime's hashed `TimerWheel`, with up to 64 ms of tick slack. Arming one costs no SQE
+and no kernel timer; only a deadline that actually expires costs an SQE, a single `IORING_OP_ASYNC_CANCEL`.
+`SleepForNs()` instead submits an exact `io_uring` timeout.
 
 ### `TcpListener` — convenience socket setup
 
@@ -288,8 +294,9 @@ opts.buffer_pools = {{.slot_size = 4096, .slots = 256}};  // fixed buffer size c
 
 ### Error handling
 
-All I/O operations return `Result<T>` which is `std::expected<T, Error>`. `Error` carries a positive errno code and a
-static context string.
+All I/O operations return `Result<T>` which is `std::expected<T, Error>`. `Error` is a 16-byte value
+`{int code; const char* operation;}` (POSIX errno plus a static context string), supporting `ErrorCode()` for
+`std::error_code` interop and direct `res.error() == std::errc::...` comparisons.
 
 ```cpp
 // Manual check
@@ -403,82 +410,47 @@ The installed package needs only Threads and a system liburing >= 2.9 (found thr
 
 ## Testing in containers
 
-Tests require a real Linux kernel with io_uring. The `dev-tools/` directory provides a Docker-based environment that
-works on both Apple Silicon (arm64) and Intel/Rosetta (amd64) without any Linux VM setup on your part.
-
-### Prerequisites
-
-- Docker Desktop with the containerd image store enabled
-- Rosetta enabled in Docker Desktop settings (for amd64 on Apple Silicon)
-
-### Image
-
-Ubuntu 26.04 with clang-22, GCC 15, and liburing 2.14 (the version Ubuntu 26.04 ships natively). The remaining
-dependencies (GTest, and mimalloc when enabled) are fetched by CMake FetchContent on first run and cached in an
-arch-specific named volume, so subsequent runs are fast.
-
-The container uses the same `dev` CMake preset as local builds. The build volume is mounted at `/workspace/build` (the
-preset's `binaryDir`), so the workflow inside the container is identical to working locally:
+Tests require a Linux 6.18+ kernel with `io_uring` and `process_madvise(..., MADV_GUARD_INSTALL)`. The `docker/`
+directory and `Makefile` provide a pinned toolchain container. A container shares its host's kernel, so it works on a
+Linux 6.18+ host, or on macOS through a Linux VM (OrbStack, Docker Desktop, …) only when that VM's kernel is 6.18+.
+Check before building:
 
 ```bash
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev -L unit
+docker run --rm ubuntu:24.04 uname -r
 ```
 
-### Running tests
+### Image and runtime flags
+
+`docker/Dockerfile` builds the `tinyio-dev` image (Ubuntu 24.04 with Clang 20, `clang-format-20`, `clang-tidy-20`,
+Ninja, `ccache`, `mold`, `gdb`, and `wrk`). `liburing` 2.9, GoogleTest, and `mimalloc` are fetched during CMake configure.
+
+The `Makefile` mounts the repository at `/src`, puts container builds into `./build-docker` (so host `./build` and
+container CMake caches never collide), caches compiler objects in `~/.cache/tinyio-ccache`, and passes:
+
+- `--security-opt seccomp=unconfined` so `io_uring` and `process_madvise` syscalls are allowed
+- `--ulimit memlock=-1` so `io_uring` rings and pinned fixed-buffer pools do not hit Docker's 8 MB default `RLIMIT_MEMLOCK`
+
+### Common commands
 
 ```bash
-# arm64 — native on Apple Silicon
-docker compose -f dev-tools/compose.yaml run --rm test-arm64
+# Build, test, and format-check inside tinyio-dev (builds the image on first run)
+make docker-dev          # Debug preset: configure, build, and run tests
+make docker-check        # ASan + UBSan and TSan (CI also runs docker-release and docker-fmt-check)
+make docker-release      # RelWithDebInfo + mimalloc + benchmark binaries
+make docker-fmt-check    # Verify clang-format across tracked C++ files
+make docker-fmt          # Reformat tracked C++ files in place
+make docker-t T=StackArena  # Run matching tests in the dev build
 
-# amd64 — via Rosetta on Apple Silicon
-docker compose -f dev-tools/compose.yaml run --rm test-amd64
-```
-
-By default this runs `ctest --preset dev -L unit` (the fast unit suite). Override with env vars:
-
-```bash
-# Run the full test suite (all labels)
-TEST_LABEL="" docker compose -f dev-tools/compose.yaml run --rm test-arm64
-
-# Run with AddressSanitizer
-TIO_SANITIZER=address docker compose -f dev-tools/compose.yaml run --rm test-arm64
-
-# Run with ThreadSanitizer
-TIO_SANITIZER=thread docker compose -f dev-tools/compose.yaml run --rm test-arm64
-```
-
-| `TIO_SANITIZER` value | Effect                             |
-|-----------------------|------------------------------------|
-| `none` (default)      | No instrumentation                 |
-| `address`             | ASan + UBSan                       |
-| `thread`              | TSan — data races on `Post()` path |
-
-### Interactive shell
-
-```bash
-docker compose -f dev-tools/compose.yaml run --rm test-arm64 bash
-# inside the container — identical to local dev:
-cd /workspace
-cmake --preset dev
-cmake --build --preset dev
-ctest --preset dev -L unit
-```
-
-### Rebuilding the image
-
-The image is built automatically on first `run`. To force a rebuild after changes to `dev-tools/Dockerfile`:
-
-```bash
-docker compose -f dev-tools/compose.yaml build
+# Interactive shell / rebuild the toolchain image
+make docker-shell
+make docker-image
 ```
 
 ---
 
 ## Running under sanitizers
 
-The build has three sanitizer profiles, one CMake preset each:
+The build has two sanitizer profiles, one CMake preset each:
 
 ```bash
 cmake --workflow --preset asan   # AddressSanitizer + UndefinedBehaviorSanitizer
@@ -494,8 +466,8 @@ UBSan is not separate — the `address` profile carries it.
 Catches heap/stack overflows, use-after-free, double-free, plus signed overflow, misaligned access and shift UB.
 
 ```bash
-cmake --preset asan -B build_asan
-cmake --build build_asan -j$(nproc)
+cmake --preset asan
+cmake --build --preset asan
 ctest --preset asan
 ```
 
@@ -505,17 +477,13 @@ stack ownership. If you see false positives on context-switch frames, verify tho
 
 ### TSAN (ThreadSanitizer)
 
-Catches data races on the `Post()` / MPMC queue cross-thread path.
+Catches data races on the `Post()` / MPSC queue cross-thread path.
 
 ```bash
-cmake --preset tsan -B build_tsan
-cmake --build build_tsan -j$(nproc)
+cmake --preset tsan
+cmake --build --preset tsan
 ctest --preset tsan
 ```
-
-> **Known limitation**: TSAN may segfault at address `0x0000000000d8` on context switches. This is a pre-existing
-> interaction between TSAN's fake-stack and the hand-rolled assembly context switch — not a bug in your code. Use
-> `TSAN_OPTIONS=history_size=7` to get better race reports when it does work.
 
 The fiber switch calls `__tsan_create_fiber` / `__tsan_switch_to_fiber` so TSAN knows fiber switches are not races.
 
@@ -526,19 +494,23 @@ from stack allocation.
 
 ```bash
 # Build without sanitizers, with debug info
-cmake --preset dev -B build_valgrind
-cmake --build build_valgrind -j$(nproc)
+cmake --preset dev
+cmake --build --preset dev
 
 valgrind \
   --tool=memcheck \
   --leak-check=full \
   --track-origins=yes \
   --error-exitcode=1 \
-  -- ./build_valgrind/tests/<test_binary>
+  -- ./build/dev/tests/tinyio/<test_binary>
 ```
 
-For fiber stacks to be tracked correctly, each `mmap`-allocated stack should be registered with
-`VALGRIND_STACK_REGISTER` (not yet done).
+Fiber stacks are automatically registered and deregistered with `VALGRIND_STACK_REGISTER` /
+`VALGRIND_STACK_DEREGISTER` in `src/tinyio/detail/stack.cc` when `<valgrind/valgrind.h>` is available at build time.
+
+Valgrind does not support `MADV_GUARD_INSTALL`, which every guarded fiber stack needs, so run code under it with
+`IoOptions::guard_size = 0`. The test binaries use the default guard size and are not set up for Valgrind: expect
+their spawns to fail there.
 
 ---
 
@@ -549,9 +521,13 @@ For fiber stacks to be tracked correctly, each `mmap`-allocated stack should be 
   calls `std::abort()` if destroyed from the wrong thread with live work.
 - **Deferred task run**: `IORING_SETUP_DEFER_TASKRUN` is on by default. Kernel task callbacks run only inside
   `io_uring_submit_and_wait`, keeping the hot path free of unexpected kernel re-entry.
-- **Fiber recycling**: finished fiber stacks are pooled up to `max_idle_fibers` to amortize `mmap`/`mprotect` cost.
+- **Slab stack arena & fiber recycling**: fiber stacks are carved from `StackArena` slabs (`MAP_NORESERVE` +
+  `MADV_NOHUGEPAGE`, one VMA per slab) with guard pages installed lazily in batches via
+  `process_madvise(..., MADV_GUARD_INSTALL)` and `Fiber` control blocks embedded above `stack.high`. Default-sized
+  finished fibers are pooled in `idle_fibers_` up to `max_idle_fibers`; returned arena slots receive `MADV_FREE` and
+  extra empty slabs are unmapped (keeping at most one warm empty slab).
 - **Cancellation**: when a stop token fires, all waiting fibers receive `ECANCELED` via `IORING_OP_ASYNC_CANCEL`. New
-  `syscall()` calls return `ECANCELED` immediately without touching the ring.
+  `Syscall()` calls return `ECANCELED` immediately without touching the ring.
 
 ---
 

@@ -4,8 +4,11 @@
 > pool. The multiclass change (commit `7c835bd`) went back to a list of size
 > classes: `IoOptions::buffer_pools` is a vector, and
 > `TakeFixedBuffer(slot_size)` / `AcquireFixedBuffer(slot_size)` pick the
-> class. Section 1's argument for the single-pool shape no longer applies;
-> the mechanics below (chunked registration, FIFO handover, shutdown
+> class. `ReadFixed` / `WriteFixed` accept either a whole `FixedBuffer` or a
+> bounds-checked `FixedRegion` / `ConstFixedRegion` (`buf.Slice(off, n)`), and
+> `OwnsPool()` verifies ownership in O(1) via `pool->Owner() == this &&
+> pool->Registered()`. Section 1's argument for the single-pool shape no longer
+> applies; the mechanics below (chunked registration, FIFO handover, shutdown
 > behaviour) still describe each pool correctly.
 
 Status: **LIVING DOCUMENT** — written 2026-10-24, right after the port from
@@ -72,7 +75,7 @@ when there is provably nothing else in the table.
 
 The consequence: a buffer that did not come from this runtime's pool cannot
 be used with this runtime's `ReadFixed`/`WriteFixed`. That is a programming
-error, not an I/O failure, and it terminates with a `CHECK` rather than
+error, not an I/O failure, and it terminates with a `TINYIO_CHECK` rather than
 quietly naming the wrong buffer through a stale `buf_index`.
 
 ## 3. The pool is never closed at shutdown
@@ -166,9 +169,10 @@ that was already promised to the waiter. The waiter then wakes up to find
 nothing, and either spins or parks again.
 
 The direct handoff removes the window: the slot is never on the free list
-while a waiter exists. Waiters are served strictly FIFO, which also keeps the
-assignment deterministic — all slots of a pool are interchangeable, so the
-assignment does not have to match, but the *order* does.
+while a waiter exists. Waiters park via intrusive stack-allocated `WaitNode`
+entries (zero heap allocation on contention) and are served strictly FIFO, which
+also keeps the assignment deterministic — all slots of a pool are
+interchangeable, so the assignment does not have to match, but the *order* does.
 
 The free list itself is LIFO: the most recently used slot is the hot one in
 cache.
@@ -190,5 +194,5 @@ cache.
 Step 2 is the reason the drain must not give up on the first error. A tick
 error used to abandon the drain, leaving operations in flight; the
 destructor then exited the ring and freed the fiber stacks, and the kernel
-was left referencing `Operation` objects that lived inside those fibers. A
-transient `EBUSY` was enough to trigger it.
+was left referencing `Fiber` objects (and their embedded `Operation` state)
+that lived inside those slots. A transient `EBUSY` was enough to trigger it.

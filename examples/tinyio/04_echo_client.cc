@@ -49,27 +49,13 @@ Result<void> run_client(IO& io, const uint64_t thread_id, const uint64_t client_
     std::byte buf[4096];
 
     for (uint64_t i = 0; i < g_opts.messages; ++i) {
-        std::span to_write(reinterpret_cast<const std::byte*>(msg.data()), msg.size());
-        while (!to_write.empty()) {
-            TRY_LOG_ERR(written, io.Write(sock, to_write), "write to server");
-            if (written == 0) {
-                return tinyio::Error::FailErrno(EIO, "write closed");
-            }
-            to_write = to_write.subspan(written);
-        }
+        const std::span to_write(reinterpret_cast<const std::byte*>(msg.data()), msg.size());
+        TRY_LOG_ERR_VOID(io.SendAll(sock, to_write), "send to server");
 
-        const size_t expected = msg.size();
-        size_t received = 0;
-        while (received < expected) {
-            std::span<std::byte> read_buf(buf);
-            TRY_LOG_ERR(n, io.Read(sock, read_buf.subspan(received)), "read from server");
-            if (n == 0) {
-                return tinyio::Error::FailErrno(EIO, "read closed");
-            }
-            received += n;
-        }
+        const auto reply = std::span{buf}.first(msg.size());
+        TRY_LOG_ERR_VOID(io.RecvExact(sock, reply), "recv from server");
 
-        std::string_view rec_msg(reinterpret_cast<const char*>(buf), received);
+        const std::string_view rec_msg(reinterpret_cast<const char*>(buf), msg.size());
         if (rec_msg != msg) {
             return tinyio::Error::FailErrno(EBADMSG, "corrupted message");
         }

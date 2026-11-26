@@ -10,10 +10,9 @@ TTY          := $(shell [ -t 0 ] && echo -it)
 
 # The container sees the repository at /src. Its build trees go to ./build-docker on the
 # host, so host builds (./build) and container builds never share a CMake cache.
-# memlock: io_uring mlocks its rings, and Docker caps the limit at 8 MB by
-# default. IoContext's default 16800 entries exceed that once a test creates
-# several workers, failing with "io_uring_queue_init_params failed: Cannot
-# allocate memory". -1 lifts the cap for the container.
+# memlock: io_uring mlocks its rings and registered fixed-buffer pools, and Docker
+# caps the limit at 8 MB by default, which is easily exceeded once a test creates
+# several workers or registers fixed buffers (failing with ENOMEM). -1 lifts the cap.
 DOCKER_RUN = docker run --rm $(TTY) \
 	--security-opt seccomp=unconfined \
 	--ulimit memlock=-1 \

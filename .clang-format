@@ -32,7 +32,7 @@ IncludeCategories:
   # tinyio itself, in either spelling.
   - Regex: '^[<"]tinyio/'
     Priority: 4
-  # <ylt/easylog.hpp>, <gtest/gtest.h>, <gflags/gflags.h>
+  # Third-party headers, e.g. <gtest/gtest.h>
   - Regex: '^<'
     Priority: 3
   - Regex: '^"'

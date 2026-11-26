@@ -51,37 +51,25 @@ std::optional<int> parse_args(int argc, char** argv, Options& opts) {
     return std::nullopt;
 }
 
-tinyio::Result<void> write_all(tinyio::IO& fio, tinyio::UniqueFd& fd,
-                               std::span<const std::byte> data) {
-    while (!data.empty()) {
-        TRY(written, fio.Write(fd, data));
-        if (written == 0) {
-            return tinyio::Error::FailErrno(EIO, "write");
-        }
-        data = data.subspan(written);
-    }
-    return {};
-}
-
 void handle_client(tinyio::IO& fio, int raw_fd) {
     tinyio::UniqueFd client_fd{raw_fd};
     std::byte buf[4096];
     const auto response = std::as_bytes(std::span{kHttpResponse.data(), kHttpResponse.size()});
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
-        auto read_res = fio.Read(client_fd, std::span{buf});
+        auto read_res = fio.Recv(client_fd, std::span{buf});
         if (!read_res || *read_res == 0) {
             return;
         }
 
-        auto write_res = write_all(fio, client_fd, response);
+        auto write_res = fio.SendAll(client_fd, response);
         if (!write_res) {
             return;
         }
     }
 }
 
-void accept_loop(tinyio::IO& worker, uint16_t port, size_t stack_size) {
+void accept_loop(tinyio::IO& worker, uint16_t port) {
     auto listener = tinyio::TcpListener::Bind(port, "0.0.0.0", 4096);
     if (!listener) {
         std::cerr << "bind failed: " << listener.error().Message() << '\n';
@@ -128,9 +116,7 @@ int main(int argc, char** argv) {
                 io_opts.stack_size = opts.stack_size;
                 tinyio::IO worker(i, io_opts);
 
-                (void)worker.Spawn([opts](tinyio::IO& io) noexcept {
-                    accept_loop(io, opts.port, opts.stack_size);
-                });
+                (void)worker.Spawn([opts](tinyio::IO& io) noexcept { accept_loop(io, opts.port); });
 
                 worker.Run(st);
             });

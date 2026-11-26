@@ -2,7 +2,7 @@
 #
 # io_uring: Docker's default seccomp profile blocks the io_uring system calls, so the
 # container must be started with `--security-opt seccomp=unconfined` (the Makefile does).
-# The host kernel must be 6.1 or newer; the container shares it.
+# The host kernel must be 6.18 or newer; the container shares it.
 FROM ubuntu:24.04
 
 ARG LLVM=20

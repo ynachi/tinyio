@@ -78,30 +78,18 @@ std::optional<int> parse_args(int argc, char** argv, Options& opts) {
 // Hot path — called inside a fiber on the handler IO
 // ---------------------------------------------------------------------------
 
-tinyio::Result<void> write_all(tinyio::IO& fio, tinyio::UniqueFd& fd,
-                               std::span<const std::byte> data) noexcept {
-    while (!data.empty()) {
-        TRY(written, fio.Write(fd, data));
-        if (written == 0) {
-            return tinyio::Error::FailErrno(EIO, "write");
-        }
-        data = data.subspan(static_cast<size_t>(written));
-    }
-    return {};
-}
-
 void handle_client(tinyio::IO& fio, int raw_fd) noexcept {
     tinyio::UniqueFd client_fd{raw_fd};
     std::byte buf[4096];
     const auto response = std::as_bytes(std::span{kHttpResponse.data(), kHttpResponse.size()});
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
-        auto read_res = fio.Read(client_fd, std::span{buf});
+        auto read_res = fio.Recv(client_fd, std::span{buf});
         if (!read_res || *read_res == 0) {
             return;
         }
 
-        if (!write_all(fio, client_fd, response)) {
+        if (!fio.SendAll(client_fd, response)) {
             return;
         }
     }

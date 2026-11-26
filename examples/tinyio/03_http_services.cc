@@ -16,12 +16,6 @@ using namespace tinyio;
 namespace {
 volatile std::sig_atomic_t g_stop_requested = 0;
 
-struct Options {
-    uint16_t port = 8080;
-    size_t workers = 4;
-    size_t stack_size = 64 * 1024;
-};
-
 void signal_handler(int) { g_stop_requested = 1; }
 }  // namespace
 
@@ -34,24 +28,12 @@ constexpr std::string_view kHttpResponse =
     "\r\n"
     "Hello, io_uring!";
 
-// Write the whole buffer, retrying on partial writes
-static Result<void> write_all(IO& fio, const UniqueFd& fd, std::span<const std::byte> data) {
-    while (!data.empty()) {
-        TRY(written, fio.Write(fd, data));
-        if (written == 0) {
-            return Error::FailErrno(EIO, "write");
-        }
-        data = data.subspan(written);
-    }
-    return {};
-}
-
 // Handle a single client connection
 static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
     std::byte buf[1024];
 
     while (true) {
-        TRY_LOG_ERR(r_n, fio.Read(client_fd, std::span{buf}), "failed to read from client");
+        TRY_LOG_ERR(r_n, fio.Recv(client_fd, std::span{buf}), "failed to read from client");
 
         if (r_n == 0) {
             break;
@@ -60,7 +42,7 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
         const std::span out_buf(reinterpret_cast<const std::byte*>(kHttpResponse.data()),
                                 kHttpResponse.size());
 
-        if (auto res = write_all(fio, client_fd, out_buf); !res) {
+        if (auto res = fio.SendAll(client_fd, out_buf); !res) {
             TINYIO_LOG(error, "failed to write response: [{}] {}", res.error().Context(),
                        res.error().Message());
             break;
@@ -125,7 +107,7 @@ int main() {
             IO worker(i, opts);
 
             // Spawn the initial accept loop fiber onto this worker
-            (void)worker.Spawn([st](IO& fio) noexcept {
+            (void)worker.Spawn([](IO& fio) noexcept {
                 if (auto res = server_loop(fio, port); !res) {
                     TINYIO_LOG(error, "Server loop failed: [{}] {}", res.error().Context(),
                                res.error().Message());

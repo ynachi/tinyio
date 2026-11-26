@@ -26,8 +26,9 @@ Result<void> DoWrite(IO& fio, const std::string& filename) {
     std::int64_t offset = 0;
     while (offset < total_size) {
         TRY_LOG_ERR_VOID(
-            fio.Write(fd, std::span{reinterpret_cast<const std::byte*>(block.data()), block.size()},
-                      offset),
+            fio.WriteAll(fd,
+                         std::span{reinterpret_cast<const std::byte*>(block.data()), block.size()},
+                         offset),
             "write");
         offset += static_cast<std::int64_t>(block.size());
     }
@@ -66,18 +67,17 @@ Result<void> DoRead(IO& fio, const std::string& filename) {
 }
 
 Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
+    constexpr std::string_view kResponse =
+        "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";
+    const auto response = std::as_bytes(std::span{kResponse.data(), kResponse.size()});
     std::byte buf[4096];
     while (true) {
-        TRY(r_n, fio.Read(client_fd, std::span{buf}));
+        TRY(r_n, fio.Recv(client_fd, std::span{buf}));
         if (r_n == 0) {
             break;
         }
 
-        const std::string response =
-            "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, "
-            "World!";
-        if (!fio.Write(client_fd, std::span{reinterpret_cast<const std::byte*>(response.data()),
-                                            response.size()})) {
+        if (!fio.SendAll(client_fd, response)) {
             break;
         }
     }

@@ -26,18 +26,7 @@ struct Options {
 
 Options g_opts;
 
-Result<void> write_all(IO& fio, const UniqueFd& fd, std::span<const std::byte> data) {
-    while (!data.empty()) {
-        TRY_LOG_ERR(written, fio.Write(fd, data), "failed to write to client");
-        if (written == 0) {
-            return tinyio::Error::FailErrno(EIO, "write");
-        }
-        data = data.subspan(written);
-    }
-    return {};
-}
-
-Result<void> handle_client(IO& io, UniqueFd client) {
+Result<void> HandleClient(IO& io, UniqueFd client) {
     std::byte buf[4096];
     while (true) {
         // Looks blocking yet asynchronous
@@ -47,7 +36,7 @@ Result<void> handle_client(IO& io, UniqueFd client) {
         // context to debug.
         // Note: if this fails, the function will exit and the UniqueFd close will not run.
         // But the fd destructor will close it anyway synchronously.
-        TRY_LOG_ERR(n, io.Read(client, buf), "failed to read from client");
+        TRY_LOG_ERR(n, io.Recv(client, buf), "failed to read from client");
 
         if (n == 0) {
             TINYIO_LOG(info, "client disconnected");
@@ -55,7 +44,7 @@ Result<void> handle_client(IO& io, UniqueFd client) {
         }
 
         // another way to manage error
-        if (auto err = write_all(io, client, std::span<const std::byte>(buf).first(n));
+        if (auto err = io.SendAll(client, std::span<const std::byte>(buf).first(n));
             !err.has_value()) {
             TINYIO_LOG(error, "failed to write to client, err = [{}] {}", err.error().Context(),
                        err.error().Message());
@@ -67,7 +56,7 @@ Result<void> handle_client(IO& io, UniqueFd client) {
     return {};
 }
 
-void server_loop(IO& io) noexcept {
+void ServerLoop(IO& io) noexcept {
     // closed by the destructor.
     const auto listener = tinyio::TcpListener::Bind(g_opts.port, g_opts.ip.c_str());
     if (!listener) {
@@ -86,7 +75,7 @@ void server_loop(IO& io) noexcept {
         }
 
         if (auto err = io.Spawn([c = std::move(*client)](IO& nio) mutable noexcept -> Result<void> {
-                return handle_client(nio, std::move(c));
+                return HandleClient(nio, std::move(c));
             });
             !err.has_value()) {
             TINYIO_LOG(error, "failed to accept client: [{}] {}", err.error().Context(),
@@ -96,12 +85,12 @@ void server_loop(IO& io) noexcept {
 }
 }  // namespace
 
-int main(int argc, char** argv) {
+int main(const int argc, char** argv) {
     tinyio::SetLogLevel(tinyio::LogLevel::info);
     argparse::ArgParser args("Single-threaded echo server.");
     args.Option("ip", g_opts.ip, "address to bind")
         .Option("port", g_opts.port, "port to listen on");
-    if (auto exit_code = args.Parse(argc, argv)) {
+    if (const auto exit_code = args.Parse(argc, argv)) {
         return *exit_code;
     }
 
@@ -109,7 +98,7 @@ int main(int argc, char** argv) {
 
     IO io{0, tinyio::IoOptions{}};
 
-    if (auto res = io.Spawn(server_loop); !res.has_value()) {
+    if (auto res = io.Spawn(ServerLoop); !res.has_value()) {
         TINYIO_LOG(error, "failed to spawn server: [{}] {}", res.error().Context(),
                    res.error().Message());
         std::abort();

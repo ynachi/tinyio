@@ -93,13 +93,15 @@ visibility would leave the `.so` with nothing to link against.
 
 ## Errors and logging
 
-tinyio uses kio's `Result<T>`/`Error` error handling and its own zero-dependency
+tinyio uses kio-style `Result<T>`/`Error` error handling and its own zero-dependency
 logger (`src/tinyio/logging.{hpp,cc}`).
 
 ### Errors
 
-`src/tinyio/error.hpp` carries kio's `Error`: a `std::error_code` plus the
-operation that failed, wrapped in `std::expected` as `Result<T>`.
+`src/tinyio/error.hpp` carries tinyio's own `Error` (no longer kio's
+`std::error_code`-based one): a 16-byte `{int code; const char* operation;}`
+(POSIX errno plus the operation that failed, with `ErrorCode()` for `std::error_code`
+interop), wrapped in `std::expected` as `Result<T>`.
 
 ```cpp
 auto listener = TcpListener::Bind(8080);
@@ -231,8 +233,10 @@ Invariants worth knowing before touching this code:
   one, a stackful runtime does not.
 - **`ReadFixed`/`WriteFixed` only take this runtime's slots.** The kernel
   resolves `buf_index` against this ring's table, so a slot from any other
-  pool is a TINYIO_CHECK failure. A buffer offset outside the slot or a zero length
-  is EINVAL; a length past the slot is clamped.
+  pool is a TINYIO_CHECK failure. `ReadFixed`/`WriteFixed` accept either a
+  whole `FixedBuffer` or a bounds-checked `FixedRegion`/`ConstFixedRegion`
+  (`buf.Slice(off, len)`, which `TINYIO_CHECK`s out-of-bounds slices); an empty
+  region or `file_offset < -1` returns `EINVAL`.
 - **The pool is detached before the fibers are destroyed.** `Detach()` drops
   the waiters and the owner link, so the pool's destructor wakes nobody.
 - **Leases must not outlive the runtime.** The runtime owns the pool; a
