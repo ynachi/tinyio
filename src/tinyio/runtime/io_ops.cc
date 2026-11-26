@@ -1,5 +1,7 @@
 #include <algorithm>
 #include <cerrno>
+#include <climits>
+#include <limits>
 
 #include "tinyio/runtime/runtime.hpp"
 
@@ -127,8 +129,25 @@ Result<void> IO::ReadExact(const UniqueFd& fd, std::span<std::byte> buf, off_t o
     if (offset < -1) {
         return Error::FailErrno(EINVAL, "read_exact");
     }
+    const bool has_timeout = timeout.count() > 0;
+    const uint64_t deadline_ns =
+        has_timeout ? detail::SaturatingAddNs(detail::MonotonicNowNs(),
+                                              static_cast<uint64_t>(timeout.count()))
+                    : 0;
     while (!buf.empty()) {
-        TRY(const n, Read(fd, buf, offset, timeout));
+        std::chrono::nanoseconds remaining{};
+        if (has_timeout) {
+            const uint64_t now_ns = detail::MonotonicNowNs();
+            if (now_ns >= deadline_ns) {
+                return Error::FailErrno(ETIMEDOUT, "read_exact");
+            }
+            const uint64_t rem_ns =
+                std::min<uint64_t>(deadline_ns - now_ns,
+                                   static_cast<uint64_t>(std::chrono::nanoseconds::max().count()));
+            remaining =
+                std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(rem_ns));
+        }
+        TRY(const n, Read(fd, buf, offset, remaining));
         if (n == 0) {
             return Error::FailErrno(EIO, "read_exact");
         }
@@ -160,8 +179,25 @@ Result<void> IO::WriteAll(const UniqueFd& fd, std::span<const std::byte> buf, of
     if (offset < -1) {
         return Error::FailErrno(EINVAL, "write_all");
     }
+    const bool has_timeout = timeout.count() > 0;
+    const uint64_t deadline_ns =
+        has_timeout ? detail::SaturatingAddNs(detail::MonotonicNowNs(),
+                                              static_cast<uint64_t>(timeout.count()))
+                    : 0;
     while (!buf.empty()) {
-        TRY(const n, Write(fd, buf, offset, timeout));
+        std::chrono::nanoseconds remaining{};
+        if (has_timeout) {
+            const uint64_t now_ns = detail::MonotonicNowNs();
+            if (now_ns >= deadline_ns) {
+                return Error::FailErrno(ETIMEDOUT, "write_all");
+            }
+            const uint64_t rem_ns =
+                std::min<uint64_t>(deadline_ns - now_ns,
+                                   static_cast<uint64_t>(std::chrono::nanoseconds::max().count()));
+            remaining =
+                std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(rem_ns));
+        }
+        TRY(const n, Write(fd, buf, offset, remaining));
         if (n == 0) {
             return Error::FailErrno(EIO, "write_all");
         }
@@ -255,7 +291,7 @@ Result<uint32_t> IO::WriteFixed(const UniqueFd& fd, const FixedBuffer& buf) noex
 
 Result<uint32_t> IO::Readv(const UniqueFd& fd, std::span<const iovec> iovecs, const off_t offset,
                            const std::chrono::nanoseconds timeout) noexcept {
-    if (offset < -1) {
+    if (offset < -1 || iovecs.size() > static_cast<size_t>(IOV_MAX)) {
         return Error::FailErrno(EINVAL, "readv");
     }
     return Syscall(
@@ -270,7 +306,7 @@ Result<uint32_t> IO::Readv(const UniqueFd& fd, std::span<const iovec> iovecs, co
 
 Result<uint32_t> IO::Writev(const UniqueFd& fd, std::span<const iovec> iovecs, const off_t offset,
                             const std::chrono::nanoseconds timeout, const int rw_flags) noexcept {
-    if (offset < -1) {
+    if (offset < -1 || iovecs.size() > static_cast<size_t>(IOV_MAX)) {
         return Error::FailErrno(EINVAL, "writev");
     }
     return Syscall(

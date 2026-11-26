@@ -361,3 +361,15 @@ TEST(ShutdownCancellationTest, TaskGroupParentWokenByCancelledChildren) {
     EXPECT_TRUE(parent_done);
     EXPECT_FALSE(io.HasLiveFibers());
 }
+
+TEST(ShutdownCancellationTest, SecondRunFromNonOwnerThreadAborts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            io.RunUntilDone();
+            std::thread t([&] { io.RunUntilDone(); });
+            t.join();
+        },
+        ::testing::KilledBySignal(SIGABRT), "non-owner thread");
+}

@@ -1,6 +1,7 @@
 #include "tinyio/runtime/fiber_sync.hpp"
 
 #include <chrono>
+#include <csignal>
 #include <utility>
 #include <vector>
 
@@ -592,4 +593,63 @@ TEST_F(FiberSyncTest, TaskGroupWaitWithNoTasksReturnsImmediately) {
 
     io_.RunUntilDone();
     EXPECT_TRUE(reached);
+}
+
+// ── Death tests for release-active invariant checks ─────────────────────────
+
+TEST(FiberSyncDeathTest, TaskGroupOverflowAborts) {
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            (void)io.Spawn([](IO& rt) noexcept {
+                TaskGroup<int> group(rt, 1);
+                (void)group.Spawn([](IO&) noexcept -> Result<int> { return 1; });
+                (void)group.Spawn([](IO&) noexcept -> Result<int> { return 2; });
+                (void)group.Wait();
+            });
+            io.RunUntilDone();
+        },
+        ::testing::KilledBySignal(SIGABRT), "more spawns than capacity");
+}
+
+TEST(FiberSyncDeathTest, SyncWaitOutsideFiberAborts) {
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            Mutex mu(io);
+            (void)mu.Lock();
+        },
+        ::testing::KilledBySignal(SIGABRT), "outside a fiber");
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            Baton baton(io);
+            (void)baton.Wait();
+        },
+        ::testing::KilledBySignal(SIGABRT), "outside a fiber");
+}
+
+TEST(FiberSyncDeathTest, UnlockUnheldMutexAborts) {
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            Mutex mu(io);
+            mu.Unlock();
+        },
+        ::testing::KilledBySignal(SIGABRT), "unlocked");
+}
+
+TEST(FiberSyncDeathTest, NegativeCountsAbort) {
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            Latch latch(io, -1);
+        },
+        ::testing::KilledBySignal(SIGABRT), "non-negative");
+    EXPECT_EXIT(
+        {
+            IO io(0, IoOptions{});
+            Semaphore sem(io, -1);
+        },
+        ::testing::KilledBySignal(SIGABRT), "non-negative");
 }

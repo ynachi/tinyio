@@ -76,11 +76,14 @@ struct Baton {
 
     Baton(const Baton&) = delete;
     Baton& operator=(const Baton&) = delete;
+    Baton(Baton&&) = delete;
+    Baton& operator=(Baton&&) = delete;
 
     /// Suspends the calling fiber until Post(). Returns at once when the
     /// baton is already posted.
     [[nodiscard]] Result<void> Wait() noexcept {
-        assert(io_.RunningFiber() != nullptr && "Wait() called outside a fiber");
+        TINYIO_CHECK(io_.IsOwnerThread()) << "Baton::Wait called from a foreign thread";
+        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Baton::Wait called outside a fiber";
         switch (state_) {
             case State::posted:
                 return {};
@@ -154,10 +157,18 @@ private:
 /// (void)latch.Wait(); // suspends until both fibers call CountDown
 /// @endcode
 struct Latch {
-    explicit Latch(IO& io, const std::ptrdiff_t count) : io_(io), count_(count) {}
+    explicit Latch(IO& io, const std::ptrdiff_t count) : io_(io), count_(count) {
+        TINYIO_CHECK(count >= 0) << "Latch initial count must be non-negative";
+    }
+
+    Latch(const Latch&) = delete;
+    Latch& operator=(const Latch&) = delete;
+    Latch(Latch&&) = delete;
+    Latch& operator=(Latch&&) = delete;
 
     /// Called by worker fibers. When count reaches 0, all waiters are pushed ready.
     void CountDown(const std::ptrdiff_t n = 1) noexcept {
+        TINYIO_CHECK(n >= 0 && n <= count_) << "Latch::CountDown out of range";
         count_ -= n;
         if (count_ <= 0) {
             DrainWaiters();
@@ -165,7 +176,8 @@ struct Latch {
     }
 
     [[nodiscard]] Result<void> Wait() noexcept {
-        assert(io_.RunningFiber() != nullptr && "wait() called outside a fiber");
+        TINYIO_CHECK(io_.IsOwnerThread()) << "Latch::Wait called from a foreign thread";
+        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Latch::Wait called outside a fiber";
         if (count_ > 0) {
             io_.ParkOn(waiters_, detail::fiber::WaitKind::latch);
         }
@@ -206,11 +218,19 @@ private:
 /// });
 /// @endcode
 struct Semaphore {
-    explicit Semaphore(IO& io, const std::ptrdiff_t initial) : io_(io), count_(initial) {}
+    explicit Semaphore(IO& io, const std::ptrdiff_t initial) : io_(io), count_(initial) {
+        TINYIO_CHECK(initial >= 0) << "Semaphore initial count must be non-negative";
+    }
+
+    Semaphore(const Semaphore&) = delete;
+    Semaphore& operator=(const Semaphore&) = delete;
+    Semaphore(Semaphore&&) = delete;
+    Semaphore& operator=(Semaphore&&) = delete;
 
     // Decrements count. Suspends if count == 0.
     [[nodiscard]] Result<void> Acquire() noexcept {
-        assert(io_.RunningFiber() != nullptr && "acquire() called outside a fiber");
+        TINYIO_CHECK(io_.IsOwnerThread()) << "Semaphore::Acquire called from a foreign thread";
+        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Semaphore::Acquire called outside a fiber";
         if (count_ > 0) {
             --count_;
             return {};
@@ -267,8 +287,14 @@ private:
 struct Mutex {
     explicit Mutex(IO& io) : io_(io) {}
 
+    Mutex(const Mutex&) = delete;
+    Mutex& operator=(const Mutex&) = delete;
+    Mutex(Mutex&&) = delete;
+    Mutex& operator=(Mutex&&) = delete;
+
     [[nodiscard]] Result<void> Lock() noexcept {
-        assert(io_.RunningFiber() != nullptr && "lock() called outside a fiber");
+        TINYIO_CHECK(io_.IsOwnerThread()) << "Mutex::Lock called from a foreign thread";
+        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "Mutex::Lock called outside a fiber";
         if (!held_) {
             held_ = true;
             return {};
@@ -278,6 +304,7 @@ struct Mutex {
     }
 
     void Unlock() noexcept {
+        TINYIO_CHECK(held_) << "Mutex::Unlock called on an unlocked Mutex";
         if (!waiters_.Empty()) {
             // Ownership transfers directly to the woken fiber, so held_
             // intentionally stays true.
@@ -367,6 +394,11 @@ template <>
 struct TaskGroup<void> {
     explicit TaskGroup(IO& io) : io_(io) {}
 
+    TaskGroup(const TaskGroup&) = delete;
+    TaskGroup& operator=(const TaskGroup&) = delete;
+    TaskGroup(TaskGroup&&) = delete;
+    TaskGroup& operator=(TaskGroup&&) = delete;
+
     // Spawns a child fiber tracked by this group.
     template <class Fn>
         requires std::constructible_from<std::move_only_function<void(IO&) noexcept>, Fn>
@@ -384,7 +416,8 @@ struct TaskGroup<void> {
 
     // Suspends calling fiber until all spawned children have finished.
     [[nodiscard]] Result<void> Wait() noexcept {
-        assert(io_.RunningFiber() != nullptr && "wait() called outside a fiber");
+        TINYIO_CHECK(io_.IsOwnerThread()) << "TaskGroup::Wait called from a foreign thread";
+        TINYIO_CHECK(io_.RunningFiber() != nullptr) << "TaskGroup::Wait called outside a fiber";
         if (active_tasks_ > 0) {
             io_.ParkOn(waiters_, detail::fiber::WaitKind::task_group);
         }
@@ -451,13 +484,19 @@ struct TaskGroup {
 
     explicit TaskGroup(IO& io, std::size_t capacity) : tg_(io), results_(capacity) {}
 
+    TaskGroup(const TaskGroup&) = delete;
+    TaskGroup& operator=(const TaskGroup&) = delete;
+    TaskGroup(TaskGroup&&) = delete;
+    TaskGroup& operator=(TaskGroup&&) = delete;
+
     // Spawns the next child fiber; its result lands in the next available slot.
     // If the runtime cannot allocate a fiber, the slot is pre-populated with the
     // error and the error is also returned (for early-abort if desired).
     template <class Fn>
         requires std::constructible_from<std::move_only_function<Result<T>(IO&) noexcept>, Fn>
     Result<void> Spawn(Fn&& task) noexcept {
-        assert(next_ < results_.size() && "TaskGroup: more spawns than capacity");
+        TINYIO_CHECK(next_ < results_.size())
+            << "TaskGroup: more spawns than capacity (" << results_.size() << ")";
         std::size_t index = next_++;
         auto res = tg_.Spawn([this, index, t = std::forward<Fn>(task)](IO& io) mutable noexcept {
             results_[index] = t(io);

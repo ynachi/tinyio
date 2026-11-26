@@ -33,8 +33,10 @@
 // ASAN's fake-stack mechanism conflicts with hand-rolled stack switches.
 #if defined(__clang__) || defined(__GNUC__)
 #    define TIO_NO_SANITIZE_ADDRESS __attribute__((no_sanitize("address")))
+#    define TIO_NOINLINE __attribute__((noinline))
 #else
 #    define TIO_NO_SANITIZE_ADDRESS
+#    define TIO_NOINLINE
 #endif
 
 #if TINYIO_ASAN_ENABLED

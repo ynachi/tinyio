@@ -42,6 +42,13 @@ Result<void> IO::Tick() noexcept {
         return {};
     }
 
+    if (!wake_armed_ && !stopping_.load(std::memory_order_relaxed)) {
+        if (auto res = ArmWakeRead(); !res) {
+            TINYIO_LOG(warn, "failed to arm eventfd read: [{}] {}", res.error().Context(),
+                       res.error().Message());
+        }
+    }
+
     // Phase 2: submit, and sleep only when nothing is runnable.
     cached_now_ns_ = 0;
     auto submitted = SubmitOrWait();
@@ -211,7 +218,6 @@ std::size_t IO::DrainCompletions() noexcept {
     io_uring_cqe* cqe = nullptr;
     unsigned head = 0;
     unsigned count = 0;
-    bool needs_rearm = false;
 
     io_uring_for_each_cqe(&ring_, head, cqe) {
         ++count;
@@ -219,7 +225,7 @@ std::size_t IO::DrainCompletions() noexcept {
 
         if (data == k_wakeup_sentinel) {
             // Re-armed after cq_advance: no new SQE while the CQ is iterated.
-            needs_rearm = true;
+            wake_armed_ = false;
             continue;
         }
 
@@ -238,7 +244,7 @@ std::size_t IO::DrainCompletions() noexcept {
 
     io_uring_cq_advance(&ring_, count);
 
-    if (needs_rearm && !stopping_.load(std::memory_order_relaxed)) {
+    if (!wake_armed_ && !stopping_.load(std::memory_order_relaxed)) {
         if (auto res = ArmWakeRead(); !res) {
             TINYIO_LOG(warn, "failed to re-arm eventfd read: [{}] {}", res.error().Context(),
                        res.error().Message());
@@ -271,22 +277,45 @@ void IO::ProcessExpiredTimers() noexcept {
     }
 
     const uint64_t now_ns = NowNs();
-    bool issued = false;
+    std::vector<detail::fiber::Fiber*> expired;
     timer_wheel_.Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
+        try {
+            expired.push_back(fiber);
+        } catch (...) {
+            timer_wheel_.Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
+        }
+    });
+
+    bool issued = false;
+    for (detail::fiber::Fiber* fiber : expired) {
+        // A prior GetSqe() in this loop may have reaped completions via
+        // ReapOverflow(); skip fibers whose op already completed.
+        if (fiber->state != detail::fiber::FiberState::waiting) {
+            continue;
+        }
         auto res = GetSqe();
+        if (fiber->state != detail::fiber::FiberState::waiting) {
+            if (res) {
+                io_uring_prep_nop(res.value());
+                io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
+                ++inflight_ops_;
+                issued = true;
+            }
+            continue;
+        }
         if (!res) {
             // Could not cancel now: re-arm one tick out and retry.
             TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
                        res.error().Message());
-            timer_wheel_.Arm(fiber, now_ns + detail::TimerWheel::k_tick_ns);
-            return;
+            timer_wheel_.Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
+            continue;
         }
         fiber->operation.timed_out = true;
         io_uring_prep_cancel64(res.value(), reinterpret_cast<__u64>(&fiber->operation), 0);
         io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
         ++inflight_ops_;
         issued = true;
-    });
+    }
 
     if (issued) {
         // Submit immediately (rare path, cheap insurance): the cancel must
@@ -316,9 +345,18 @@ void IO::Wake() noexcept {
 }
 
 Result<void> IO::ArmWakeRead() noexcept {
-    TRY(sqe, GetSqe());
-    io_uring_prep_read(sqe, wake_fd_, &wake_value_, sizeof(wake_value_), 0);
-    io_uring_sqe_set_data64(sqe, k_wakeup_sentinel);
+    // Claim the flag BEFORE GetSqe(): on a full SQ it submits, and a submit
+    // that hits EBUSY reaps through DrainCompletions(), which re-arms whenever
+    // the flag is clear. Setting it afterwards would let that nested call arm
+    // a second eventfd read.
+    wake_armed_ = true;
+    auto sqe = GetSqe();
+    if (!sqe) {
+        wake_armed_ = false;
+        return std::unexpected(std::move(sqe.error()));
+    }
+    io_uring_prep_read(*sqe, wake_fd_, &wake_value_, sizeof(wake_value_), 0);
+    io_uring_sqe_set_data64(*sqe, k_wakeup_sentinel);
     return {};
 }
 

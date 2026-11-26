@@ -99,6 +99,11 @@ Result<SocketAddress> ResolveIp(const std::string_view host, const uint16_t port
         return Error::FailErrno(EIO, "getaddrinfo_null_result");
     }
 
+    if (res->ai_addrlen > sizeof(SocketAddress::addr)) {
+        freeaddrinfo(res);
+        return Error::FailErrno(EINVAL, "getaddrinfo_addrlen");
+    }
+
     SocketAddress out;
     std::memcpy(&out.addr, res->ai_addr, res->ai_addrlen);
     out.addrlen = res->ai_addrlen;

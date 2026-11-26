@@ -3,6 +3,8 @@
 #include <array>
 #include <bit>
 #include <cassert>
+#include <cstdint>
+#include <limits>
 #include <optional>
 #include <vector>
 
@@ -15,6 +17,12 @@ namespace tinyio::detail {
     timespec ts{};
     ::clock_gettime(CLOCK_MONOTONIC, &ts);
     return static_cast<uint64_t>(ts.tv_sec) * 1'000'000'000ULL + static_cast<uint64_t>(ts.tv_nsec);
+}
+
+/// Unsigned nanosecond addition that saturates at UINT64_MAX instead of wrapping.
+[[nodiscard]] constexpr uint64_t SaturatingAddNs(const uint64_t a, const uint64_t b) noexcept {
+    return a > std::numeric_limits<uint64_t>::max() - b ? std::numeric_limits<uint64_t>::max()
+                                                        : a + b;
 }
 
 /// \brief Hashed timing wheel for per-operation I/O timeouts.
@@ -52,6 +60,10 @@ public:
 
     /// Arm a timeout for @p f. Pre: f is not currently armed.
     void Arm(fiber::Fiber* f, const uint64_t deadline_ns) noexcept {
+        const uint64_t tick = deadline_ns / k_tick_ns;
+        if (armed_ == 0 || tick < last_tick_) {
+            last_tick_ = tick;
+        }
         const size_t idx = SlotOf(deadline_ns);
         Slot& slot = slots_[idx];
         f->operation.deadline_ns = deadline_ns;
@@ -85,12 +97,16 @@ public:
             last_tick_ = cur;
             return;
         }
+        if (cur < last_tick_) {
+            return;
+        }
 
         // If we lagged more than one full wrap, visiting each slot once covers everything.
         uint64_t from = last_tick_;
         if (cur - from >= k_slots) {
             from = cur - (k_slots - 1);
         }
+        last_tick_ = cur;
 
         for (uint64_t t = from; t <= cur; ++t) {
             const auto idx = t & (k_slots - 1);
@@ -116,7 +132,6 @@ public:
                 on_expired(f);
             }
         }
-        last_tick_ = cur;
     }
 
     /// Nanoseconds until the next candidate deadline, or nullopt when nothing

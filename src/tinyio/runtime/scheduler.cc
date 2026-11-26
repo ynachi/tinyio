@@ -127,7 +127,7 @@ FiberId IO::EnqueueFiber(detail::fiber::Fiber* fiber, void* stack_top,
     return fiber->id;
 }
 
-TIO_NO_SANITIZE_ADDRESS void IO::ResumeFiber(detail::fiber::Fiber* fiber) noexcept {
+TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void IO::ResumeFiber(detail::fiber::Fiber* fiber) noexcept {
     current_fiber_ = fiber;
     fiber->state = detail::fiber::FiberState::running;
 
@@ -139,7 +139,7 @@ TIO_NO_SANITIZE_ADDRESS void IO::ResumeFiber(detail::fiber::Fiber* fiber) noexce
     current_fiber_ = nullptr;
 }
 
-TIO_NO_SANITIZE_ADDRESS void IO::SuspendFiber(detail::fiber::Fiber* fiber) noexcept {
+TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void IO::SuspendFiber(detail::fiber::Fiber* fiber) noexcept {
     detail::ToolsBeforeSwitch(fiber->tools, &scheduler_tools_, nullptr);
     detail::context::Switch(fiber->context, scheduler_context_);
     detail::ToolsAfterSwitch(fiber->tools, &scheduler_tools_);
@@ -160,7 +160,7 @@ TIO_NO_SANITIZE_ADDRESS void IO::SuspendFiber(detail::fiber::Fiber* fiber) noexc
 
 bool IO::HasLiveFibers() const noexcept { return live_fibers_ > 0; }
 
-[[noreturn]] TIO_NO_SANITIZE_ADDRESS void IO::FinishCurrentFiber(
+[[noreturn]] TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void IO::FinishCurrentFiber(
     detail::fiber::Fiber* fiber) noexcept {
     fiber->state = detail::fiber::FiberState::done;
 
@@ -175,7 +175,7 @@ bool IO::HasLiveFibers() const noexcept { return live_fibers_ > 0; }
 // First code a new fiber runs, on its own stack, reached through the
 // trampoline in context.cc. ResumeFiber() saved the scheduler's context in
 // the switch that got us here, so there is nothing to record.
-TIO_NO_SANITIZE_ADDRESS void IO::EnterFiber(detail::fiber::Fiber* fiber) noexcept {
+TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void IO::EnterFiber(detail::fiber::Fiber* fiber) noexcept {
     assert(fiber != nullptr && fiber->runtime != nullptr);
 
     // Complete the ASAN fiber switch ResumeFiber() started and capture the

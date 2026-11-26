@@ -1,10 +1,13 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
+#include <sched.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <unistd.h>
 
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -296,4 +299,134 @@ TEST(IOCorrectnessTest, TcpAcceptEcho) {
     });
 
     io.Run(stop_source.get_token());
+}
+
+TEST(IOCorrectnessTest, ReadExactEnforcesCumulativeTimeout) {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
+    UniqueFd rfd(fds[0]);
+    UniqueFd wfd(fds[1]);
+
+    IO io{0, IoOptions{}};
+    bool reader_done = false;
+    Result<void> read_res;
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        std::array<std::byte, 6> buf{};
+        read_res = fio.ReadExact(rfd, buf, -1, 150ms);
+        reader_done = true;
+    });
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        const std::byte b{0x42};
+        for (int i = 0; i < 6 && !reader_done; ++i) {
+            (void)fio.SleepForNs(80ms);
+            if (reader_done) {
+                break;
+            }
+            if (!fio.Write(wfd, std::span{&b, 1})) {
+                break;
+            }
+        }
+    });
+
+    io.RunUntilDone();
+    ASSERT_FALSE(read_res.has_value());
+    EXPECT_EQ(read_res.error().Value(), ETIMEDOUT);
+}
+
+// The reader frees the whole pipe every 40 ms, so every single Write() makes
+// progress well inside 150 ms: a per-call timeout never fires and the 16-pipe
+// payload (~640 ms of draining) would succeed. Only a deadline shared across
+// the whole WriteAll() turns it into ETIMEDOUT.
+TEST(IOCorrectnessTest, WriteAllEnforcesCumulativeTimeout) {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
+    (void)::fcntl(fds[1], F_SETPIPE_SZ, 4096);
+    const int pipe_size = ::fcntl(fds[1], F_GETPIPE_SZ);
+    ASSERT_GT(pipe_size, 0);
+    UniqueFd rfd(fds[0]);
+    UniqueFd wfd(fds[1]);
+
+    IO io{0, IoOptions{}};
+    bool writer_done = false;
+    Result<void> write_res;
+    std::vector<std::byte> payload(16 * static_cast<size_t>(pipe_size), std::byte{0x5a});
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        write_res = fio.WriteAll(wfd, payload, -1, 150ms);
+        writer_done = true;
+    });
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        // A pipe page is only freed once fully read, so drain a whole pipe's
+        // worth each time. The read timeout keeps this fiber from waiting
+        // forever on an empty pipe once the writer has given up.
+        std::vector<std::byte> sink(static_cast<size_t>(pipe_size));
+        while (!writer_done) {
+            (void)fio.SleepForNs(40ms);
+            if (writer_done) {
+                break;
+            }
+            (void)fio.Read(rfd, sink, -1, 100ms);
+        }
+    });
+
+    io.RunUntilDone();
+    ASSERT_FALSE(write_res.has_value());
+    EXPECT_EQ(write_res.error().Value(), ETIMEDOUT);
+}
+
+TEST(IOCorrectnessTest, MaxTimeoutDoesNotOverflowAndExpireImmediately) {
+    int fds[2]{-1, -1};
+    ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
+    UniqueFd rfd(fds[0]);
+    UniqueFd wfd(fds[1]);
+
+    IO io{0, IoOptions{}};
+    Result<uint32_t> read_res = Error::FailErrno(EINVAL, "uninitialized");
+    std::array<std::byte, 8> buf{};
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        read_res = fio.Read(rfd, buf, -1, std::chrono::nanoseconds::max());
+    });
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        (void)fio.SleepForNs(30ms);
+        const std::array<std::byte, 2> msg{std::byte{'o'}, std::byte{'k'}};
+        (void)fio.Write(wfd, msg);
+    });
+
+    io.RunUntilDone();
+    ASSERT_TRUE(read_res.has_value());
+    EXPECT_EQ(*read_res, 2u);
+}
+
+TEST(IOCorrectnessTest, ReadvAndWritevRejectExcessIovecs) {
+    IO io{0, IoOptions{}};
+    Result<uint32_t> rv = 0u;
+    Result<uint32_t> wv = 0u;
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        UniqueFd dummy;
+        std::vector<iovec> iovs(static_cast<size_t>(IOV_MAX) + 1);
+        rv = fio.Readv(dummy, iovs);
+        wv = fio.Writev(dummy, iovs);
+    });
+
+    io.RunUntilDone();
+    ASSERT_FALSE(rv.has_value());
+    EXPECT_EQ(rv.error().Value(), EINVAL);
+    ASSERT_FALSE(wv.has_value());
+    EXPECT_EQ(wv.error().Value(), EINVAL);
+}
+
+TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
+    IoOptions opts;
+    opts.worker_cpu_affinity = {CPU_SETSIZE + 5};
+    IO io{0, opts};
+    bool ran = false;
+    (void)io.Spawn([&](IO&) noexcept { ran = true; });
+    io.RunUntilDone();
+    EXPECT_TRUE(ran);
 }

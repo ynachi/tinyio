@@ -49,8 +49,9 @@ IO::IO(const uint32_t id, const IoOptions& opts)
             ::close(wake_fd_);
             wake_fd_ = -1;
         }
-        if (ring_.ring_fd > 0) {
+        if (ring_initialized_) {
             io_uring_queue_exit(&ring_);
+            ring_initialized_ = false;
             ring_.ring_fd = -1;
         }
         const auto err = res.error();
@@ -104,10 +105,11 @@ IO::~IO() noexcept {
         TINYIO_LOG(warn, "IO #{} teardown: {} fiber(s) never ran", id_, live_fibers_);
     }
 
-    // The constructor throws when setup fails, so the ring and the eventfd
-    // always exist here.
-    io_uring_queue_exit(&ring_);
-    TINYIO_LOG(info, "exited io-uring ring, worker {}", id_);
+    if (ring_initialized_) {
+        io_uring_queue_exit(&ring_);
+        ring_initialized_ = false;
+        TINYIO_LOG(info, "exited io-uring ring, worker {}", id_);
+    }
     {
         // Take the same lock Wake() uses: a poster may still be inside write().
         std::lock_guard<std::mutex> lock(wake_mutex_);
@@ -155,6 +157,7 @@ Result<void> IO::Initialize() noexcept {
     if (const int rc = io_uring_queue_init_params(opts_.sq_entries, &ring_, &params); rc < 0) {
         return Error::FailErrno(-rc, "io_uring_queue_init_params");
     }
+    ring_initialized_ = true;
 
     wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake_fd_ < 0) {
@@ -298,13 +301,15 @@ void IO::AbortIfParkedFibers() const noexcept {
 //
 
 Result<void> IO::Activate() noexcept {
+    if (is_activated_) {
+        TINYIO_CHECK(IsOwnerThread())
+            << "IO::Activate called from a non-owner thread after ring activation";
+        return {};
+    }
+
     // The thread that runs the loop owns the ring, whichever thread built it.
     owner_tid_ = std::this_thread::get_id();
     PinToCpu();
-
-    if (is_activated_) {
-        return {};
-    }
 
     // Register the scheduler (this OS thread) with the sanitizer runtimes
     // BEFORE the first context switch. Under TSAN, every fiber-to-scheduler
@@ -339,7 +344,8 @@ void IO::PinToCpu() const {
     }
 
     const int cpu = cpus[id_ % cpus.size()];
-    if (cpu < 0) {
+    if (cpu < 0 || cpu >= CPU_SETSIZE) {
+        TINYIO_LOG(warn, "CPU affinity index {} out of range [0, {})", cpu, CPU_SETSIZE);
         return;
     }
 
@@ -356,9 +362,8 @@ void IO::PinToCpu() const {
 
 void IO::Run(const std::stop_token& st) noexcept {
     if (auto res = Activate(); !res) {
-        TINYIO_LOG(error, "failed to activate io uring: [{}] {}", res.error().Context(),
-                   res.error().Message());
-        return;
+        TINYIO_FATAL("failed to activate io_uring: [{}] {}", res.error().Context(),
+                     res.error().Message());
     }
 
     std::stop_callback wake_on_stop{st, [this] { Wake(); }};
@@ -381,9 +386,8 @@ void IO::Run(const std::stop_token& st) noexcept {
 
 void IO::RunUntilDone() noexcept {
     if (auto res = Activate(); !res) {
-        TINYIO_LOG(error, "failed to activate io worker: [{}] {}", res.error().Context(),
-                   res.error().Message());
-        return;
+        TINYIO_FATAL("failed to activate io_uring: [{}] {}", res.error().Context(),
+                     res.error().Message());
     }
 
     // Run until quiesced: nothing ready, nothing in flight, nothing posted.

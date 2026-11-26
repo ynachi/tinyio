@@ -1,6 +1,7 @@
 #include "tinyio/detail/timer_wheel.hpp"
 
 #include <cstdint>
+#include <limits>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -207,4 +208,64 @@ TEST(TimerWheelTest, InterleavedArmDisarmExpireStress) {
 TEST(TimerWheelTest, NsUntilNextEmptyIsNullopt) {
     TimerWheel wheel;
     EXPECT_FALSE(wheel.NsUntilNext(k_base).has_value());
+}
+
+TEST(TimerWheelTest, ArmDeadlineInPastFiresOnNextExpire) {
+    Fibers fs{1};
+    TimerWheel wheel;
+
+    const uint64_t now = k_base + 10 * TimerWheel::k_tick_ns;
+    wheel.Expire(now, [](fiber::Fiber*) noexcept {});
+
+    wheel.Arm(fs.At(0), k_base + 2 * TimerWheel::k_tick_ns);
+
+    std::vector<fiber::Fiber*> expired;
+    wheel.Expire(now, [&](fiber::Fiber* f) noexcept { expired.push_back(f); });
+    ASSERT_EQ(expired.size(), 1u);
+    EXPECT_EQ(expired[0], fs.At(0));
+    EXPECT_FALSE(wheel.HasArmed());
+}
+
+TEST(TimerWheelTest, IdleGapAfterEmptyWheelResetsLastTick) {
+    Fibers fs{2};
+    TimerWheel wheel;
+
+    wheel.Arm(fs.At(0), k_base + TimerWheel::k_tick_ns);
+    std::vector<fiber::Fiber*> first;
+    wheel.Expire(k_base + 2 * TimerWheel::k_tick_ns,
+                 [&](fiber::Fiber* f) noexcept { first.push_back(f); });
+    ASSERT_EQ(first.size(), 1u);
+    EXPECT_FALSE(wheel.HasArmed());
+
+    const uint64_t after_idle = k_base + 3 * TimerWheel::k_slots * TimerWheel::k_tick_ns;
+    const uint64_t due = after_idle + 2 * TimerWheel::k_tick_ns;
+    wheel.Arm(fs.At(1), due);
+
+    std::vector<fiber::Fiber*> early;
+    wheel.Expire(after_idle, [&](fiber::Fiber* f) noexcept { early.push_back(f); });
+    EXPECT_TRUE(early.empty());
+    EXPECT_TRUE(wheel.HasArmed());
+
+    std::vector<fiber::Fiber*> fired;
+    wheel.Expire(due, [&](fiber::Fiber* f) noexcept { fired.push_back(f); });
+    ASSERT_EQ(fired.size(), 1u);
+    EXPECT_EQ(fired[0], fs.At(1));
+    EXPECT_FALSE(wheel.HasArmed());
+}
+
+TEST(TimerWheelTest, MaxUint64DeadlineNeverSpuriouslyExpires) {
+    Fibers fs{1};
+    TimerWheel wheel;
+
+    wheel.Arm(fs.At(0), std::numeric_limits<uint64_t>::max());
+
+    std::vector<fiber::Fiber*> expired;
+    wheel.Expire(k_base, [&](fiber::Fiber* f) noexcept { expired.push_back(f); });
+    wheel.Expire(k_base + TimerWheel::k_slots * TimerWheel::k_tick_ns,
+                 [&](fiber::Fiber* f) noexcept { expired.push_back(f); });
+    EXPECT_TRUE(expired.empty());
+    EXPECT_TRUE(wheel.HasArmed());
+
+    wheel.Disarm(fs.At(0));
+    EXPECT_FALSE(wheel.HasArmed());
 }

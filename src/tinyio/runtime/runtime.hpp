@@ -131,8 +131,9 @@ public:
 
     /// Destroys the runtime and releases ring resources and all fiber stacks.
     ///
-    /// Production code should call run() until all spawned fibers complete before
-    /// destruction.
+    /// Production code should call Run()/RunUntilDone() until all spawned fibers
+    /// complete before destruction. Remote callers must stop calling Post()
+    /// before ~IO() begins.
     ~IO() noexcept;
 
     /// Runtime is not copyable because it uniquely owns fibers and an io_uring instance.
@@ -206,9 +207,10 @@ public:
 
     /// Post a callable to this IO's event loop from any thread.
     ///
-    /// The callable is enqueued in a lock-free MPSC queue and will be spawned
+    /// The callable is enqueued in a bounded MPSC ring and will be spawned
     /// as a fiber on the next tick() on the owner thread. The owner thread is
     /// woken up via the internal eventfd if it is currently sleeping.
+    /// Callers must ensure all Post() calls happen-before ~IO() starts.
     ///
     /// @return true if the task was successfully enqueued; false on OOM or when stopping.
     template <class Fn>
@@ -532,7 +534,8 @@ private:
     /// quiesces with parked fibers reports it instead of guessing.
     /// @note Not for application code. Owner-thread only.
     void ParkRunning(const detail::fiber::WaitKind reason) noexcept {
-        assert(current_fiber_ != nullptr && IsOwnerThread());
+        TINYIO_CHECK(IsOwnerThread() && current_fiber_ != nullptr)
+            << "ParkRunning called outside owner fiber";
         current_fiber_->state = detail::fiber::FiberState::waiting;
         current_fiber_->wait_kind = reason;
         SuspendFiber(current_fiber_);
@@ -609,8 +612,8 @@ private:
     // timer wheel: no extra SQE, no kernel timer. If the wheel expires the op
     // first, the resulting -ECANCELED is surfaced as ETIMEDOUT.
     template <typename T = uint32_t, typename Prep>
-    TIO_NO_SANITIZE_ADDRESS Result<T> Syscall(
-        const char* op_name, Prep&& prep, const std::chrono::nanoseconds timeout = {}) noexcept {
+    Result<T> Syscall(const char* op_name, Prep&& prep,
+                      const std::chrono::nanoseconds timeout = {}) noexcept {
         CheckCanSubmit(op_name);
 
         if (stopping_) {
@@ -629,7 +632,8 @@ private:
         io_uring_sqe_set_data64(sqe, reinterpret_cast<__u64>(&op));
 
         if (timeout.count() > 0) {
-            timer_wheel_.Arm(current_fiber_, NowNs() + static_cast<uint64_t>(timeout.count()));
+            timer_wheel_.Arm(current_fiber_, detail::SaturatingAddNs(
+                                                 NowNs(), static_cast<uint64_t>(timeout.count())));
         }
 
         current_fiber_->state = detail::fiber::FiberState::waiting;
@@ -686,6 +690,8 @@ private:
     //
     // Lifecycle
     //
+    bool ring_initialized_{false};
+    bool wake_armed_{false};
     bool is_activated_{false};
     /// When true, a tick returns instead of sleeping once the runtime has
     /// nothing left to do. RunUntilDone() and CancelAndDrain() turn this on:
@@ -733,9 +739,10 @@ private:
 
     [[nodiscard]] bool EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept;
 
-    [[noreturn]] TIO_NO_SANITIZE_ADDRESS void FinishCurrentFiber(
+    [[noreturn]] TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void FinishCurrentFiber(
         detail::fiber::Fiber* fiber) noexcept;
-    static TIO_NO_SANITIZE_ADDRESS void EnterFiber(detail::fiber::Fiber* fiber) noexcept;
+    static TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void EnterFiber(
+        detail::fiber::Fiber* fiber) noexcept;
 
     /// Typed entry point for a fiber whose callable of type @p Task lives on its stack.
     template <class Task>
@@ -758,8 +765,8 @@ private:
     void RemoveFromAllFibers(detail::fiber::Fiber* fiber) noexcept;
     void DestroyFiber(detail::fiber::Fiber* fiber) noexcept;
     void DestroyAllFibers() noexcept;
-    TIO_NO_SANITIZE_ADDRESS void SuspendFiber(detail::fiber::Fiber* fiber) noexcept;
-    TIO_NO_SANITIZE_ADDRESS void ResumeFiber(detail::fiber::Fiber* fiber) noexcept;
+    TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void SuspendFiber(detail::fiber::Fiber* fiber) noexcept;
+    TIO_NOINLINE TIO_NO_SANITIZE_ADDRESS void ResumeFiber(detail::fiber::Fiber* fiber) noexcept;
 
     //
     // Other private helper methods
