@@ -375,7 +375,7 @@ struct TaskGroup;
 
 /// A TaskGroup allows you to spawn multiple fibers and wait for all of them to complete.
 /// This prevents "runaway" fibers that outlive the scope where they were created.
-/// The destructor asserts that no tasks are still active, enforcing that `wait()` is
+/// The destructor asserts that no tasks are still active, enforcing that `Wait()` is
 /// called before the group is destroyed.
 ///
 /// @code
@@ -457,7 +457,7 @@ TaskGroup(IO&) -> TaskGroup<void>;
 ///
 /// Tasks are assigned slots in spawn order (slot 0, 1, 2, ...). Unspawned slots
 /// remain std::nullopt. A spawn failure pre-populates the slot with the error so
-/// that results() is the single source of truth after wait().
+/// that Results() is the single source of truth after Wait().
 ///
 /// Requires: T is nothrow-move-constructible (enforced at instantiation time).
 ///

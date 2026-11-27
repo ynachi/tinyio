@@ -267,10 +267,13 @@ std::size_t IO::DrainCompletions() noexcept {
             continue;
         }
 
-        --inflight_ops_;
         if (data == k_fiber_cancel_sentinel) {
+            // Untracked fire-and-forget cancel CQE (IOSQE_CQE_SKIP_SUCCESS
+            // suppresses successes; only failed cancels arrive here).
             continue;
         }
+
+        --inflight_ops_;
 
         // Anything else is the Fiber* passed directly as sqe->user_data.
         auto* fiber = reinterpret_cast<detail::fiber::Fiber*>(data);
@@ -317,47 +320,37 @@ void IO::ProcessExpiredTimers() noexcept {
     }
 
     const uint64_t now_ns = NowNs();
-    std::vector<detail::fiber::Fiber*> expired;
-    timer_wheel_->Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
-        try {
-            expired.push_back(fiber);
-        } catch (...) {
-            timer_wheel_->Arm(fiber,
-                              detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
-        }
-    });
-
     bool issued = false;
-    for (detail::fiber::Fiber* fiber : expired) {
-        // A prior GetSqe() in this loop may have reaped completions via
+    timer_wheel_->Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
+        // A prior GetSqe() in this pass may have reaped completions via
         // ReapOverflow(); skip fibers whose op already completed.
         if (fiber->state != detail::fiber::FiberState::waiting) {
-            continue;
+            return;
         }
         auto res = GetSqe();
         if (fiber->state != detail::fiber::FiberState::waiting) {
             if (res) {
                 io_uring_prep_nop(res.value());
+                res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
                 io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
-                ++inflight_ops_;
                 issued = true;
             }
-            continue;
+            return;
         }
         if (!res) {
             // Could not cancel now: re-arm one tick out and retry.
             TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
                        res.error().Message());
-            timer_wheel_->Arm(fiber,
-                              detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns));
-            continue;
+            timer_wheel_->Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns),
+                              now_ns);
+            return;
         }
         fiber->operation.timed_out = true;
         io_uring_prep_cancel64(res.value(), reinterpret_cast<__u64>(fiber), 0);
+        res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
         io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
-        ++inflight_ops_;
         issued = true;
-    }
+    });
 
     if (issued) {
         // Submit immediately (rare path, cheap insurance): the cancel must

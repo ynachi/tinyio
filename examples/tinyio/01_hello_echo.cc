@@ -67,7 +67,7 @@ void ServerLoop(IO& io) noexcept {
 
     while (true) {
         // Timeout in action, if no client after 30s, we just kill the server
-        auto client = io.Accept(*listener, tinyio::k_default_accept_flags, 30s);
+        auto client = io.Timeout(30s).Accept(*listener);
         if (!client) {
             TINYIO_LOG(error, "failed to accept connexion: {}", g_opts.port);
             TINYIO_LOG(error, "[{}] {}", client.error().Context(), client.error().Message());

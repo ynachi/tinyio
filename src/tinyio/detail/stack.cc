@@ -60,7 +60,7 @@ constexpr std::size_t k_max_stack_part = static_cast<std::size_t>(PTRDIFF_MAX) /
 }
 
 [[nodiscard]] std::size_t QueryPageSize() noexcept {
-    const long page_long = ::sysconf(_SC_PAGESIZE);
+    const int64_t page_long = ::sysconf(_SC_PAGESIZE);
     return page_long > 0 ? static_cast<std::size_t>(page_long) : 4096U;
 }
 
@@ -68,10 +68,9 @@ constexpr std::size_t k_max_stack_part = static_cast<std::size_t>(PTRDIFF_MAX) /
                                     const std::size_t guard_size) noexcept {
     std::size_t idx = 0;
     while (idx < iovecs.size()) {
-        const std::size_t batch =
-            std::min<std::size_t>(iovecs.size() - idx, static_cast<std::size_t>(IOV_MAX));
-        const long rc = ::syscall(SYS_process_madvise, k_pidfd_self_process, iovecs.data() + idx,
-                                  batch, MADV_GUARD_INSTALL, 0U);
+        const std::size_t batch = std::min<std::size_t>(iovecs.size() - idx, IOV_MAX);
+        const int64_t rc = ::syscall(SYS_process_madvise, k_pidfd_self_process, iovecs.data() + idx,
+                                     batch, MADV_GUARD_INSTALL, 0U);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -93,7 +92,7 @@ void ExplainGuardFailure(const int err) noexcept {
     if (err != EBADF && err != EINVAL && err != ENOSYS && err != EPERM) {
         return;
     }
-    static std::atomic<bool> explained{false};
+    static std::atomic explained{false};
     if (explained.exchange(true, std::memory_order_relaxed)) {
         return;
     }
@@ -294,7 +293,7 @@ Result<void> StackArena::ArmNextChunk(Slab& slab) noexcept {
 Result<Stack> StackArena::Allocate() noexcept {
     Slab* slab = avail_head_;
     if (slab == nullptr) {
-        TRY(new_slab, AddSlab());
+        TRY(const new_slab, AddSlab());
         slab = new_slab;
     }
 

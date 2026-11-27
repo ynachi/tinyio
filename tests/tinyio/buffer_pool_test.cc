@@ -737,8 +737,8 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
         std::memset(buf->Ptr(), 'R', 4096);
 
         // Write the first half of the slot at file offset 0 (testing unified
-        // trailing args: file_offset, timeout, rw_flags).
-        auto written = fio.WriteFixed(fd, buf->Slice(0, 2048), 0, std::chrono::nanoseconds{}, 0);
+        // trailing args: file_offset, rw_flags).
+        auto written = fio.WriteFixed(fd, buf->Slice(0, 2048), 0, 0);
         ASSERT_TRUE(written.has_value());
         EXPECT_EQ(*written, 2048u);
 

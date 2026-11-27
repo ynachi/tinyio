@@ -10,6 +10,14 @@
 //   * IOPS / mean / p50 / p99 are medians over `--repeats` runs
 //   * warmup pass before each measured pass
 //
+// Two modes, so measuring latency does not tax the throughput number:
+//   * throughput (default, --latency-every=0): no clock reads per I/O. IOPS
+//     is reads / elapsed time of the whole run; latency columns print "-".
+//   * latency (--latency-every=N): each fiber times one read in N. Where the
+//     clock is a syscall (no vDSO, e.g. an HPET clocksource) every timed read
+//     costs ~2 us of clock reads, so N=1 can halve IOPS there; N=64 keeps that
+//     well under 1% of a read.
+//
 // The content pattern is copied byte-for-byte from coro_io's
 // file_io_fixture.hpp so every runtime reads literally the same bytes.
 //
@@ -184,7 +192,20 @@ struct Config {
     std::string file_path;
     // -1 = all scenarios; 0..4 selects one of the five (QD1/32/128, indep 32/128).
     int scenario = -1;
+    // 0 = throughput mode, no latency. N = latency mode: time one read in N
+    // per fiber.
+    std::size_t latency_every = 0;
 };
+
+// Reads done by fiber `index` when `total_ops` are split across `depth` fibers.
+std::size_t ops_for_fiber(std::size_t total_ops, std::size_t depth, std::size_t index) {
+    return total_ops / depth + (index < total_ops % depth ? 1 : 0);
+}
+
+// Latency samples a fiber records over `count` reads: iterations 0, N, 2N, ...
+std::size_t samples_for(std::size_t count, std::size_t latency_every) {
+    return latency_every == 0 ? 0 : (count + latency_every - 1) / latency_every;
+}
 
 struct Worker {
     AlignedBuffer buffer;
@@ -200,6 +221,7 @@ struct Worker {
 
 struct Measurement {
     double iops;
+    // mean/p50/p99 are only set in latency mode.
     double mean;
     double p50;
     double p99;
@@ -209,8 +231,14 @@ struct Measurement {
 };
 
 void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& workers,
-               std::size_t total_ops, std::size_t blocks, unsigned flags = 0) {
+               std::size_t total_ops, std::size_t blocks, unsigned flags,
+               std::size_t latency_every) {
     const std::size_t depth = workers.size();
+    // Size the sample vectors up front, so no fiber reallocates mid-run.
+    for (std::size_t index = 0; index < depth; ++index) {
+        workers[index].latencies.reserve(
+            samples_for(ops_for_fiber(total_ops, depth, index), latency_every));
+    }
     // A tinyio::IO owns its ring and is single-use: one IO per phase.
     tinyio::IoOptions opts;
     if (flags != 0) {
@@ -220,22 +248,32 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
         tinyio::TaskGroup<void> group(fio);
         for (std::size_t index = 0; index < depth; ++index) {
-            std::size_t count = total_ops / depth + (index < total_ops % depth ? 1 : 0);
+            const std::size_t count = ops_for_fiber(total_ops, depth, index);
             const std::size_t file_index = index % files.size();
             // NOTE: `index` MUST be captured by value. The fiber body runs long
             // after the loop iteration that created it has ended, so a by-reference
             // capture would dangle and the fiber would read/write a bogus Worker.
             Worker* const worker = &workers[index];
-            (void)group.Spawn([&, worker, index, file_index, count](tinyio::IO& io2) noexcept {
+            (void)group.Spawn([&, worker, index, file_index, count,
+                               latency_every](tinyio::IO& io2) noexcept {
                 for (std::size_t iteration = 0; iteration < count; ++iteration) {
                     std::size_t block = (iteration * 977 + index * 131) % blocks;
-                    auto start = Clock::now();
+                    // Only sampled reads touch the clock: without a vDSO clock
+                    // (e.g. an HPET clocksource) each Clock::now() is a syscall.
+                    const bool sampled = latency_every != 0 && iteration % latency_every == 0;
+                    Clock::time_point start;
+                    if (sampled) {
+                        start = Clock::now();
+                    }
                     auto result = io2.Read(
                         files[file_index],
                         std::span{reinterpret_cast<std::byte*>(worker->buffer.data()), kBlockSize},
                         static_cast<off_t>(block * kBlockSize));
-                    worker->latencies.push_back(
-                        std::chrono::duration<double, std::micro>(Clock::now() - start).count());
+                    if (sampled) {
+                        worker->latencies.push_back(
+                            std::chrono::duration<double, std::micro>(Clock::now() - start)
+                                .count());
+                    }
                     if (!result.has_value()) {
                         ++worker->errors;
                         return;
@@ -277,7 +315,7 @@ Measurement measure(const Config& config, const DataFile& data, std::size_t file
     (void)opts;
 
     // warmup
-    run_phase(files, workers, depth * 8, data.blocks(), config.flags);
+    run_phase(files, workers, depth * 8, data.blocks(), config.flags, config.latency_every);
     for (auto& worker : workers) {
         if (worker.errors || worker.short_reads || worker.corrupt) {
             throw std::runtime_error("warmup verification failed");
@@ -289,7 +327,8 @@ Measurement measure(const Config& config, const DataFile& data, std::size_t file
     struct rusage ru0{};
     getrusage(RUSAGE_SELF, &ru0);
     auto start = Clock::now();
-    run_phase(files, workers, config.operations, data.blocks(), config.flags);
+    run_phase(files, workers, config.operations, data.blocks(), config.flags, config.latency_every);
+    const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
     struct rusage ru1{};
     getrusage(RUSAGE_SELF, &ru1);
     std::printf("RUSAGE qd=%zu user=%.3f sys=%.3f vctx=%ld ivctx=%ld\n", depth,
@@ -300,23 +339,30 @@ Measurement measure(const Config& config, const DataFile& data, std::size_t file
                 (long)(ru1.ru_nvcsw - ru0.ru_nvcsw), (long)(ru1.ru_nivcsw - ru0.ru_nivcsw));
     std::fflush(stdout);
 
-    double seconds = std::chrono::duration<double>(Clock::now() - start).count();
-
     Measurement measurement{};
+    measurement.iops = static_cast<double>(config.operations) / seconds;
+    std::size_t expected_samples = 0;
+    for (std::size_t index = 0; index < depth; ++index) {
+        expected_samples +=
+            samples_for(ops_for_fiber(config.operations, depth, index), config.latency_every);
+    }
     std::vector<double> latencies;
-    latencies.reserve(config.operations);
+    latencies.reserve(expected_samples);
     for (const auto& worker : workers) {
         latencies.insert(latencies.end(), worker.latencies.begin(), worker.latencies.end());
         measurement.errors += worker.errors;
         measurement.short_reads += worker.short_reads;
         measurement.corrupt += worker.corrupt;
     }
-    if (latencies.size() != config.operations) {
-        throw std::runtime_error("incorrect measurement count: " +
-                                 std::to_string(latencies.size()));
+    if (latencies.size() != expected_samples) {
+        throw std::runtime_error(
+            "incorrect measurement count: " + std::to_string(latencies.size()) + ", expected " +
+            std::to_string(expected_samples));
+    }
+    if (latencies.empty()) {
+        return measurement;  // throughput mode
     }
     std::sort(latencies.begin(), latencies.end());
-    measurement.iops = static_cast<double>(config.operations) / seconds;
     measurement.mean = std::accumulate(latencies.begin(), latencies.end(), 0.0) /
                        static_cast<double>(latencies.size());
     measurement.p50 = latencies[(latencies.size() - 1) / 2];
@@ -335,17 +381,22 @@ double median(const std::vector<Measurement>& samples, double Measurement::* fie
 }
 
 bool print_summary(const char* scenario, const char* backend, std::size_t depth,
-                   const std::vector<Measurement>& samples) {
+                   const std::vector<Measurement>& samples, bool latency_mode) {
     std::size_t errors = 0, short_reads = 0, corrupt = 0;
     for (const auto& sample : samples) {
         errors += sample.errors;
         short_reads += sample.short_reads;
         corrupt += sample.corrupt;
     }
-    std::printf("%-12s %-12s %4zu %12.0f %12.2f %12.2f %12.2f %8zu %8zu %8zu\n", scenario, backend,
-                depth, median(samples, &Measurement::iops), median(samples, &Measurement::mean),
-                median(samples, &Measurement::p50), median(samples, &Measurement::p99), errors,
-                short_reads, corrupt);
+    std::printf("%-12s %-12s %4zu %12.0f ", scenario, backend, depth,
+                median(samples, &Measurement::iops));
+    if (latency_mode) {
+        std::printf("%12.2f %12.2f %12.2f ", median(samples, &Measurement::mean),
+                    median(samples, &Measurement::p50), median(samples, &Measurement::p99));
+    } else {
+        std::printf("%12s %12s %12s ", "-", "-", "-");
+    }
+    std::printf("%8zu %8zu %8zu\n", errors, short_reads, corrupt);
     std::fflush(stdout);
     return errors == 0 && short_reads == 0 && corrupt == 0;
 }
@@ -363,7 +414,9 @@ int main(int argc, char** argv) {
             .Option("file-mib", config.file_mib, "data file size in MiB (1..1024)")
             .Option("uring-flags", config.flags, "io_uring setup flags, 0 = tinyio's default")
             .Option("file", config.file_path, "read this existing file instead of creating one")
-            .Option("scenario", config.scenario, "run only scenario 0..4, -1 = all");
+            .Option("scenario", config.scenario, "run only scenario 0..4, -1 = all")
+            .Option("latency-every", config.latency_every,
+                    "latency mode: time one read in N per fiber; 0 = throughput only");
         if (auto exit_code = args.Parse(argc, argv)) {
             return *exit_code;
         }
@@ -376,10 +429,11 @@ int main(int argc, char** argv) {
         DataFile data(config.file_mib * 1024 * 1024 / kBlockSize, config.file_path);
         std::printf(
             "tinyio disk bench, operations/run=%zu, repeats=%zu, file=%zu MiB, cwd=%s, "
-            "uring_flags=%u\n",
+            "uring_flags=%u, latency_every=%zu (%s)\n",
             config.operations, config.repeats, config.file_mib,
             std::filesystem::current_path().c_str(),
-            config.flags != 0 ? config.flags : tinyio::k_uring_default_additional_flag);
+            config.flags != 0 ? config.flags : tinyio::k_uring_default_additional_flag,
+            config.latency_every, config.latency_every == 0 ? "throughput" : "latency");
         std::puts("IOPS/latency: per-run medians; errors/short/corrupt: totals across runs.");
         std::printf("%-12s %-12s %4s %12s %12s %12s %12s %8s %8s %8s\n", "Scenario", "Backend",
                     "QD", "IOPS", "Mean(us)", "P50(us)", "P99(us)", "Errors", "Short", "Corrupt");
@@ -404,7 +458,7 @@ int main(int argc, char** argv) {
             } else {
                 std::snprintf(backend, sizeof(backend), "tinyio");
             }
-            passed &= print_summary(scenario, backend, depth, samples);
+            passed &= print_summary(scenario, backend, depth, samples, config.latency_every != 0);
         }
         return passed ? 0 : 1;
     } catch (const std::exception& error) {

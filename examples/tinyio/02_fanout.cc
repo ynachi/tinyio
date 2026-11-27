@@ -44,7 +44,7 @@ Result<double> ProbeTarget(IO& io, const Target& t, Semaphore& gate) noexcept {
         return tinyio::Error::FailErrno(errno, "socket");
     }
 
-    const auto r = io.Connect(sock, t.addr, 2s);
+    const auto r = io.Timeout(2s).Connect(sock, t.addr);
     gate.Release();
     TRY_LOG_ERR_VOID(r, "connect");
 

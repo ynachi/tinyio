@@ -54,7 +54,7 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
 
 // Accept incoming connections on a single worker
 static Result<void> server_loop(IO& fio, uint16_t port) {
-    TRY_LOG_ERR(server_fd, TcpListener::Bind(port, "0.0.0.0", 4096), "failed to bind");
+    TRY_LOG_ERR(server_fd, TcpListener::BindShared(port, "0.0.0.0", 4096), "failed to bind");
 
     TINYIO_LOG(info, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
 
@@ -95,8 +95,8 @@ int main() {
 
     std::cout << "HTTP Server starting. Press Ctrl+C to stop.\n";
 
-    // Parallel accept on all workers (SO_REUSEPORT allows multiple threads to bind to the
-    // same port)
+    // Parallel accept on all workers (BindShared sets SO_REUSEPORT, which lets
+    // every thread bind the same port)
     for (std::uint32_t i = 0; i < num_threads; ++i) {
         stop_sources.emplace_back();
         auto st = stop_sources.back().get_token();

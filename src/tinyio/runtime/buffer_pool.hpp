@@ -146,7 +146,7 @@ public:
 
     /// @brief Create a read-only registered sub-slice [off, off+n) for WriteFixed.
     /// @code
-    ///   TRY(n, io.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, {}, RWF_DSYNC));
+    ///   TRY(n, io.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
     [[nodiscard]] ConstFixedRegion Slice(const size_t off, const size_t n) const noexcept {
         ValidateSlice(off, n);

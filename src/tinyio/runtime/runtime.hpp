@@ -31,6 +31,7 @@
 
 namespace tinyio {
 
+class Timed;
 struct SocketAddress;
 
 namespace detail {
@@ -122,9 +123,13 @@ struct IoOptions {
 
 class IO final {
     friend struct detail::SchedulerAccess;
+    friend class Timed;
 
 public:
-    /// Constructs an uninitialized Runtime shell; create() performs actual initialization.
+    /// Sets up the ring (created disabled), the default stack arena and the
+    /// configured buffer pools. Any thread may construct it: the thread that
+    /// first calls Run() or RunUntilDone() becomes its owner. Throws on an
+    /// invalid option or when the ring cannot be set up.
     explicit IO(uint32_t id, const IoOptions& opts);
 
     /// Destroys the runtime and releases ring resources and all fiber stacks.
@@ -208,13 +213,13 @@ public:
 
     /// Run until all fibers have completed and the cross-thread post queue is empty.
     ///
-    /// This includes tasks enqueued via post() before or during the call.
+    /// This includes tasks enqueued via Post() before or during the call.
     void RunUntilDone() noexcept;
 
     /// Post a callable to this IO's event loop from any thread.
     ///
     /// The callable is enqueued in a bounded MPSC ring and will be spawned
-    /// as a fiber on the next tick() on the owner thread. The owner thread is
+    /// as a fiber on the owner thread's next loop iteration. The owner thread is
     /// woken up via the internal eventfd if it is currently sleeping.
     ///
     /// Lifetime: a Post() still in progress when Run() stops is safe. Run()
@@ -295,11 +300,22 @@ public:
     // IO Methods
     // =====
     //
-    // Read, Write, Accept, Connect and Poll take an optional trailing timeout.
-    // With one, the call fails with ETIMEDOUT if no completion arrives in
-    // time. Timeouts are honored with up to TimerWheel::k_tick_ns (64ms) of
-    // slack. Arming one costs a vector push; the kernel is only involved (one
-    // ASYNC_CANCEL) when a timeout actually fires.
+    // All IO::* methods are untimed. To bound one or more cancellable I/O
+    // operations by a shared deadline, create a Timed handle via Timeout() or
+    // Deadline() (e.g. `io.Timeout(500ms).Recv(...)`).
+    //
+    // Deadlines are tracked in the runtime's 1 ms 4-level intrusive
+    // TimerWheel: arming/disarming allocates no memory and submits no SQE.
+    // The kernel is only involved (one fire-and-forget ASYNC_CANCEL with
+    // IOSQE_CQE_SKIP_SUCCESS) when a deadline actually expires.
+
+    /// Return a Timed handle with a relative timeout @p d from now.
+    /// Non-positive durations produce an already-expired handle.
+    [[nodiscard]] Timed Timeout(std::chrono::nanoseconds d) noexcept;
+
+    /// Return a Timed handle with an absolute steady_clock deadline @p tp.
+    [[nodiscard]] Timed Deadline(std::chrono::steady_clock::time_point tp) noexcept;
+
     /// Write a registered region to @p fd starting at @p file_offset.
     ///
     /// Pass @p file_offset = -1 to use the file's current position.
@@ -308,30 +324,24 @@ public:
     ///
     /// @code
     /// TRY(buf, fio.TakeFixedBuffer(65536));
-    /// TRY(n, fio.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, {}, RWF_DSYNC));
+    /// TRY(n, fio.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
     [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, ConstFixedRegion region,
-                                              off_t file_offset = -1,
-                                              std::chrono::nanoseconds timeout = {},
-                                              int rw_flags = 0) noexcept;
+                                              off_t file_offset = -1, int rw_flags = 0) noexcept;
 
     /// Write the whole contents of @p buf to @p fd starting at @p file_offset.
     [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, const FixedBuffer& buf,
-                                              off_t file_offset = -1,
-                                              std::chrono::nanoseconds timeout = {},
-                                              int rw_flags = 0) noexcept;
+                                              off_t file_offset = -1, int rw_flags = 0) noexcept;
 
     /// Read from @p fd starting at @p file_offset into a registered region.
     ///
     /// Pass @p file_offset = -1 to use the file's current position.
     [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedRegion region,
-                                             off_t file_offset = -1,
-                                             std::chrono::nanoseconds timeout = {}) noexcept;
+                                             off_t file_offset = -1) noexcept;
 
     /// Read up to @p buf.Size() bytes from @p fd into @p buf starting at @p file_offset.
     [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedBuffer& buf,
-                                             off_t file_offset = -1,
-                                             std::chrono::nanoseconds timeout = {}) noexcept;
+                                             off_t file_offset = -1) noexcept;
 
     /// Rejects calls written for the removed (fd, buf, len) shape: an unsigned
     /// length there would otherwise bind to @p file_offset and silently read
@@ -339,12 +349,10 @@ public:
     /// buf.Slice(0, len) for a partial transfer. A literal 0 or -1 is an int
     /// and still selects the off_t overload.
     template <std::unsigned_integral U>
-    Result<uint32_t> ReadFixed(const UniqueFd&, FixedBuffer&, U,
-                               std::chrono::nanoseconds = {}) = delete;
+    Result<uint32_t> ReadFixed(const UniqueFd&, FixedBuffer&, U) = delete;
     /// Same guard for the whole-buffer WriteFixed().
     template <std::unsigned_integral U>
-    Result<uint32_t> WriteFixed(const UniqueFd&, const FixedBuffer&, U,
-                                std::chrono::nanoseconds = {}, int = 0) = delete;
+    Result<uint32_t> WriteFixed(const UniqueFd&, const FixedBuffer&, U, int = 0) = delete;
 
     /// Read up to buf.size() bytes from @p fd into the caller-provided span @p buf.
     ///
@@ -354,14 +362,16 @@ public:
     ///
     /// @return Number of bytes read, or an error code.
     [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, std::span<std::byte> buf,
-                                        off_t offset = -1,
-                                        std::chrono::nanoseconds timeout = {}) noexcept;
+                                        off_t offset = -1) noexcept {
+        return ReadUntil(fd, buf, offset, 0);
+    }
 
     /// Read exactly @p buf.size() bytes from @p fd into @p buf, retrying on short reads.
-    /// Fails with EEOF / EIO if EOF is reached before @p buf is filled.
+    /// Fails with EIO if EOF is reached before @p buf is filled.
     [[nodiscard]] Result<void> ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         off_t offset = -1,
-                                         std::chrono::nanoseconds timeout = {}) noexcept;
+                                         off_t offset = -1) noexcept {
+        return ReadExactUntil(fd, buf, offset, 0);
+    }
 
     /// Write up to buf.size() bytes from the caller-provided span @p buf to @p fd.
     ///
@@ -369,13 +379,16 @@ public:
     ///
     /// @return Number of bytes written, or an error code.
     [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, std::span<const std::byte> buf,
-                                         off_t offset = -1,
-                                         std::chrono::nanoseconds timeout = {}) noexcept;
+                                         off_t offset = -1) noexcept {
+        return WriteUntil(fd, buf, offset, 0);
+    }
 
     /// Write all @p buf.size() bytes from @p buf to @p fd, retrying on short writes.
+    /// Fails with EIO if a write makes no progress.
     [[nodiscard]] Result<void> WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        off_t offset = -1,
-                                        std::chrono::nanoseconds timeout = {}) noexcept;
+                                        off_t offset = -1) noexcept {
+        return WriteAllUntil(fd, buf, offset, 0);
+    }
 
     /// Write the scatter-gather vector @p iovecs to @p fd starting at @p offset.
     ///
@@ -386,8 +399,9 @@ public:
     ///
     /// @p rw_flags are the pwritev2 flags (RWF_DSYNC and friends).
     [[nodiscard]] Result<uint32_t> Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                          off_t offset = -1, std::chrono::nanoseconds timeout = {},
-                                          int rw_flags = 0) noexcept;
+                                          off_t offset = -1, int rw_flags = 0) noexcept {
+        return WritevUntil(fd, iovecs, offset, rw_flags, 0);
+    }
 
     /// Read the scatter-gather vector @p iovecs from @p fd starting at @p offset.
     ///
@@ -396,8 +410,9 @@ public:
     ///
     /// @return Total bytes read, or an error code.
     [[nodiscard]] Result<uint32_t> Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                         off_t offset = -1,
-                                         std::chrono::nanoseconds timeout = {}) noexcept;
+                                         off_t offset = -1) noexcept {
+        return ReadvUntil(fd, iovecs, offset, 0);
+    }
 
     /// Flush pending writes on @p fd to the storage device.
     ///
@@ -406,8 +421,7 @@ public:
     ///                  metadata such as mtime may lag).  If false, flushes
     ///                  both data and metadata (fsync semantics).
     /// @return {} on success, or an error code.
-    [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false,
-                                     std::chrono::nanoseconds timeout = {}) noexcept;
+    [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false) noexcept;
 
     Result<struct statx> Statx(const UniqueFd& fd, unsigned int mask) noexcept;
     Result<struct statx> Statx(const std::filesystem::path& path, unsigned int mask,
@@ -431,15 +445,17 @@ public:
     ///
     /// @return An owned Fd on success, or an error code.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
-                                          int flags = k_default_accept_flags,
-                                          std::chrono::nanoseconds timeout = {}) noexcept;
+                                          int flags = k_default_accept_flags) noexcept {
+        return AcceptUntil(server_fd, client_addr, flags, 0);
+    }
 
     /// Accept a new connection on @p server_fd without retrieving the client address.
     ///
     /// @return An owned Fd on success, or an error code.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd,
-                                          int flags = k_default_accept_flags,
-                                          std::chrono::nanoseconds timeout = {}) noexcept;
+                                          int flags = k_default_accept_flags) noexcept {
+        return AcceptUntil(server_fd, flags, 0);
+    }
 
     /// Close @p fd asynchronously via io_uring.
     ///
@@ -464,30 +480,30 @@ public:
     ///
     /// @param poll_mask Standard poll(2) mask (e.g. POLLIN, POLLOUT).
     /// @return The triggered events, or an error code.
-    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask,
-                                        std::chrono::nanoseconds timeout = {}) noexcept;
+    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) noexcept {
+        return PollUntil(fd, poll_mask, 0);
+    }
 
     /// Connect @p fd to the remote address @p addr.
     /// Note: @p addr must outlive this function call.
-    [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr,
-                                       std::chrono::nanoseconds timeout = {}) noexcept;
-
-    // Socket ops follow the same trailing order as the file ops: timeout,
-    // then flags. @p flags are the recv(2)/send(2) MSG_* flags.
+    [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept {
+        return ConnectUntil(fd, addr, 0);
+    }
 
     /// Receive up to @p buf.size() bytes from a connected socket @p fd.
     ///
     /// Wraps recv(2) via io_uring's RECV operation.
     [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
-                                        std::chrono::nanoseconds timeout = {},
-                                        int flags = 0) noexcept;
+                                        int flags = 0) noexcept {
+        return RecvUntil(fd, buf, flags, 0);
+    }
 
     /// Receive exactly @p buf.size() bytes from socket @p fd, retrying on short
-    /// reads. @p timeout bounds the whole call, not each receive. Rejects
-    /// MSG_PEEK with EINVAL; fails with EIO if the peer closes early.
+    /// reads. Rejects MSG_PEEK with EINVAL; fails with EIO if the peer closes early.
     [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         std::chrono::nanoseconds timeout = {},
-                                         int flags = 0) noexcept;
+                                         int flags = 0) noexcept {
+        return RecvExactUntil(fd, buf, flags, 0);
+    }
 
     /// Send up to @p buf.size() bytes on a connected socket @p fd.
     ///
@@ -495,15 +511,16 @@ public:
     /// added to @p flags, so a write to a closed peer returns EPIPE instead of
     /// raising SIGPIPE, whatever else the caller passes.
     [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        std::chrono::nanoseconds timeout = {},
-                                        int flags = 0) noexcept;
+                                        int flags = 0) noexcept {
+        return SendUntil(fd, buf, flags, 0);
+    }
 
     /// Send all @p buf.size() bytes on socket @p fd, retrying on short writes.
-    /// @p timeout bounds the whole call. MSG_NOSIGNAL is always added, as in
-    /// Send().
+    /// MSG_NOSIGNAL is always added, as in Send().
     [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       std::chrono::nanoseconds timeout = {},
-                                       int flags = 0) noexcept;
+                                       int flags = 0) noexcept {
+        return SendAllUntil(fd, buf, flags, 0);
+    }
 
     /// Allocate or deallocate disk space for @p fd in the range [@p offset, @p offset + @p
     /// len).
@@ -530,6 +547,7 @@ public:
 private:
     static constexpr uint64_t k_wakeup_sentinel = 0xDEAD'C0DE'DEAD'C0DEULL;
     static constexpr uint64_t k_fiber_cancel_sentinel = 0xDEAD'C0DE'DEAD'C0CCULL;
+    static constexpr uint64_t k_expired_deadline_ns = 1ULL;
     static constexpr uint64_t k_post_closed_bit = 1ULL << 63U;
     static constexpr uint64_t k_sleeping_bit = 1ULL << 62U;
     static constexpr uint64_t k_post_count_mask = ~(k_post_closed_bit | k_sleeping_bit);
@@ -612,16 +630,24 @@ private:
     }
 
     // Internal executor for I/O operations: SQE acquisition, fiber suspension
-    // and error mapping. With a @p timeout, the fiber is also armed in the
-    // timer wheel: no extra SQE, no kernel timer. If the wheel expires the op
-    // first, the resulting -ECANCELED is surfaced as ETIMEDOUT.
+    // and error mapping. With @p deadline_ns != 0, checks whether the deadline
+    // already passed (ETIMEDOUT before GetSqe()) and otherwise arms the fiber
+    // in the timer wheel: no extra SQE, no kernel timer. If the wheel expires
+    // the op first, the resulting -ECANCELED is surfaced as ETIMEDOUT.
     template <typename T = uint32_t, typename Prep>
-    Result<T> Syscall(const char* op_name, Prep&& prep,
-                      const std::chrono::nanoseconds timeout = {}) noexcept {
+    Result<T> Syscall(const char* op_name, Prep&& prep, const uint64_t deadline_ns = 0) noexcept {
         CheckCanSubmit(op_name);
 
         if (stopping_.load(std::memory_order_relaxed)) {
             return Error::FailErrno(ECANCELED, op_name);
+        }
+
+        uint64_t now_ns = 0;
+        if (deadline_ns != 0) {
+            now_ns = NowNs();
+            if (now_ns >= deadline_ns) {
+                return Error::FailErrno(ETIMEDOUT, op_name);
+            }
         }
 
         assert(current_fiber_->state == detail::fiber::FiberState::running);
@@ -634,9 +660,8 @@ private:
         std::forward<Prep>(prep)(sqe);
         io_uring_sqe_set_data64(sqe, reinterpret_cast<__u64>(current_fiber_));
 
-        if (timeout.count() > 0) {
-            timer_wheel_->Arm(current_fiber_, detail::SaturatingAddNs(
-                                                  NowNs(), static_cast<uint64_t>(timeout.count())));
+        if (deadline_ns != 0) {
+            timer_wheel_->Arm(current_fiber_, deadline_ns, now_ns);
         }
 
         current_fiber_->state = detail::fiber::FiberState::waiting;
@@ -657,6 +682,52 @@ private:
         } else {
             return static_cast<T>(op.cqe_res);
         }
+    }
+
+    [[nodiscard]] Result<uint32_t> ReadUntil(const UniqueFd& fd, std::span<std::byte> buf,
+                                             off_t offset, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<void> ReadExactUntil(const UniqueFd& fd, std::span<std::byte> buf,
+                                              off_t offset, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<uint32_t> WriteUntil(const UniqueFd& fd, std::span<const std::byte> buf,
+                                              off_t offset, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<void> WriteAllUntil(const UniqueFd& fd, std::span<const std::byte> buf,
+                                             off_t offset, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<uint32_t> ReadvUntil(const UniqueFd& fd, std::span<const iovec> iovecs,
+                                              off_t offset, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<uint32_t> WritevUntil(const UniqueFd& fd, std::span<const iovec> iovecs,
+                                               off_t offset, int rw_flags,
+                                               uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<UniqueFd> AcceptUntil(const UniqueFd& server_fd,
+                                               SocketAddress& client_addr, int flags,
+                                               uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<UniqueFd> AcceptUntil(const UniqueFd& server_fd, int flags,
+                                               uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<void> ConnectUntil(const UniqueFd& fd, const SocketAddress& addr,
+                                            uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<uint32_t> RecvUntil(const UniqueFd& fd, std::span<std::byte> buf,
+                                             int flags, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<void> RecvExactUntil(const UniqueFd& fd, std::span<std::byte> buf,
+                                              int flags, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<uint32_t> SendUntil(const UniqueFd& fd, std::span<const std::byte> buf,
+                                             int flags, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<void> SendAllUntil(const UniqueFd& fd, std::span<const std::byte> buf,
+                                            int flags, uint64_t deadline_ns) noexcept;
+    [[nodiscard]] Result<uint32_t> PollUntil(const UniqueFd& fd, unsigned poll_mask,
+                                             uint64_t deadline_ns) noexcept;
+
+    [[nodiscard]] uint64_t DeadlineFromTimeout(const std::chrono::nanoseconds d) noexcept {
+        if (d.count() <= 0) {
+            return k_expired_deadline_ns;
+        }
+        return std::max(k_expired_deadline_ns,
+                        detail::SaturatingAddNs(NowNs(), static_cast<uint64_t>(d.count())));
+    }
+
+    [[nodiscard]] static uint64_t DeadlineFromTimePoint(
+        const std::chrono::steady_clock::time_point tp) noexcept {
+        const auto ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
+        return ns <= 0 ? k_expired_deadline_ns : static_cast<uint64_t>(ns);
     }
 
     /// Cancel every op whose wheel deadline has passed (rare path).
@@ -804,6 +875,146 @@ private:
 
     void PinToCpu() const;
 };
+
+/// @brief A lightweight, copyable handle binding an IO instance to an absolute deadline.
+///
+/// Created via IO::Timeout() or IO::Deadline() and passed across helpers so
+/// multiple I/O calls share one cumulative deadline. Disk-only operations
+/// (ReadFixed, WriteFixed, Fsync) are intentionally omitted because the kernel
+/// cannot cancel them once dispatched.
+class Timed final {
+public:
+    /// Returns a copy whose deadline is tightened to at most @p d from now.
+    [[nodiscard]] Timed Timeout(const std::chrono::nanoseconds d) const noexcept {
+        return Timed(io_, std::min(deadline_ns_, io_->DeadlineFromTimeout(d)));
+    }
+
+    /// Returns a copy whose deadline is tightened to at most @p tp.
+    [[nodiscard]] Timed Deadline(const std::chrono::steady_clock::time_point tp) const noexcept {
+        return Timed(io_, std::min(deadline_ns_, IO::DeadlineFromTimePoint(tp)));
+    }
+
+    /// True once the handle's deadline has passed.
+    [[nodiscard]] bool Expired() const noexcept { return io_->NowNs() >= deadline_ns_; }
+
+    /// Time remaining until the deadline, or 0ns once expired.
+    [[nodiscard]] std::chrono::nanoseconds Remaining() const noexcept {
+        const uint64_t now_ns = io_->NowNs();
+        if (now_ns >= deadline_ns_) {
+            return std::chrono::nanoseconds::zero();
+        }
+        const uint64_t rem = std::min<uint64_t>(
+            deadline_ns_ - now_ns, static_cast<uint64_t>(std::chrono::nanoseconds::max().count()));
+        return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(rem));
+    }
+
+    /// The underlying IO runtime.
+    [[nodiscard]] IO& Io() const noexcept { return *io_; }
+
+    /// Read up to @p buf.size() bytes before the deadline.
+    /// On regular files, the deadline is only checked before submitting; on pipes,
+    /// sockets, and eventfds, an expired deadline cancels the in-flight op.
+    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, std::span<std::byte> buf,
+                                        off_t offset = -1) const noexcept {
+        return io_->ReadUntil(fd, buf, offset, deadline_ns_);
+    }
+
+    /// Read exactly @p buf.size() bytes before the deadline, bounding the whole transfer.
+    [[nodiscard]] Result<void> ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
+                                         off_t offset = -1) const noexcept {
+        return io_->ReadExactUntil(fd, buf, offset, deadline_ns_);
+    }
+
+    /// Write up to @p buf.size() bytes before the deadline.
+    /// On regular files, the deadline is only checked before submitting; on pipes,
+    /// sockets, and eventfds, an expired deadline cancels the in-flight op.
+    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, std::span<const std::byte> buf,
+                                         off_t offset = -1) const noexcept {
+        return io_->WriteUntil(fd, buf, offset, deadline_ns_);
+    }
+
+    /// Write all @p buf.size() bytes before the deadline, bounding the whole transfer.
+    [[nodiscard]] Result<void> WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
+                                        off_t offset = -1) const noexcept {
+        return io_->WriteAllUntil(fd, buf, offset, deadline_ns_);
+    }
+
+    /// Read into @p iovecs before the deadline.
+    [[nodiscard]] Result<uint32_t> Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
+                                         off_t offset = -1) const noexcept {
+        return io_->ReadvUntil(fd, iovecs, offset, deadline_ns_);
+    }
+
+    /// Write @p iovecs before the deadline.
+    [[nodiscard]] Result<uint32_t> Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
+                                          off_t offset = -1, int rw_flags = 0) const noexcept {
+        return io_->WritevUntil(fd, iovecs, offset, rw_flags, deadline_ns_);
+    }
+
+    /// Accept a connection before the deadline, retrieving @p client_addr.
+    [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
+                                          int flags = k_default_accept_flags) const noexcept {
+        return io_->AcceptUntil(server_fd, client_addr, flags, deadline_ns_);
+    }
+
+    /// Accept a connection before the deadline without retrieving the client address.
+    [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd,
+                                          int flags = k_default_accept_flags) const noexcept {
+        return io_->AcceptUntil(server_fd, flags, deadline_ns_);
+    }
+
+    /// Connect @p fd to @p addr before the deadline.
+    [[nodiscard]] Result<void> Connect(const UniqueFd& fd,
+                                       const SocketAddress& addr) const noexcept {
+        return io_->ConnectUntil(fd, addr, deadline_ns_);
+    }
+
+    /// Receive up to @p buf.size() bytes before the deadline.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+                                        int flags = 0) const noexcept {
+        return io_->RecvUntil(fd, buf, flags, deadline_ns_);
+    }
+
+    /// Receive exactly @p buf.size() bytes before the deadline, bounding the whole call.
+    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
+                                         int flags = 0) const noexcept {
+        return io_->RecvExactUntil(fd, buf, flags, deadline_ns_);
+    }
+
+    /// Send up to @p buf.size() bytes before the deadline (always adds MSG_NOSIGNAL).
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+                                        int flags = 0) const noexcept {
+        return io_->SendUntil(fd, buf, flags, deadline_ns_);
+    }
+
+    /// Send all @p buf.size() bytes before the deadline, bounding the whole call.
+    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
+                                       int flags = 0) const noexcept {
+        return io_->SendAllUntil(fd, buf, flags, deadline_ns_);
+    }
+
+    /// Poll @p fd for @p poll_mask events before the deadline.
+    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) const noexcept {
+        return io_->PollUntil(fd, poll_mask, deadline_ns_);
+    }
+
+private:
+    friend class IO;
+
+    constexpr Timed(IO* io, const uint64_t deadline_ns) noexcept
+        : io_(io), deadline_ns_(deadline_ns) {}
+
+    IO* io_;
+    uint64_t deadline_ns_;
+};
+
+inline Timed IO::Timeout(const std::chrono::nanoseconds d) noexcept {
+    return Timed(this, DeadlineFromTimeout(d));
+}
+
+inline Timed IO::Deadline(const std::chrono::steady_clock::time_point tp) noexcept {
+    return Timed(this, DeadlineFromTimePoint(tp));
+}
 
 namespace detail {
 /// Narrow internal gate exposing fiber scheduling primitives to

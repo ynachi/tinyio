@@ -17,12 +17,13 @@
 using namespace tinyio;
 
 static_assert(sizeof(tinyio::detail::fiber::Operation) == 16);
-static_assert(offsetof(tinyio::detail::fiber::Fiber, timer_index) +
-                  sizeof(tinyio::detail::fiber::Fiber::timer_index) <=
+static_assert(offsetof(tinyio::detail::fiber::Fiber, timer_slot) +
+                  sizeof(tinyio::detail::fiber::Fiber::timer_slot) <=
               64);
 static_assert(offsetof(tinyio::detail::fiber::Fiber, operation) +
                   sizeof(tinyio::detail::fiber::Operation) <=
               64);
+static_assert(offsetof(tinyio::detail::fiber::Fiber, timer_prev) >= 64);
 static_assert(sizeof(tinyio::IO) < 2048);
 
 namespace tinyio {

@@ -26,7 +26,7 @@ OS thread
 
 Each `IO` instance is **single-threaded** — only the thread that created it may call I/O operations. Scaling is done
 horizontally by spawning multiple `IO` contexts. Cross-thread dispatch is done through `Post()`; for network traffic,
-multiple listeners can share one port via `SO_REUSEPORT`. Every push is built and tested in CI under ASan+UBSan and
+multiple listeners can share one port via `SO_REUSEPORT` (`TcpListener::BindShared()`). Every push is built and tested in CI under ASan+UBSan and
 TSan, plus a clang-format check.
 
 ---
@@ -101,7 +101,7 @@ int main() {
 
 ### Multi-threaded HTTP server
 
-Each thread owns one `IO` instance. All threads bind to the same port via `SO_REUSEPORT`.
+Each thread owns one `IO` instance. All threads bind the same port with `TcpListener::BindShared()`, which sets `SO_REUSEPORT`.
 
 ```cpp
 #include "tinyio/tinyio.hpp"
@@ -138,7 +138,7 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
 // Accept until the runtime stops (Accept then fails with ECANCELED); each
 // client gets its own fiber.
 static Result<void> accept_loop(IO& fio, uint16_t port) {
-    TRY(server_fd, TcpListener::Bind(port, "0.0.0.0"));
+    TRY(server_fd, TcpListener::BindShared(port, "0.0.0.0"));
 
     while (true) {
         auto client_res = fio.Accept(server_fd);
@@ -163,8 +163,8 @@ int main() {
     std::vector<std::jthread> threads;
     std::vector<std::stop_source> stop_sources;
 
-    // Parallel accept on all workers (SO_REUSEPORT lets every thread bind the
-    // same port).
+    // Parallel accept on all workers (BindShared sets SO_REUSEPORT, which lets
+    // every thread bind the same port).
     for (std::uint32_t i = 0; i < num_threads; ++i) {
         stop_sources.emplace_back();
         auto st = stop_sources.back().get_token();
@@ -233,38 +233,33 @@ Result<void>      io.Remove(path)
 Result<void>      io.Rename(from, to)
 
 // Network
-Result<UniqueFd>  io.Accept(const UniqueFd& server, int flags = SOCK_NONBLOCK | SOCK_CLOEXEC,
-                            std::chrono::nanoseconds timeout = {})
-Result<UniqueFd>  io.Accept(const UniqueFd& server, SocketAddress& client_addr,
-                            int flags = ..., std::chrono::nanoseconds timeout = {})
+Result<UniqueFd>  io.Accept(const UniqueFd& server, int flags = SOCK_NONBLOCK | SOCK_CLOEXEC)
+Result<UniqueFd>  io.Accept(const UniqueFd& server, SocketAddress& client_addr, int flags = ...)
 Result<void>      io.Connect(const UniqueFd&, const SocketAddress&)
 Result<uint32_t>  io.Poll(const UniqueFd&, unsigned poll_mask)
-Result<uint32_t>  io.Recv(const UniqueFd&, std::span<std::byte>,
-                          std::chrono::nanoseconds timeout = {}, int flags = 0)
-Result<void>      io.RecvExact(const UniqueFd&, std::span<std::byte>,
-                               std::chrono::nanoseconds timeout = {}, int flags = 0)
-Result<uint32_t>  io.Send(const UniqueFd&, std::span<const std::byte>,
-                          std::chrono::nanoseconds timeout = {}, int flags = 0)  // adds MSG_NOSIGNAL
-Result<void>      io.SendAll(const UniqueFd&, std::span<const std::byte>,
-                             std::chrono::nanoseconds timeout = {}, int flags = 0)  // adds MSG_NOSIGNAL
+Result<uint32_t>  io.Recv(const UniqueFd&, std::span<std::byte>, int flags = 0)
+Result<void>      io.RecvExact(const UniqueFd&, std::span<std::byte>, int flags = 0)
+Result<uint32_t>  io.Send(const UniqueFd&, std::span<const std::byte>, int flags = 0)     // adds MSG_NOSIGNAL
+Result<void>      io.SendAll(const UniqueFd&, std::span<const std::byte>, int flags = 0)  // adds MSG_NOSIGNAL
 
 // Fixed (registered) buffers — faster I/O path
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedRegion, off_t file_offset = -1,
-                               std::chrono::nanoseconds timeout = {})
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, off_t file_offset = -1,
-                               std::chrono::nanoseconds timeout = {})
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1,
-                                std::chrono::nanoseconds timeout = {}, int rw_flags = 0)
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1,
-                                std::chrono::nanoseconds timeout = {}, int rw_flags = 0)
+Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedRegion, off_t file_offset = -1)
+Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, off_t file_offset = -1)
+Result<uint32_t>  io.WriteFixed(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1, int rw_flags = 0)
+Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1, int rw_flags = 0)
 
-// Timers
+// Deadlines & Timers
+Timed             io.Timeout(std::chrono::nanoseconds)               // relative deadline handle
+Timed             io.Deadline(std::chrono::steady_clock::time_point) // absolute deadline handle
 Result<void>      io.SleepForNs(std::chrono::nanoseconds)
 ```
 
-Optional I/O timeouts use the runtime's hashed `TimerWheel`, with up to 64 ms of tick slack. Arming one costs no SQE
-and no kernel timer; only a deadline that actually expires costs an SQE, a single `IORING_OP_ASYNC_CANCEL`.
-`SleepForNs()` instead submits an exact `io_uring` timeout.
+`IO` methods themselves are untimed. Use `io.Timeout(d)` or `io.Deadline(tp)` to obtain a copyable `Timed` handle
+that shares one cumulative deadline across any sequence of cancellable calls (`t.RecvExact(...)`, `t.SendAll(...)`,
+`t.Timeout(50ms)` to tighten). Deadlines use the runtime's 1 ms 4-level intrusive `TimerWheel` with zero heap
+allocations, no SQE, and no kernel timer; only an expired deadline submits a fire-and-forget `IORING_OP_ASYNC_CANCEL`
+(with `IOSQE_CQE_SKIP_SUCCESS`). Disk-only operations (`ReadFixed`, `WriteFixed`, `Fsync`) are omitted from `Timed`.
+`SleepForNs()` submits an exact `io_uring` timeout.
 
 ### `TcpListener` — convenience socket setup
 
@@ -272,9 +267,15 @@ and no kernel timer; only a deadline that actually expires costs an SQE, a singl
 // Bind to address + port (IPv4 or IPv6 auto-detected).
 Result<UniqueFd> TcpListener::Bind(const SocketAddress& addr, int backlog = 4096);
 Result<UniqueFd> TcpListener::Bind(uint16_t port, const char* ip = nullptr, int backlog = 4096);
+
+// Same, plus SO_REUSEPORT: one listener per worker thread on a shared port.
+Result<UniqueFd> TcpListener::BindShared(const SocketAddress& addr, int backlog = 4096);
+Result<UniqueFd> TcpListener::BindShared(uint16_t port, const char* ip = nullptr, int backlog = 4096);
 ```
 
-Sets `SO_REUSEPORT`, `SO_REUSEADDR`, `TCP_NODELAY` (inherited by accepted clients) and `O_NONBLOCK` automatically.
+Both set `SO_REUSEADDR`, `TCP_NODELAY` (inherited by accepted clients) and `O_NONBLOCK`. Only `BindShared()` sets
+`SO_REUSEPORT`, so a second `Bind()` on a port already in use fails with `EADDRINUSE` instead of quietly taking a share
+of its connections.
 
 ### `IoOptions` — tuning
 

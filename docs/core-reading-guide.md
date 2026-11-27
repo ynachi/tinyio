@@ -120,12 +120,18 @@ File names below are relative to `src/tinyio/`.
 
 ### 7. Timeouts
 
-`IO::Syscall()`'s `timeout` argument, `detail/timer_wheel.hpp`,
-`IO::ProcessExpiredTimers()` (`event_loop.cc`).
+`IO::Timeout()` / `IO::Deadline()` → `Timed` (`runtime.hpp`), `IO::Syscall()`'s
+`deadline_ns` argument, `detail/timer_wheel.hpp`, `IO::ProcessExpiredTimers()`
+(`event_loop.cc`).
 
-- Arming a timeout is a vector push: no SQE, no kernel timer. The kernel is
-  only involved when one fires: an ASYNC_CANCEL matching `Fiber*`, whose
-  `-ECANCELED` becomes `ETIMEDOUT` through `Operation::timed_out`.
+- Arming/disarming a timeout is an O(1) intrusive list operation on the 1 ms
+  4-level × 64-slot `TimerWheel`: no SQE, no heap allocation, no kernel timer.
+  The kernel is only involved when one fires: a fire-and-forget `ASYNC_CANCEL`
+  (`IOSQE_CQE_SKIP_SUCCESS`, untracked in `inflight_ops_`) matching `Fiber*`,
+  whose `-ECANCELED` becomes `ETIMEDOUT` through `Operation::timed_out`.
+- `Timed` is a copyable `{IO*, deadline_ns}` handle so multi-step flows share
+  one cumulative deadline; disk-only ops (`ReadFixed`, `WriteFixed`, `Fsync`)
+  are omitted from `Timed`.
 - The loop's sleep is bounded by `TimerWheel::NsUntilNext()`.
 - Note why the cancel is submitted immediately (invariant 7).
 
@@ -166,17 +172,17 @@ Each one names where it is enforced and what breaks without it.
    `CancelAndDrain()` before `io_uring_queue_exit()`. Without it, the kernel
    writes into freed or recycled memory.
 
-3. **`inflight_ops_` counts submissions that still owe a terminal CQE.**
-   Incremented once per submission (`Syscall`, cancel SQEs in
-   `CancelAndDrain` and `ProcessExpiredTimers`); decremented once on its CQE
-   in `DrainCompletions()`. The eventfd read is deliberately not counted,
-   since it is always armed. Without it,
-   the loop quiesces with work outstanding, or never quiesces.
+3. **`inflight_ops_` counts I/O submissions that still owe a terminal CQE.**
+   Incremented once per submission in `Syscall()`; decremented once on its CQE
+   in `DrainCompletions()`. The eventfd read and fire-and-forget cancel SQEs
+   (which set `IOSQE_CQE_SKIP_SUCCESS` and `k_fiber_cancel_sentinel`) are
+   deliberately not counted. Without it, the loop quiesces with work
+   outstanding, or never quiesces.
 
 4. **`user_data` has three meanings.**
    `k_wakeup_sentinel`: the eventfd read. `k_fiber_cancel_sentinel`: a
-   cancel SQE. Anything else: the `Fiber*` whose embedded `Operation` is in
-   flight.
+   fire-and-forget cancel SQE (or NOP filler). Anything else: the `Fiber*` whose
+   embedded `Operation` is in flight.
 
 5. **A fiber is in the ready queue at most once, and never once done.**
    `PushReady()` skips a fiber already `ready` (ready means queued) and

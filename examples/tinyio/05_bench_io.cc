@@ -85,7 +85,7 @@ Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
 }
 
 Result<void> server_loop(IO& fio, uint16_t port) {
-    TRY_LOG_ERR(server_fd, TcpListener::Bind(port, "0.0.0.0", 4096), "bind");
+    TRY_LOG_ERR(server_fd, TcpListener::BindShared(port, "0.0.0.0", 4096), "bind");
     TINYIO_LOG(info, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
 
     // Accept until the runtime stops (Accept then fails with ECANCELED). Each

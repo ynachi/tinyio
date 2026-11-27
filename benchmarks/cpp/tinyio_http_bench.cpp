@@ -70,7 +70,7 @@ void handle_client(tinyio::IO& fio, int raw_fd) {
 }
 
 void accept_loop(tinyio::IO& worker, uint16_t port) {
-    auto listener = tinyio::TcpListener::Bind(port, "0.0.0.0", 4096);
+    auto listener = tinyio::TcpListener::BindShared(port, "0.0.0.0", 4096);
     if (!listener) {
         std::cerr << "bind failed: " << listener.error().Message() << '\n';
         return;

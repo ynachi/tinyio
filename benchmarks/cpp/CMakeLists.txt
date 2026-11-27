@@ -13,6 +13,11 @@ target_link_libraries(tinyio_disk_read_bench PRIVATE tinyio::tinyio tinyio::supp
 add_executable(tinyio_dispatch_bench tinyio_dispatch_bench.cpp)
 target_link_libraries(tinyio_dispatch_bench PRIVATE tinyio::tinyio tinyio::support)
 
+# TCP ping-pong server and client. The semantics mirror PhotonLibOS's net-perf
+# so one client can drive either server.
+add_executable(tinyio_tcp_bench tinyio_tcp_bench.cpp)
+target_link_libraries(tinyio_tcp_bench PRIVATE tinyio::tinyio tinyio::support)
+
 add_executable(context_switch_bench context_switch_bench.cpp)
 target_link_libraries(context_switch_bench PRIVATE tinyio::tinyio)
 

@@ -244,8 +244,8 @@ void IO::CancelAndDrain() noexcept {
         }
         if (sqe) {
             io_uring_prep_cancel64(*sqe, 0, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
+            (*sqe)->flags |= IOSQE_CQE_SKIP_SUCCESS;
             io_uring_sqe_set_data64(*sqe, k_fiber_cancel_sentinel);
-            ++inflight_ops_;
             (void)SubmitSqes(false);
         } else {
             TINYIO_LOG(error, "cancel SQE alloc failed: [{}] {}", sqe.error().Context(),
@@ -410,8 +410,8 @@ void IO::RunUntilDone() noexcept {
     }
 
     // Run until quiesced: nothing ready, nothing in flight, nothing posted.
-    // inflight_ops_ counts I/O ops and cancel SQEs only (the wake_fd_ read is
-    // not counted).
+    // inflight_ops_ counts in-flight I/O ops only (the wake_fd_ read and
+    // fire-and-forget cancel SQEs are not counted).
     DriveToQuiescence("run_until_done");
     AbortIfParkedFibers();
 }

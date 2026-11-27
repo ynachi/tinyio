@@ -3,7 +3,6 @@
 #include <algorithm>
 #include <cerrno>
 #include <climits>
-#include <limits>
 
 #include "tinyio/net/net.hpp"
 #include "tinyio/runtime/runtime.hpp"
@@ -11,32 +10,14 @@
 namespace tinyio {
 namespace {
 
-struct Deadline {
-    bool active = false;
-    uint64_t deadline_ns = 0;
-
-    static Deadline FromTimeout(const std::chrono::nanoseconds timeout) noexcept {
-        if (timeout.count() <= 0) {
-            return {};
-        }
-        return {.active = true,
-                .deadline_ns = detail::SaturatingAddNs(detail::MonotonicNowNs(),
-                                                       static_cast<uint64_t>(timeout.count()))};
+// An offset is a file position, or -1 for "the file's current position".
+// Anything below -1 would wrap to a huge u64 in the SQE.
+Result<void> CheckOffset(const off_t offset, const char* op_name) noexcept {
+    if (offset < -1) {
+        return Error::FailErrno(EINVAL, op_name);
     }
-
-    Result<std::chrono::nanoseconds> Remaining(const char* op_name) const noexcept {
-        if (!active) {
-            return std::chrono::nanoseconds{};
-        }
-        const uint64_t now_ns = detail::MonotonicNowNs();
-        if (now_ns >= deadline_ns) {
-            return Error::FailErrno(ETIMEDOUT, op_name);
-        }
-        const uint64_t rem_ns = std::min<uint64_t>(
-            deadline_ns - now_ns, static_cast<uint64_t>(std::chrono::nanoseconds::max().count()));
-        return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(rem_ns));
-    }
-};
+    return {};
+}
 
 }  // namespace
 
@@ -108,11 +89,9 @@ Result<void> IO::Close(UniqueFd fd) noexcept {
 // ======================= IO Methods ==========================================
 //
 
-Result<uint32_t> IO::Read(const UniqueFd& fd, const std::span<std::byte> buf, const off_t offset,
-                          const std::chrono::nanoseconds timeout) noexcept {
-    if (offset < -1) {
-        return Error::FailErrno(EINVAL, "read");
-    }
+Result<uint32_t> IO::ReadUntil(const UniqueFd& fd, const std::span<std::byte> buf,
+                               const off_t offset, const uint64_t deadline_ns) noexcept {
+    TRY_VOID(CheckOffset(offset, "read"));
     // A span past the kernel's per-op cap would truncate through the unsigned
     // SQE length; clamp so the caller gets a short read instead of a wrong one.
     const auto len = static_cast<unsigned int>(std::min(buf.size(), k_max_rw_len));
@@ -121,18 +100,17 @@ Result<uint32_t> IO::Read(const UniqueFd& fd, const std::span<std::byte> buf, co
         [&](io_uring_sqe* sqe) {
             io_uring_prep_read(sqe, fd.Get(), buf.data(), len, static_cast<std::uint64_t>(offset));
         },
-        timeout);
+        deadline_ns);
 }
 
-Result<void> IO::ReadExact(const UniqueFd& fd, std::span<std::byte> buf, off_t offset,
-                           const std::chrono::nanoseconds timeout) noexcept {
-    if (offset < -1) {
-        return Error::FailErrno(EINVAL, "read_exact");
+Result<void> IO::ReadExactUntil(const UniqueFd& fd, std::span<std::byte> buf, off_t offset,
+                                const uint64_t deadline_ns) noexcept {
+    TRY_VOID(CheckOffset(offset, "read_exact"));
+    if (deadline_ns != 0 && NowNs() >= deadline_ns) {
+        return Error::FailErrno(ETIMEDOUT, "read_exact");
     }
-    const auto deadline = Deadline::FromTimeout(timeout);
     while (!buf.empty()) {
-        TRY(const remaining, deadline.Remaining("read_exact"));
-        TRY(const n, Read(fd, buf, offset, remaining));
+        TRY(const n, ReadUntil(fd, buf, offset, deadline_ns));
         if (n == 0) {
             return Error::FailErrno(EIO, "read_exact");
         }
@@ -144,11 +122,9 @@ Result<void> IO::ReadExact(const UniqueFd& fd, std::span<std::byte> buf, off_t o
     return {};
 }
 
-Result<uint32_t> IO::Write(const UniqueFd& fd, const std::span<const std::byte> buf,
-                           const off_t offset, const std::chrono::nanoseconds timeout) noexcept {
-    if (offset < -1) {
-        return Error::FailErrno(EINVAL, "write");
-    }
+Result<uint32_t> IO::WriteUntil(const UniqueFd& fd, const std::span<const std::byte> buf,
+                                const off_t offset, const uint64_t deadline_ns) noexcept {
+    TRY_VOID(CheckOffset(offset, "write"));
     // Same clamp as Read: a partial write beats a truncated length.
     const auto len = static_cast<unsigned int>(std::min(buf.size(), k_max_rw_len));
     return Syscall(
@@ -156,18 +132,17 @@ Result<uint32_t> IO::Write(const UniqueFd& fd, const std::span<const std::byte> 
         [&](io_uring_sqe* sqe) {
             io_uring_prep_write(sqe, fd.Get(), buf.data(), len, static_cast<std::uint64_t>(offset));
         },
-        timeout);
+        deadline_ns);
 }
 
-Result<void> IO::WriteAll(const UniqueFd& fd, std::span<const std::byte> buf, off_t offset,
-                          const std::chrono::nanoseconds timeout) noexcept {
-    if (offset < -1) {
-        return Error::FailErrno(EINVAL, "write_all");
+Result<void> IO::WriteAllUntil(const UniqueFd& fd, std::span<const std::byte> buf, off_t offset,
+                               const uint64_t deadline_ns) noexcept {
+    TRY_VOID(CheckOffset(offset, "write_all"));
+    if (deadline_ns != 0 && NowNs() >= deadline_ns) {
+        return Error::FailErrno(ETIMEDOUT, "write_all");
     }
-    const auto deadline = Deadline::FromTimeout(timeout);
     while (!buf.empty()) {
-        TRY(const remaining, deadline.Remaining("write_all"));
-        TRY(const n, Write(fd, buf, offset, remaining));
+        TRY(const n, WriteUntil(fd, buf, offset, deadline_ns));
         if (n == 0) {
             return Error::FailErrno(EIO, "write_all");
         }
@@ -179,54 +154,43 @@ Result<void> IO::WriteAll(const UniqueFd& fd, std::span<const std::byte> buf, of
     return {};
 }
 
-Result<uint32_t> IO::ReadFixed(const UniqueFd& fd, FixedRegion region, const off_t file_offset,
-                               const std::chrono::nanoseconds timeout) noexcept {
-    if (file_offset < -1) {
-        return Error::FailErrno(EINVAL, "read_fixed");
-    }
+Result<uint32_t> IO::ReadFixed(const UniqueFd& fd, FixedRegion region,
+                               const off_t file_offset) noexcept {
+    TRY_VOID(CheckOffset(file_offset, "read_fixed"));
     TRY(const safe_len, FixedRegionRange(region, "read_fixed"));
-    return Syscall(
-        "read_fixed",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_read_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
-                                     static_cast<std::uint64_t>(file_offset),
-                                     static_cast<int>(region.Index()));
-        },
-        timeout);
+    return Syscall("read_fixed", [&](io_uring_sqe* sqe) {
+        io_uring_prep_read_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
+                                 static_cast<std::uint64_t>(file_offset),
+                                 static_cast<int>(region.Index()));
+    });
 }
 
-Result<uint32_t> IO::ReadFixed(const UniqueFd& fd, FixedBuffer& buf, const off_t file_offset,
-                               const std::chrono::nanoseconds timeout) noexcept {
-    return ReadFixed(fd, static_cast<FixedRegion>(buf), file_offset, timeout);
+Result<uint32_t> IO::ReadFixed(const UniqueFd& fd, FixedBuffer& buf,
+                               const off_t file_offset) noexcept {
+    return ReadFixed(fd, static_cast<FixedRegion>(buf), file_offset);
 }
 
 Result<uint32_t> IO::WriteFixed(const UniqueFd& fd, const ConstFixedRegion region,
-                                const off_t file_offset, const std::chrono::nanoseconds timeout,
-                                const int rw_flags) noexcept {
-    if (file_offset < -1) {
-        return Error::FailErrno(EINVAL, "write_fixed");
-    }
+                                const off_t file_offset, const int rw_flags) noexcept {
+    TRY_VOID(CheckOffset(file_offset, "write_fixed"));
     TRY(const safe_len, FixedRegionRange(region, "write_fixed"));
-    return Syscall(
-        "write_fixed",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_write_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
-                                      static_cast<std::uint64_t>(file_offset),
-                                      static_cast<int>(region.Index()));
-            sqe->rw_flags = static_cast<__kernel_rwf_t>(rw_flags);
-        },
-        timeout);
+    return Syscall("write_fixed", [&](io_uring_sqe* sqe) {
+        io_uring_prep_write_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
+                                  static_cast<std::uint64_t>(file_offset),
+                                  static_cast<int>(region.Index()));
+        sqe->rw_flags = static_cast<__kernel_rwf_t>(rw_flags);
+    });
 }
 
 Result<uint32_t> IO::WriteFixed(const UniqueFd& fd, const FixedBuffer& buf, const off_t file_offset,
-                                const std::chrono::nanoseconds timeout,
                                 const int rw_flags) noexcept {
-    return WriteFixed(fd, static_cast<ConstFixedRegion>(buf), file_offset, timeout, rw_flags);
+    return WriteFixed(fd, static_cast<ConstFixedRegion>(buf), file_offset, rw_flags);
 }
 
-Result<uint32_t> IO::Readv(const UniqueFd& fd, std::span<const iovec> iovecs, const off_t offset,
-                           const std::chrono::nanoseconds timeout) noexcept {
-    if (offset < -1 || iovecs.size() > static_cast<size_t>(IOV_MAX)) {
+Result<uint32_t> IO::ReadvUntil(const UniqueFd& fd, std::span<const iovec> iovecs,
+                                const off_t offset, const uint64_t deadline_ns) noexcept {
+    TRY_VOID(CheckOffset(offset, "readv"));
+    if (iovecs.size() > static_cast<size_t>(IOV_MAX)) {
         return Error::FailErrno(EINVAL, "readv");
     }
     return Syscall(
@@ -236,12 +200,14 @@ Result<uint32_t> IO::Readv(const UniqueFd& fd, std::span<const iovec> iovecs, co
                                 static_cast<unsigned int>(iovecs.size()),
                                 static_cast<std::uint64_t>(offset));
         },
-        timeout);
+        deadline_ns);
 }
 
-Result<uint32_t> IO::Writev(const UniqueFd& fd, std::span<const iovec> iovecs, const off_t offset,
-                            const std::chrono::nanoseconds timeout, const int rw_flags) noexcept {
-    if (offset < -1 || iovecs.size() > static_cast<size_t>(IOV_MAX)) {
+Result<uint32_t> IO::WritevUntil(const UniqueFd& fd, std::span<const iovec> iovecs,
+                                 const off_t offset, const int rw_flags,
+                                 const uint64_t deadline_ns) noexcept {
+    TRY_VOID(CheckOffset(offset, "writev"));
+    if (iovecs.size() > static_cast<size_t>(IOV_MAX)) {
         return Error::FailErrno(EINVAL, "writev");
     }
     return Syscall(
@@ -251,17 +217,13 @@ Result<uint32_t> IO::Writev(const UniqueFd& fd, std::span<const iovec> iovecs, c
                                   static_cast<unsigned int>(iovecs.size()),
                                   static_cast<std::uint64_t>(offset), rw_flags);
         },
-        timeout);
+        deadline_ns);
 }
 
-Result<void> IO::Fsync(const UniqueFd& fd, const bool datasync,
-                       const std::chrono::nanoseconds timeout) noexcept {
-    return Syscall<void>(
-        "fsync",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_fsync(sqe, fd.Get(), datasync ? IORING_FSYNC_DATASYNC : 0);
-        },
-        timeout);
+Result<void> IO::Fsync(const UniqueFd& fd, const bool datasync) noexcept {
+    return Syscall<void>("fsync", [&](io_uring_sqe* sqe) {
+        io_uring_prep_fsync(sqe, fd.Get(), datasync ? IORING_FSYNC_DATASYNC : 0);
+    });
 }
 
 Result<UniqueFd> IO::Open(const std::filesystem::path& path, const int flags,
@@ -290,8 +252,8 @@ Result<void> IO::Ftruncate(const UniqueFd& fd, const off_t len) noexcept {
                          [&](io_uring_sqe* sqe) { io_uring_prep_ftruncate(sqe, fd.Get(), len); });
 }
 
-Result<UniqueFd> IO::Accept(const UniqueFd& server_fd, SocketAddress& client_addr, const int flags,
-                            const std::chrono::nanoseconds timeout) noexcept {
+Result<UniqueFd> IO::AcceptUntil(const UniqueFd& server_fd, SocketAddress& client_addr,
+                                 const int flags, const uint64_t deadline_ns) noexcept {
     return Syscall<UniqueFd>(
         "accept",
         [&](io_uring_sqe* sqe) {
@@ -299,17 +261,17 @@ Result<UniqueFd> IO::Accept(const UniqueFd& server_fd, SocketAddress& client_add
             io_uring_prep_accept(sqe, server_fd.Get(), client_addr.GetMutable(),
                                  &client_addr.addrlen, flags);
         },
-        timeout);
+        deadline_ns);
 }
 
-Result<UniqueFd> IO::Accept(const UniqueFd& server_fd, const int flags,
-                            const std::chrono::nanoseconds timeout) noexcept {
+Result<UniqueFd> IO::AcceptUntil(const UniqueFd& server_fd, const int flags,
+                                 const uint64_t deadline_ns) noexcept {
     return Syscall<UniqueFd>(
         "accept",
         [&](io_uring_sqe* sqe) {
             io_uring_prep_accept(sqe, server_fd.Get(), nullptr, nullptr, flags);
         },
-        timeout);
+        deadline_ns);
 }
 
 Result<struct statx> IO::Statx(const UniqueFd& fd, const unsigned int mask) noexcept {
@@ -329,33 +291,34 @@ Result<struct statx> IO::Statx(const std::filesystem::path& path, const unsigned
     return stx;
 }
 
-Result<void> IO::Connect(const UniqueFd& fd, const SocketAddress& addr,
-                         const std::chrono::nanoseconds timeout) noexcept {
+Result<void> IO::ConnectUntil(const UniqueFd& fd, const SocketAddress& addr,
+                              const uint64_t deadline_ns) noexcept {
     return Syscall<void>(
         "connect",
         [&](io_uring_sqe* sqe) { io_uring_prep_connect(sqe, fd.Get(), addr.Get(), addr.addrlen); },
-        timeout);
+        deadline_ns);
 }
 
-Result<uint32_t> IO::Recv(const UniqueFd& fd, const std::span<std::byte> buf,
-                          const std::chrono::nanoseconds timeout, const int flags) noexcept {
+Result<uint32_t> IO::RecvUntil(const UniqueFd& fd, const std::span<std::byte> buf, const int flags,
+                               const uint64_t deadline_ns) noexcept {
     const auto len = static_cast<unsigned int>(std::min(buf.size(), k_max_rw_len));
     return Syscall(
         "recv",
         [&](io_uring_sqe* sqe) { io_uring_prep_recv(sqe, fd.Get(), buf.data(), len, flags); },
-        timeout);
+        deadline_ns);
 }
 
-Result<void> IO::RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                           const std::chrono::nanoseconds timeout, const int flags) noexcept {
+Result<void> IO::RecvExactUntil(const UniqueFd& fd, std::span<std::byte> buf, const int flags,
+                                const uint64_t deadline_ns) noexcept {
     // MSG_PEEK never consumes, so the loop would copy the same bytes again.
     if ((flags & MSG_PEEK) != 0) {
         return Error::FailErrno(EINVAL, "recv_exact");
     }
-    const auto deadline = Deadline::FromTimeout(timeout);
+    if (deadline_ns != 0 && NowNs() >= deadline_ns) {
+        return Error::FailErrno(ETIMEDOUT, "recv_exact");
+    }
     while (!buf.empty()) {
-        TRY(const remaining, deadline.Remaining("recv_exact"));
-        TRY(const n, Recv(fd, buf, remaining, flags));
+        TRY(const n, RecvUntil(fd, buf, flags, deadline_ns));
         if (n == 0) {
             return Error::FailErrno(EIO, "recv_exact");
         }
@@ -364,8 +327,8 @@ Result<void> IO::RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
     return {};
 }
 
-Result<uint32_t> IO::Send(const UniqueFd& fd, const std::span<const std::byte> buf,
-                          const std::chrono::nanoseconds timeout, const int flags) noexcept {
+Result<uint32_t> IO::SendUntil(const UniqueFd& fd, const std::span<const std::byte> buf,
+                               const int flags, const uint64_t deadline_ns) noexcept {
     const auto len = static_cast<unsigned int>(std::min(buf.size(), k_max_rw_len));
     // Always MSG_NOSIGNAL: a caller passing other flags (MSG_MORE, ...) must
     // not get SIGPIPE back by accident.
@@ -373,15 +336,16 @@ Result<uint32_t> IO::Send(const UniqueFd& fd, const std::span<const std::byte> b
     return Syscall(
         "send",
         [&](io_uring_sqe* sqe) { io_uring_prep_send(sqe, fd.Get(), buf.data(), len, send_flags); },
-        timeout);
+        deadline_ns);
 }
 
-Result<void> IO::SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                         const std::chrono::nanoseconds timeout, const int flags) noexcept {
-    const auto deadline = Deadline::FromTimeout(timeout);
+Result<void> IO::SendAllUntil(const UniqueFd& fd, std::span<const std::byte> buf, const int flags,
+                              const uint64_t deadline_ns) noexcept {
+    if (deadline_ns != 0 && NowNs() >= deadline_ns) {
+        return Error::FailErrno(ETIMEDOUT, "send_all");
+    }
     while (!buf.empty()) {
-        TRY(const remaining, deadline.Remaining("send_all"));
-        TRY(const n, Send(fd, buf, remaining, flags));
+        TRY(const n, SendUntil(fd, buf, flags, deadline_ns));
         if (n == 0) {
             return Error::FailErrno(EIO, "send_all");
         }
@@ -390,11 +354,11 @@ Result<void> IO::SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
     return {};
 }
 
-Result<uint32_t> IO::Poll(const UniqueFd& fd, const unsigned poll_mask,
-                          const std::chrono::nanoseconds timeout) noexcept {
+Result<uint32_t> IO::PollUntil(const UniqueFd& fd, const unsigned poll_mask,
+                               const uint64_t deadline_ns) noexcept {
     return Syscall(
         "poll", [&](io_uring_sqe* sqe) { io_uring_prep_poll_add(sqe, fd.Get(), poll_mask); },
-        timeout);
+        deadline_ns);
 }
 
 Result<void> IO::Remove(const std::filesystem::path& path) noexcept {

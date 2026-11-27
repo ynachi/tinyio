@@ -102,9 +102,9 @@ struct Operation {
 /// \brief Represents a single cooperative thread of execution (fiber).
 ///
 /// Fields are ordered so the hot CQE-drain and context-switch path
-/// (context, runtime, state, wait_kind, timer_armed, timer_index, operation,
-/// id, all_fibers_index, task_ptr) fits inside a single 64-byte cache line in
-/// release builds.
+/// (context, runtime, state, wait_kind, timer_armed, timer_level, timer_slot,
+/// operation, id, all_fibers_index, task_ptr) fits inside a single 64-byte
+/// cache line in release builds.
 struct alignas(64) Fiber {
     /// Holds the CPU register state (Stack Pointer) when the fiber is suspended.
     context::Context context{};
@@ -122,8 +122,11 @@ struct alignas(64) Fiber {
     /// True while the fiber is armed in the TimerWheel.
     bool timer_armed = false;
 
-    /// Position in its TimerWheel slot while timer_armed (O(1) disarm).
-    std::uint32_t timer_index = 0;
+    /// TimerWheel level [0..3], or 4 for the overflow list while timer_armed.
+    std::uint8_t timer_level = 0;
+
+    /// TimerWheel slot index [0..63] within timer_level while timer_armed.
+    std::uint8_t timer_slot = 0;
 
     /// The pre-allocated I/O operation data. By embedding this inside the fiber,
     /// we avoid heap allocations for every single read/write operation.
@@ -144,6 +147,10 @@ struct alignas(64) Fiber {
     /// Pointer to the callable constructed at the top of this fiber's stack.
     void* task_ptr = nullptr;
 
+    /// Intrusive doubly-linked list links owned by TimerWheel while timer_armed.
+    Fiber* timer_prev = nullptr;
+    Fiber* timer_next = nullptr;
+
     /// Type-erased destructor for the stack-allocated callable; cleared once run.
     void (*destroy_task)(void*) noexcept = nullptr;
 
@@ -158,7 +165,7 @@ struct alignas(64) Fiber {
 
     void DestroyTask() noexcept {
         if (destroy_task != nullptr) {
-            auto fn = destroy_task;
+            const auto fn = destroy_task;
             void* ptr = task_ptr;
             destroy_task = nullptr;
             task_ptr = nullptr;
@@ -168,8 +175,9 @@ struct alignas(64) Fiber {
 };
 
 static_assert(sizeof(Operation) == 16);
-static_assert(offsetof(Fiber, timer_index) + sizeof(Fiber::timer_index) <= 64);
+static_assert(offsetof(Fiber, timer_slot) + sizeof(Fiber::timer_slot) <= 64);
 static_assert(offsetof(Fiber, operation) + sizeof(Operation) <= 64);
+static_assert(offsetof(Fiber, timer_prev) >= 64);
 
 /// \brief Zero-allocation intrusive FIFO queue of stack-allocated wait nodes.
 ///

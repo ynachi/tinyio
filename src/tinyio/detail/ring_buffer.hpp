@@ -11,7 +11,7 @@
 
 namespace tinyio::detail {
 
-/// \brief Growable FIFO queue of trivially copyable values (ported from kio).
+/// \brief Growable FIFO queue of trivially copyable values.
 ///
 /// A flat array used as a circle. Three ideas make it work:
 ///
