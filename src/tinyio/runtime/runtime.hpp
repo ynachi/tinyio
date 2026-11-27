@@ -362,16 +362,12 @@ public:
     ///
     /// @return Number of bytes read, or an error code.
     [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, std::span<std::byte> buf,
-                                        off_t offset = -1) noexcept {
-        return ReadUntil(fd, buf, offset, 0);
-    }
+                                        off_t offset = -1) noexcept;
 
     /// Read exactly @p buf.size() bytes from @p fd into @p buf, retrying on short reads.
     /// Fails with EIO if EOF is reached before @p buf is filled.
     [[nodiscard]] Result<void> ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         off_t offset = -1) noexcept {
-        return ReadExactUntil(fd, buf, offset, 0);
-    }
+                                         off_t offset = -1) noexcept;
 
     /// Write up to buf.size() bytes from the caller-provided span @p buf to @p fd.
     ///
@@ -379,16 +375,12 @@ public:
     ///
     /// @return Number of bytes written, or an error code.
     [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, std::span<const std::byte> buf,
-                                         off_t offset = -1) noexcept {
-        return WriteUntil(fd, buf, offset, 0);
-    }
+                                         off_t offset = -1) noexcept;
 
     /// Write all @p buf.size() bytes from @p buf to @p fd, retrying on short writes.
     /// Fails with EIO if a write makes no progress.
     [[nodiscard]] Result<void> WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        off_t offset = -1) noexcept {
-        return WriteAllUntil(fd, buf, offset, 0);
-    }
+                                        off_t offset = -1) noexcept;
 
     /// Write the scatter-gather vector @p iovecs to @p fd starting at @p offset.
     ///
@@ -399,9 +391,7 @@ public:
     ///
     /// @p rw_flags are the pwritev2 flags (RWF_DSYNC and friends).
     [[nodiscard]] Result<uint32_t> Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                          off_t offset = -1, int rw_flags = 0) noexcept {
-        return WritevUntil(fd, iovecs, offset, rw_flags, 0);
-    }
+                                          off_t offset = -1, int rw_flags = 0) noexcept;
 
     /// Read the scatter-gather vector @p iovecs from @p fd starting at @p offset.
     ///
@@ -410,9 +400,7 @@ public:
     ///
     /// @return Total bytes read, or an error code.
     [[nodiscard]] Result<uint32_t> Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                         off_t offset = -1) noexcept {
-        return ReadvUntil(fd, iovecs, offset, 0);
-    }
+                                         off_t offset = -1) noexcept;
 
     /// Flush pending writes on @p fd to the storage device.
     ///
@@ -445,17 +433,13 @@ public:
     ///
     /// @return An owned Fd on success, or an error code.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
-                                          int flags = k_default_accept_flags) noexcept {
-        return AcceptUntil(server_fd, client_addr, flags, 0);
-    }
+                                          int flags = k_default_accept_flags) noexcept;
 
     /// Accept a new connection on @p server_fd without retrieving the client address.
     ///
     /// @return An owned Fd on success, or an error code.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd,
-                                          int flags = k_default_accept_flags) noexcept {
-        return AcceptUntil(server_fd, flags, 0);
-    }
+                                          int flags = k_default_accept_flags) noexcept;
 
     /// Close @p fd asynchronously via io_uring.
     ///
@@ -480,30 +464,22 @@ public:
     ///
     /// @param poll_mask Standard poll(2) mask (e.g. POLLIN, POLLOUT).
     /// @return The triggered events, or an error code.
-    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) noexcept {
-        return PollUntil(fd, poll_mask, 0);
-    }
+    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) noexcept;
 
     /// Connect @p fd to the remote address @p addr.
     /// Note: @p addr must outlive this function call.
-    [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept {
-        return ConnectUntil(fd, addr, 0);
-    }
+    [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept;
 
     /// Receive up to @p buf.size() bytes from a connected socket @p fd.
     ///
     /// Wraps recv(2) via io_uring's RECV operation.
     [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
-                                        int flags = 0) noexcept {
-        return RecvUntil(fd, buf, flags, 0);
-    }
+                                        int flags = 0) noexcept;
 
     /// Receive exactly @p buf.size() bytes from socket @p fd, retrying on short
     /// reads. Rejects MSG_PEEK with EINVAL; fails with EIO if the peer closes early.
     [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         int flags = 0) noexcept {
-        return RecvExactUntil(fd, buf, flags, 0);
-    }
+                                         int flags = 0) noexcept;
 
     /// Send up to @p buf.size() bytes on a connected socket @p fd.
     ///
@@ -511,16 +487,12 @@ public:
     /// added to @p flags, so a write to a closed peer returns EPIPE instead of
     /// raising SIGPIPE, whatever else the caller passes.
     [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        int flags = 0) noexcept {
-        return SendUntil(fd, buf, flags, 0);
-    }
+                                        int flags = 0) noexcept;
 
     /// Send all @p buf.size() bytes on socket @p fd, retrying on short writes.
     /// MSG_NOSIGNAL is always added, as in Send().
     [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       int flags = 0) noexcept {
-        return SendAllUntil(fd, buf, flags, 0);
-    }
+                                       int flags = 0) noexcept;
 
     /// Allocate or deallocate disk space for @p fd in the range [@p offset, @p offset + @p
     /// len).
@@ -683,37 +655,6 @@ private:
             return static_cast<T>(op.cqe_res);
         }
     }
-
-    [[nodiscard]] Result<uint32_t> ReadUntil(const UniqueFd& fd, std::span<std::byte> buf,
-                                             off_t offset, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<void> ReadExactUntil(const UniqueFd& fd, std::span<std::byte> buf,
-                                              off_t offset, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<uint32_t> WriteUntil(const UniqueFd& fd, std::span<const std::byte> buf,
-                                              off_t offset, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<void> WriteAllUntil(const UniqueFd& fd, std::span<const std::byte> buf,
-                                             off_t offset, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<uint32_t> ReadvUntil(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                              off_t offset, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<uint32_t> WritevUntil(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                               off_t offset, int rw_flags,
-                                               uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<UniqueFd> AcceptUntil(const UniqueFd& server_fd,
-                                               SocketAddress& client_addr, int flags,
-                                               uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<UniqueFd> AcceptUntil(const UniqueFd& server_fd, int flags,
-                                               uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<void> ConnectUntil(const UniqueFd& fd, const SocketAddress& addr,
-                                            uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<uint32_t> RecvUntil(const UniqueFd& fd, std::span<std::byte> buf,
-                                             int flags, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<void> RecvExactUntil(const UniqueFd& fd, std::span<std::byte> buf,
-                                              int flags, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<uint32_t> SendUntil(const UniqueFd& fd, std::span<const std::byte> buf,
-                                             int flags, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<void> SendAllUntil(const UniqueFd& fd, std::span<const std::byte> buf,
-                                            int flags, uint64_t deadline_ns) noexcept;
-    [[nodiscard]] Result<uint32_t> PollUntil(const UniqueFd& fd, unsigned poll_mask,
-                                             uint64_t deadline_ns) noexcept;
 
     [[nodiscard]] uint64_t DeadlineFromTimeout(const std::chrono::nanoseconds d) noexcept {
         if (d.count() <= 0) {
@@ -915,88 +856,60 @@ public:
     /// On regular files, the deadline is only checked before submitting; on pipes,
     /// sockets, and eventfds, an expired deadline cancels the in-flight op.
     [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, std::span<std::byte> buf,
-                                        off_t offset = -1) const noexcept {
-        return io_->ReadUntil(fd, buf, offset, deadline_ns_);
-    }
+                                        off_t offset = -1) const noexcept;
 
     /// Read exactly @p buf.size() bytes before the deadline, bounding the whole transfer.
     [[nodiscard]] Result<void> ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         off_t offset = -1) const noexcept {
-        return io_->ReadExactUntil(fd, buf, offset, deadline_ns_);
-    }
+                                         off_t offset = -1) const noexcept;
 
     /// Write up to @p buf.size() bytes before the deadline.
     /// On regular files, the deadline is only checked before submitting; on pipes,
     /// sockets, and eventfds, an expired deadline cancels the in-flight op.
     [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, std::span<const std::byte> buf,
-                                         off_t offset = -1) const noexcept {
-        return io_->WriteUntil(fd, buf, offset, deadline_ns_);
-    }
+                                         off_t offset = -1) const noexcept;
 
     /// Write all @p buf.size() bytes before the deadline, bounding the whole transfer.
     [[nodiscard]] Result<void> WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        off_t offset = -1) const noexcept {
-        return io_->WriteAllUntil(fd, buf, offset, deadline_ns_);
-    }
+                                        off_t offset = -1) const noexcept;
 
     /// Read into @p iovecs before the deadline.
     [[nodiscard]] Result<uint32_t> Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                         off_t offset = -1) const noexcept {
-        return io_->ReadvUntil(fd, iovecs, offset, deadline_ns_);
-    }
+                                         off_t offset = -1) const noexcept;
 
     /// Write @p iovecs before the deadline.
     [[nodiscard]] Result<uint32_t> Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                          off_t offset = -1, int rw_flags = 0) const noexcept {
-        return io_->WritevUntil(fd, iovecs, offset, rw_flags, deadline_ns_);
-    }
+                                          off_t offset = -1, int rw_flags = 0) const noexcept;
 
     /// Accept a connection before the deadline, retrieving @p client_addr.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
-                                          int flags = k_default_accept_flags) const noexcept {
-        return io_->AcceptUntil(server_fd, client_addr, flags, deadline_ns_);
-    }
+                                          int flags = k_default_accept_flags) const noexcept;
 
     /// Accept a connection before the deadline without retrieving the client address.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd,
-                                          int flags = k_default_accept_flags) const noexcept {
-        return io_->AcceptUntil(server_fd, flags, deadline_ns_);
-    }
+                                          int flags = k_default_accept_flags) const noexcept;
 
     /// Connect @p fd to @p addr before the deadline.
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd,
-                                       const SocketAddress& addr) const noexcept {
-        return io_->ConnectUntil(fd, addr, deadline_ns_);
-    }
+                                       const SocketAddress& addr) const noexcept;
 
     /// Receive up to @p buf.size() bytes before the deadline.
     [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
-                                        int flags = 0) const noexcept {
-        return io_->RecvUntil(fd, buf, flags, deadline_ns_);
-    }
+                                        int flags = 0) const noexcept;
 
     /// Receive exactly @p buf.size() bytes before the deadline, bounding the whole call.
     [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         int flags = 0) const noexcept {
-        return io_->RecvExactUntil(fd, buf, flags, deadline_ns_);
-    }
+                                         int flags = 0) const noexcept;
 
     /// Send up to @p buf.size() bytes before the deadline (always adds MSG_NOSIGNAL).
     [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        int flags = 0) const noexcept {
-        return io_->SendUntil(fd, buf, flags, deadline_ns_);
-    }
+                                        int flags = 0) const noexcept;
 
     /// Send all @p buf.size() bytes before the deadline, bounding the whole call.
     [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       int flags = 0) const noexcept {
-        return io_->SendAllUntil(fd, buf, flags, deadline_ns_);
-    }
+                                       int flags = 0) const noexcept;
 
     /// Poll @p fd for @p poll_mask events before the deadline.
-    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) const noexcept {
-        return io_->PollUntil(fd, poll_mask, deadline_ns_);
-    }
+    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) const noexcept;
 
 private:
     friend class IO;
