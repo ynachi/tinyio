@@ -130,7 +130,7 @@ File names below are relative to `src/tinyio/`.
   (`IOSQE_CQE_SKIP_SUCCESS`, untracked in `inflight_ops_`) matching `Fiber*`,
   whose `-ECANCELED` becomes `ETIMEDOUT` through `Operation::timed_out`.
 - `Timed` is a copyable `{IO*, deadline_ns}` handle so multi-step flows share
-  one cumulative deadline; disk-only ops (`ReadFixed`, `WriteFixed`, `Fsync`)
+  one cumulative deadline; disk-only ops (`Read`, `Write`, `Fsync`)
   are omitted from `Timed`.
 - The loop's sleep is bounded by `TimerWheel::NsUntilNext()`.
 - Note why the cancel is submitted immediately (invariant 7).

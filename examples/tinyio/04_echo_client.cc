@@ -33,7 +33,7 @@ Options g_opts;
 std::atomic<uint64_t> total_success{0};
 std::atomic<uint64_t> total_errors{0};
 
-Result<void> run_client(IO& io, const uint64_t thread_id, const uint64_t client_id) {
+Result<void> RunClient(IO& io, const uint64_t thread_id, const uint64_t client_id) {
     TRY(addr, SocketAddress::V4(g_opts.port, g_opts.ip.c_str()));
     UniqueFd sock{::socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)};
     if (!sock.Valid()) {
@@ -46,7 +46,7 @@ Result<void> run_client(IO& io, const uint64_t thread_id, const uint64_t client_
 
     const std::string msg =
         "Hello from thread " + std::to_string(thread_id) + " client " + std::to_string(client_id);
-    std::byte buf[4096];
+    std::array<std::byte, 4096> buf;
 
     for (uint64_t i = 0; i < g_opts.messages; ++i) {
         const std::span to_write(reinterpret_cast<const std::byte*>(msg.data()), msg.size());
@@ -66,13 +66,13 @@ Result<void> run_client(IO& io, const uint64_t thread_id, const uint64_t client_
     return {};
 }
 
-void thread_worker(uint64_t thread_id) {
+void ThreadWorker(uint64_t thread_id) {
     IO io{static_cast<uint16_t>(thread_id), tinyio::IoOptions{}};
 
     for (uint64_t c = 0; c < g_opts.clients_per_thread; ++c) {
         std::move_only_function<void(IO&) noexcept> task = [thread_id,
                                                             c](IO& nio) mutable noexcept -> void {
-            if (auto err = run_client(nio, thread_id, c); !err.has_value()) {
+            if (auto err = RunClient(nio, thread_id, c); !err.has_value()) {
                 ++total_errors;
                 TINYIO_LOG(error, "Client {}-{} error: [{}] {}", thread_id, c,
                            err.error().Context(), err.error().Message());
@@ -107,7 +107,7 @@ int main(int argc, char** argv) {
 
     std::vector<std::thread> threads;
     for (uint64_t i = 0; i < g_opts.threads; ++i) {
-        threads.emplace_back(thread_worker, i);
+        threads.emplace_back(ThreadWorker, i);
     }
 
     for (auto& t : threads) {

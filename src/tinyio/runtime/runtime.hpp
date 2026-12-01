@@ -324,24 +324,24 @@ public:
     ///
     /// @code
     /// TRY(buf, fio.TakeFixedBuffer(65536));
-    /// TRY(n, fio.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
+    /// TRY(n, fio.Write(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
-    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, ConstFixedRegion region,
-                                              off_t file_offset = -1, int rw_flags = 0) noexcept;
+    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, ConstFixedRegion region,
+                                         off_t file_offset = -1, int rw_flags = 0) noexcept;
 
     /// Write the whole contents of @p buf to @p fd starting at @p file_offset.
-    [[nodiscard]] Result<uint32_t> WriteFixed(const UniqueFd& fd, const FixedBuffer& buf,
-                                              off_t file_offset = -1, int rw_flags = 0) noexcept;
+    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, const FixedBuffer& buf,
+                                         off_t file_offset = -1, int rw_flags = 0) noexcept;
 
     /// Read from @p fd starting at @p file_offset into a registered region.
     ///
     /// Pass @p file_offset = -1 to use the file's current position.
-    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedRegion region,
-                                             off_t file_offset = -1) noexcept;
+    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, FixedRegion region,
+                                        off_t file_offset = -1) noexcept;
 
     /// Read up to @p buf.Size() bytes from @p fd into @p buf starting at @p file_offset.
-    [[nodiscard]] Result<uint32_t> ReadFixed(const UniqueFd& fd, FixedBuffer& buf,
-                                             off_t file_offset = -1) noexcept;
+    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, FixedBuffer& buf,
+                                        off_t file_offset = -1) noexcept;
 
     /// Rejects calls written for the removed (fd, buf, len) shape: an unsigned
     /// length there would otherwise bind to @p file_offset and silently read
@@ -349,58 +349,10 @@ public:
     /// buf.Slice(0, len) for a partial transfer. A literal 0 or -1 is an int
     /// and still selects the off_t overload.
     template <std::unsigned_integral U>
-    Result<uint32_t> ReadFixed(const UniqueFd&, FixedBuffer&, U) = delete;
-    /// Same guard for the whole-buffer WriteFixed().
+    Result<uint32_t> Read(const UniqueFd&, FixedBuffer&, U) = delete;
+    /// Same guard for the whole-buffer Write().
     template <std::unsigned_integral U>
-    Result<uint32_t> WriteFixed(const UniqueFd&, const FixedBuffer&, U, int = 0) = delete;
-
-    /// Read up to buf.size() bytes from @p fd into the caller-provided span @p buf.
-    ///
-    /// Unlike read_fixed, this works with any user buffer but requires the kernel
-    /// to copy data through an intermediate bounce buffer.
-    /// Pass @p offset = -1 to use the file's current position.
-    ///
-    /// @return Number of bytes read, or an error code.
-    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, std::span<std::byte> buf,
-                                        off_t offset = -1) noexcept;
-
-    /// Read exactly @p buf.size() bytes from @p fd into @p buf, retrying on short reads.
-    /// Fails with EIO if EOF is reached before @p buf is filled.
-    [[nodiscard]] Result<void> ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         off_t offset = -1) noexcept;
-
-    /// Write up to buf.size() bytes from the caller-provided span @p buf to @p fd.
-    ///
-    /// Pass @p offset = -1 to use the file's current position.
-    ///
-    /// @return Number of bytes written, or an error code.
-    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, std::span<const std::byte> buf,
-                                         off_t offset = -1) noexcept;
-
-    /// Write all @p buf.size() bytes from @p buf to @p fd, retrying on short writes.
-    /// Fails with EIO if a write makes no progress.
-    [[nodiscard]] Result<void> WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        off_t offset = -1) noexcept;
-
-    /// Write the scatter-gather vector @p iovecs to @p fd starting at @p offset.
-    ///
-    /// Wraps pwritev2 via io_uring's WRITEV operation.
-    /// Pass @p offset = -1 to use the file's current position.
-    ///
-    /// @return Total bytes written, or an error code.
-    ///
-    /// @p rw_flags are the pwritev2 flags (RWF_DSYNC and friends).
-    [[nodiscard]] Result<uint32_t> Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                          off_t offset = -1, int rw_flags = 0) noexcept;
-
-    /// Read the scatter-gather vector @p iovecs from @p fd starting at @p offset.
-    ///
-    /// Wraps preadv2 via io_uring's READV operation.
-    /// Pass @p offset = -1 to use the file's current position.
-    ///
-    /// @return Total bytes read, or an error code.
-    [[nodiscard]] Result<uint32_t> Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                         off_t offset = -1) noexcept;
+    Result<uint32_t> Write(const UniqueFd&, const FixedBuffer&, U, int = 0) = delete;
 
     /// Flush pending writes on @p fd to the storage device.
     ///
@@ -821,18 +773,18 @@ private:
 ///
 /// Created via IO::Timeout() or IO::Deadline() and passed across helpers so
 /// multiple I/O calls share one cumulative deadline. Disk-only operations
-/// (ReadFixed, WriteFixed, Fsync) are intentionally omitted because the kernel
+/// (Read, Write, Fsync) are intentionally omitted because the kernel
 /// cannot cancel them once dispatched.
 class Timed final {
 public:
     /// Returns a copy whose deadline is tightened to at most @p d from now.
     [[nodiscard]] Timed Timeout(const std::chrono::nanoseconds d) const noexcept {
-        return Timed(io_, std::min(deadline_ns_, io_->DeadlineFromTimeout(d)));
+        return {io_, std::min(deadline_ns_, io_->DeadlineFromTimeout(d))};
     }
 
     /// Returns a copy whose deadline is tightened to at most @p tp.
     [[nodiscard]] Timed Deadline(const std::chrono::steady_clock::time_point tp) const noexcept {
-        return Timed(io_, std::min(deadline_ns_, IO::DeadlineFromTimePoint(tp)));
+        return {io_, std::min(deadline_ns_, IO::DeadlineFromTimePoint(tp))};
     }
 
     /// True once the handle's deadline has passed.
@@ -851,34 +803,6 @@ public:
 
     /// The underlying IO runtime.
     [[nodiscard]] IO& Io() const noexcept { return *io_; }
-
-    /// Read up to @p buf.size() bytes before the deadline.
-    /// On regular files, the deadline is only checked before submitting; on pipes,
-    /// sockets, and eventfds, an expired deadline cancels the in-flight op.
-    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, std::span<std::byte> buf,
-                                        off_t offset = -1) const noexcept;
-
-    /// Read exactly @p buf.size() bytes before the deadline, bounding the whole transfer.
-    [[nodiscard]] Result<void> ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         off_t offset = -1) const noexcept;
-
-    /// Write up to @p buf.size() bytes before the deadline.
-    /// On regular files, the deadline is only checked before submitting; on pipes,
-    /// sockets, and eventfds, an expired deadline cancels the in-flight op.
-    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, std::span<const std::byte> buf,
-                                         off_t offset = -1) const noexcept;
-
-    /// Write all @p buf.size() bytes before the deadline, bounding the whole transfer.
-    [[nodiscard]] Result<void> WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                        off_t offset = -1) const noexcept;
-
-    /// Read into @p iovecs before the deadline.
-    [[nodiscard]] Result<uint32_t> Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                         off_t offset = -1) const noexcept;
-
-    /// Write @p iovecs before the deadline.
-    [[nodiscard]] Result<uint32_t> Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
-                                          off_t offset = -1, int rw_flags = 0) const noexcept;
 
     /// Accept a connection before the deadline, retrieving @p client_addr.
     [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
@@ -922,11 +846,11 @@ private:
 };
 
 inline Timed IO::Timeout(const std::chrono::nanoseconds d) noexcept {
-    return Timed(this, DeadlineFromTimeout(d));
+    return {this, DeadlineFromTimeout(d)};
 }
 
 inline Timed IO::Deadline(const std::chrono::steady_clock::time_point tp) noexcept {
-    return Timed(this, DeadlineFromTimePoint(tp));
+    return {this, DeadlineFromTimePoint(tp)};
 }
 
 namespace detail {

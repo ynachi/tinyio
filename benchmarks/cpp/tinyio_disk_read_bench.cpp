@@ -38,7 +38,6 @@
 #include <cstring>
 #include <filesystem>
 #include <numeric>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -208,7 +207,6 @@ std::size_t samples_for(std::size_t count, std::size_t latency_every) {
 }
 
 struct Worker {
-    AlignedBuffer buffer;
     std::vector<double> latencies;
     std::size_t errors = 0;
     std::size_t short_reads = 0;
@@ -244,6 +242,10 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
     if (flags != 0) {
         opts.additional_uring_flags = flags;
     }
+    opts.buffer_pools = {tinyio::BufferPoolConfig{
+        .slot_size = kBlockSize,
+        .slots = static_cast<std::uint32_t>(depth),
+    }};
     tinyio::IO io(0, opts);
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
         tinyio::TaskGroup<void> group(fio);
@@ -256,6 +258,11 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
             Worker* const worker = &workers[index];
             (void)group.Spawn([&, worker, index, file_index, count,
                                latency_every](tinyio::IO& io2) noexcept {
+                auto buf = io2.TakeFixedBuffer(kBlockSize);
+                if (!buf.has_value()) {
+                    ++worker->errors;
+                    return;
+                }
                 for (std::size_t iteration = 0; iteration < count; ++iteration) {
                     std::size_t block = (iteration * 977 + index * 131) % blocks;
                     // Only sampled reads touch the clock: without a vDSO clock
@@ -265,10 +272,8 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
                     if (sampled) {
                         start = Clock::now();
                     }
-                    auto result = io2.Read(
-                        files[file_index],
-                        std::span{reinterpret_cast<std::byte*>(worker->buffer.data()), kBlockSize},
-                        static_cast<off_t>(block * kBlockSize));
+                    auto result =
+                        io2.Read(files[file_index], *buf, static_cast<off_t>(block * kBlockSize));
                     if (sampled) {
                         worker->latencies.push_back(
                             std::chrono::duration<double, std::micro>(Clock::now() - start)
@@ -282,7 +287,7 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
                         ++worker->short_reads;
                         return;
                     }
-                    if (!verify(worker->buffer.data(), block, kBlockSize)) {
+                    if (!verify(reinterpret_cast<const char*>(buf->Ptr()), block, kBlockSize)) {
                         ++worker->corrupt;
                     }
                 }

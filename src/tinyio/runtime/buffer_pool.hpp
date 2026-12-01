@@ -29,8 +29,8 @@ class FixedBufferPool;
 // ============================================================================
 // Eliminates positional offset/length mix-ups by binding [off, off + n)
 // directly to the buffer via buf.Slice(off, n). ConstFixedRegion is produced
-// by const FixedBuffers (valid for WriteFixed); FixedRegion is produced by
-// mutable FixedBuffers (valid for both ReadFixed and WriteFixed).
+// by const FixedBuffers (valid for Write); FixedRegion is produced by
+// mutable FixedBuffers (valid for both Read and Write).
 struct ConstFixedRegion {
     const FixedBufferPool* pool = nullptr;
     const std::byte* data = nullptr;
@@ -130,9 +130,9 @@ public:
         return self.Data().subspan(off, n);
     }
 
-    /// @brief Create a mutable registered sub-slice [off, off+n) for ReadFixed / WriteFixed.
+    /// @brief Create a mutable registered sub-slice [off, off+n) for Read / Write.
     /// @code
-    ///   TRY(n, io.ReadFixed(fd, buf.Slice(4096, 8192), file_offset));
+    ///   TRY(n, io.Read(fd, buf.Slice(4096, 8192), file_offset));
     /// @endcode
     [[nodiscard]] FixedRegion Slice(const size_t off, const size_t n) noexcept {
         ValidateSlice(off, n);
@@ -144,9 +144,9 @@ public:
         };
     }
 
-    /// @brief Create a read-only registered sub-slice [off, off+n) for WriteFixed.
+    /// @brief Create a read-only registered sub-slice [off, off+n) for Write.
     /// @code
-    ///   TRY(n, io.WriteFixed(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
+    ///   TRY(n, io.Write(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
     [[nodiscard]] ConstFixedRegion Slice(const size_t off, const size_t n) const noexcept {
         ValidateSlice(off, n);
@@ -164,7 +164,7 @@ public:
 
     /// @brief Explicit conversions to a full-slot region.
     ///
-    /// Explicit so whole-buffer and region overloads of ReadFixed / WriteFixed
+    /// Explicit so whole-buffer and region overloads of Read / Write
     /// remain unambiguous.
     [[nodiscard]] explicit operator FixedRegion() noexcept { return Slice(0, size_); }
     [[nodiscard]] explicit operator ConstFixedRegion() const noexcept { return Slice(0, size_); }

@@ -70,23 +70,27 @@ floor. There is no fallback for an older kernel; `IoOptions::guard_size = 0` tur
 ### Single-threaded, run until done
 
 ```cpp
+#include <cstring>
 #include "tinyio/tinyio.hpp"
 using namespace tinyio;
 
 static Result<void> hello_fiber(IO& fio) noexcept {
     TRY_LOG_ERR(fd, fio.Open("/tmp/hello.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644),
                 "open failed");
+    TRY_LOG_ERR(buf, fio.TakeFixedBuffer(4096), "take_fixed_buffer failed");
 
     const std::string_view msg = "hello from a fiber\n";
-    const std::span buf(reinterpret_cast<const std::byte*>(msg.data()), msg.size());
-    TRY_LOG_ERR_VOID(fio.Write(fd, buf), "write failed");
+    std::memcpy(buf.Ptr(), msg.data(), msg.size());
+    TRY_LOG_ERR_VOID(fio.Write(fd, buf.Slice(0, msg.size()), 0), "write failed");
 
     TRY_VOID(fio.Close(std::move(fd)));
     return {};
 }
 
 int main() {
-    IO io(0, IoOptions{});
+    IoOptions opts;
+    opts.buffer_pools = {{.slot_size = 4096, .slots = 4}};
+    IO io(0, opts);
 
     (void)io.Spawn([](IO& fio) noexcept {
         if (auto res = hello_fiber(fio); !res) {
@@ -217,15 +221,13 @@ All operations must be called from inside a running fiber on the owner thread. T
 kernel completes the operation.
 
 ```cpp
-// Files
+// Files (all file reads/writes use registered FixedBuffers / FixedRegions)
 Result<UniqueFd>  io.Open(path, flags, mode = 0644)
 Result<void>      io.Close(UniqueFd)
-Result<uint32_t>  io.Read(const UniqueFd&, std::span<std::byte>, off_t offset = -1)
-Result<void>      io.ReadExact(const UniqueFd&, std::span<std::byte>, off_t offset = -1)
-Result<uint32_t>  io.Write(const UniqueFd&, std::span<const std::byte>, off_t offset = -1)
-Result<void>      io.WriteAll(const UniqueFd&, std::span<const std::byte>, off_t offset = -1)
-Result<uint32_t>  io.Readv(const UniqueFd&, std::span<const iovec>, off_t offset = -1)
-Result<uint32_t>  io.Writev(const UniqueFd&, std::span<const iovec>, off_t offset = -1)
+Result<uint32_t>  io.Read(const UniqueFd&, FixedRegion, off_t file_offset = -1)
+Result<uint32_t>  io.Read(const UniqueFd&, FixedBuffer&, off_t file_offset = -1)
+Result<uint32_t>  io.Write(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1, int rw_flags = 0)
+Result<uint32_t>  io.Write(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1, int rw_flags = 0)
 Result<void>      io.Fsync(const UniqueFd&, bool datasync = false)
 Result<void>      io.Fallocate(const UniqueFd&, int mode, off_t offset, off_t len)
 Result<void>      io.Ftruncate(const UniqueFd&, off_t len)   // kernel 6.9+
@@ -242,12 +244,6 @@ Result<void>      io.RecvExact(const UniqueFd&, std::span<std::byte>, int flags 
 Result<uint32_t>  io.Send(const UniqueFd&, std::span<const std::byte>, int flags = 0)     // adds MSG_NOSIGNAL
 Result<void>      io.SendAll(const UniqueFd&, std::span<const std::byte>, int flags = 0)  // adds MSG_NOSIGNAL
 
-// Fixed (registered) buffers — faster I/O path
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedRegion, off_t file_offset = -1)
-Result<uint32_t>  io.ReadFixed(const UniqueFd&, FixedBuffer&, off_t file_offset = -1)
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1, int rw_flags = 0)
-Result<uint32_t>  io.WriteFixed(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1, int rw_flags = 0)
-
 // Deadlines & Timers
 Timed             io.Timeout(std::chrono::nanoseconds)               // relative deadline handle
 Timed             io.Deadline(std::chrono::steady_clock::time_point) // absolute deadline handle
@@ -258,7 +254,7 @@ Result<void>      io.SleepForNs(std::chrono::nanoseconds)
 that shares one cumulative deadline across any sequence of cancellable calls (`t.RecvExact(...)`, `t.SendAll(...)`,
 `t.Timeout(50ms)` to tighten). Deadlines use the runtime's 1 ms 4-level intrusive `TimerWheel` with zero heap
 allocations, no SQE, and no kernel timer; only an expired deadline submits a fire-and-forget `IORING_OP_ASYNC_CANCEL`
-(with `IOSQE_CQE_SKIP_SUCCESS`). Disk-only operations (`ReadFixed`, `WriteFixed`, `Fsync`) are omitted from `Timed`.
+(with `IOSQE_CQE_SKIP_SUCCESS`). Disk-only operations (`Read`, `Write`, `Fsync`) are omitted from `Timed`.
 `SleepForNs()` submits an exact `io_uring` timeout.
 
 ### `TcpListener` — convenience socket setup
@@ -331,7 +327,7 @@ IO io(0, opts);
 // Inside a fiber
 TRY(buf, io.TakeFixedBuffer(4096));        // non-blocking; EAGAIN when that class is empty
 TRY_VOID(io.AcquireFixedBuffer(4096));     // parks the fiber instead
-TRY_VOID(io.ReadFixed(fd, buf, 0));        // count discarded here
+TRY_VOID(io.Read(fd, buf, 0));             // count discarded here
 // buf returns to its pool automatically on destruction
 ```
 

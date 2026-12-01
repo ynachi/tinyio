@@ -14,7 +14,6 @@
 #include <stdexcept>
 #include <stop_token>
 #include <system_error>
-#include <utility>
 #include <vector>
 
 #include "tinyio/detail/mpsc_queue.hpp"

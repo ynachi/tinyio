@@ -79,22 +79,21 @@ void print_result(const BenchResult& r) {
 }
 
 tinyio::Result<void> tinyio_fiber_write_all(tinyio::IO& fio, tinyio::UniqueFd& fd,
-                                            std::span<const std::byte> block, std::uint64_t bytes) {
+                                            const tinyio::FixedBuffer& block, std::uint64_t bytes) {
     std::uint64_t offset = 0;
     while (offset < bytes) {
-        const auto len = std::min<std::uint64_t>(block.size(), bytes - offset);
-        iovec iov{.iov_base = const_cast<std::byte*>(block.data()),
-                  .iov_len = static_cast<std::size_t>(len)};
-        TRY(written, fio.Writev(fd, std::span<const iovec>{&iov, 1}, static_cast<off_t>(offset)));
-        if (written != static_cast<int32_t>(len)) {
-            return tinyio::Error::FailErrno(EIO, "writev");
+        const auto len = std::min<std::uint64_t>(block.Size(), bytes - offset);
+        TRY(written, fio.Write(fd, block.Slice(0, static_cast<std::size_t>(len)),
+                               static_cast<off_t>(offset)));
+        if (written != len) {
+            return tinyio::Error::FailErrno(EIO, "write");
         }
         offset += len;
     }
     return {};
 }
 
-BenchResult bench_tinyio_fiber(const Options& opts, std::span<const std::byte> block) {
+BenchResult bench_tinyio_fiber(const Options& opts) {
     const auto path = opts.path.string() + ".tinyio";
     prepare_file(path, opts.bytes);
 
@@ -105,7 +104,15 @@ BenchResult bench_tinyio_fiber(const Options& opts, std::span<const std::byte> b
 
     tinyio::UniqueFd fd{raw_fd};
     tinyio::IoOptions io_opts;
+    io_opts.buffer_pools = {tinyio::BufferPoolConfig{.slot_size = opts.block, .slots = 1}};
     tinyio::IO io(0, io_opts);
+
+    auto buf = io.TakeFixedBuffer(opts.block);
+    if (!buf) {
+        throw std::runtime_error("take_fixed_buffer failed: " + buf.error().Message());
+    }
+    std::memset(buf->Ptr(), 0x42, buf->Size());
+    const tinyio::FixedBuffer& block = *buf;
 
     std::optional<tinyio::Result<void>> result;
 
@@ -129,8 +136,7 @@ BenchResult bench_tinyio_fiber(const Options& opts, std::span<const std::byte> b
 // All fibers are on the same thread/io_uring instance, so their SQEs batch
 // together in a single io_uring_submit call per tick — this is the true QD>1
 // test for io_uring batching efficiency.
-BenchResult bench_tinyio_concurrent(const Options& opts, std::span<const std::byte> block,
-                                    std::size_t n_fibers) {
+BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
     // Align segment size down to a multiple of block (required for O_DIRECT).
     const std::uint64_t segment = (opts.bytes / n_fibers / opts.block) * opts.block;
     if (segment == 0) {
@@ -151,7 +157,15 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::span<const std::by
 
     tinyio::UniqueFd fd{raw_fd};
     tinyio::IoOptions io_opts;
+    io_opts.buffer_pools = {tinyio::BufferPoolConfig{.slot_size = opts.block, .slots = 1}};
     tinyio::IO io(0, io_opts);
+
+    auto buf = io.TakeFixedBuffer(opts.block);
+    if (!buf) {
+        throw std::runtime_error("take_fixed_buffer failed: " + buf.error().Message());
+    }
+    std::memset(buf->Ptr(), 0x42, buf->Size());
+    const tinyio::FixedBuffer& block = *buf;
 
     const auto start = Clock::now();
 
@@ -163,16 +177,17 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::span<const std::by
             const std::uint64_t seg_end = seg_start + segment;
 
             // Each fiber writes its own region; all use the same read-only
-            // block buffer (safe: single thread, buffer is never modified).
+            // registered slot (safe: single thread, buffer is never modified).
             (void)group.Spawn([&fio, &fd, &block, seg_start,
                                seg_end](tinyio::IO&) noexcept -> tinyio::Result<std::uint64_t> {
                 std::uint64_t offset = seg_start;
                 while (offset < seg_end) {
-                    const auto len = std::min<std::uint64_t>(block.size(), seg_end - offset);
-                    iovec iov{.iov_base = const_cast<std::byte*>(block.data()),
-                              .iov_len = static_cast<std::size_t>(len)};
-                    TRY_VOID(fio.Writev(fd, std::span<const iovec>{&iov, 1},
-                                        static_cast<off_t>(offset)));
+                    const auto len = std::min<std::uint64_t>(block.Size(), seg_end - offset);
+                    TRY(written, fio.Write(fd, block.Slice(0, static_cast<std::size_t>(len)),
+                                           static_cast<off_t>(offset)));
+                    if (written != len) {
+                        return tinyio::Error::FailErrno(EIO, "write");
+                    }
                     offset += len;
                 }
                 return seg_end - seg_start;
@@ -192,18 +207,11 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::span<const std::by
 }  // namespace
 
 int main(int argc, char** argv) {
-    void* ptr = nullptr;
     try {
         Options opts;
         if (auto exit_code = parse_args(argc, argv, opts)) {
             return *exit_code;
         }
-
-        if (::posix_memalign(&ptr, 4096, opts.block) != 0) {
-            throw std::runtime_error("posix_memalign failed");
-        }
-        std::memset(ptr, 0x42, opts.block);
-        std::span<const std::byte> block(static_cast<const std::byte*>(ptr), opts.block);
 
         std::cout << "Benchmarking disk write (O_DIRECT, sequential per fiber):\n"
                   << "  Total bytes : " << opts.bytes << '\n'
@@ -211,18 +219,13 @@ int main(int argc, char** argv) {
                   << "  Path        : " << opts.path << '\n'
                   << '\n';
 
-        print_result(bench_tinyio_fiber(opts, block));
+        print_result(bench_tinyio_fiber(opts));
 
         for (const std::size_t n : {2, 4, 8, 16, 32}) {
-            print_result(bench_tinyio_concurrent(opts, block, n));
+            print_result(bench_tinyio_concurrent(opts, n));
         }
-
-        std::free(ptr);
     } catch (const std::exception& e) {
         std::cerr << "Error: " << e.what() << '\n';
-        if (ptr) {
-            std::free(ptr);
-        }
         return 1;
     }
     return 0;

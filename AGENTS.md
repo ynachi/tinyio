@@ -196,7 +196,7 @@ IO io(0, opts);
 // Inside a fiber
 TRY(buf, io.TakeFixedBuffer(4096));  // non-blocking, EAGAIN when that class is empty
 TRY_VOID(io.AcquireFixedBuffer(4096));  // parks the fiber instead
-TRY_VOID(io.ReadFixed(fd, buf, 0));     // count discarded here
+TRY_VOID(io.Read(fd, buf, 0));          // count discarded here
 // the slot goes back to its pool when the lease is destroyed
 ```
 
@@ -231,12 +231,14 @@ Invariants worth knowing before touching this code:
   FixedBufferPool (fiber 4)" instead of a count plus guesses. The reason lives in the
   parked fiber, so there is no counter to keep — a coroutine runtime needs
   one, a stackful runtime does not.
-- **`ReadFixed`/`WriteFixed` only take this runtime's slots.** The kernel
-  resolves `buf_index` against this ring's table, so a slot from any other
-  pool is a TINYIO_CHECK failure. `ReadFixed`/`WriteFixed` accept either a
-  whole `FixedBuffer` or a bounds-checked `FixedRegion`/`ConstFixedRegion`
-  (`buf.Slice(off, len)`, which `TINYIO_CHECK`s out-of-bounds slices); an empty
-  region or `file_offset < -1` returns `EINVAL`.
+- **`Read`/`Write` only take this runtime's registered slots.** Unregistered
+  file/scatter-gather I/O (`std::span` / `iovec`) was removed so every file
+  transfer goes through registered buffers (`IORING_OP_READ_FIXED` /
+  `IORING_OP_WRITE_FIXED`). The kernel resolves `buf_index` against this ring's
+  table, so a slot from any other pool is a TINYIO_CHECK failure. `Read`/`Write`
+  accept either a whole `FixedBuffer` or a bounds-checked
+  `FixedRegion`/`ConstFixedRegion` (`buf.Slice(off, len)`, which `TINYIO_CHECK`s
+  out-of-bounds slices); an empty region or `file_offset < -1` returns `EINVAL`.
 - **The pool is detached before the fibers are destroyed.** `Detach()` drops
   the waiters and the owner link, so the pool's destructor wakes nobody.
 - **Leases must not outlive the runtime.** The runtime owns the pool; a

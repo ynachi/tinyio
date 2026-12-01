@@ -315,7 +315,7 @@ TEST(FixedBufferPoolDeathTest, RegistrationIndexOutsideMappingTerminates) {
 // The kernel resolves the buf_index against the registered table, so a lease
 // from a pool this runtime does not know about names the wrong buffer. That
 // is a programming error, not an I/O failure: it terminates.
-TEST(FixedBufferPoolDeathTest, ReadFixedOnAnUnregisteredPoolTerminates) {
+TEST(FixedBufferPoolDeathTest, ReadOnAnUnregisteredPoolTerminates) {
     IO io{0, WithPool(4096, 1)};
 
     // A pool that was never registered with this runtime.
@@ -323,17 +323,17 @@ TEST(FixedBufferPoolDeathTest, ReadFixedOnAnUnregisteredPoolTerminates) {
     auto buf = foreign.Take();
     ASSERT_TRUE(buf.has_value());
 
-    EXPECT_DEATH((void)io.ReadFixed(UniqueFd{}, *buf, 0), "not registered with this runtime");
+    EXPECT_DEATH((void)io.Read(UniqueFd{}, *buf, 0), "not registered with this runtime");
 }
 
-TEST(FixedBufferPoolDeathTest, ReadFixedOnStandaloneAcquiredPoolTerminates) {
+TEST(FixedBufferPoolDeathTest, ReadOnStandaloneAcquiredPoolTerminates) {
     const auto run = [] {
         IO io{0, WithPool(4096, 1)};
         FixedBufferPool foreign{4096, 1};
         (void)io.Spawn([&](IO& rt) noexcept {
             auto buf = foreign.Acquire(rt);
             ASSERT_TRUE(buf.has_value());
-            (void)rt.ReadFixed(UniqueFd{}, *buf, 0);
+            (void)rt.Read(UniqueFd{}, *buf, 0);
         });
         io.RunUntilDone();
     };
@@ -678,45 +678,47 @@ TEST(FixedRegionDeathTest, EmptySliceTerminates) {
 }
 
 template <typename T>
-concept CanReadFixed =
-    requires(IO& rt, const UniqueFd& fd, T&& buf) { rt.ReadFixed(fd, std::forward<T>(buf)); };
+concept CanRead =
+    requires(IO& rt, const UniqueFd& fd, T&& buf) { rt.Read(fd, std::forward<T>(buf)); };
 template <typename T>
-concept CanWriteFixed =
-    requires(IO& rt, const UniqueFd& fd, T&& buf) { rt.WriteFixed(fd, std::forward<T>(buf)); };
+concept CanWrite =
+    requires(IO& rt, const UniqueFd& fd, T&& buf) { rt.Write(fd, std::forward<T>(buf)); };
 
-static_assert(CanReadFixed<FixedBuffer&>);
-static_assert(CanReadFixed<FixedRegion>);
-static_assert(!CanReadFixed<const FixedBuffer&>);
-static_assert(!CanReadFixed<ConstFixedRegion>);
+static_assert(CanRead<FixedBuffer&>);
+static_assert(CanRead<FixedRegion>);
+static_assert(!CanRead<const FixedBuffer&>);
+static_assert(!CanRead<ConstFixedRegion>);
+static_assert(!CanRead<std::span<std::byte>>);
 
-static_assert(CanWriteFixed<FixedBuffer&>);
-static_assert(CanWriteFixed<const FixedBuffer&>);
-static_assert(CanWriteFixed<FixedRegion>);
-static_assert(CanWriteFixed<ConstFixedRegion>);
+static_assert(CanWrite<FixedBuffer&>);
+static_assert(CanWrite<const FixedBuffer&>);
+static_assert(CanWrite<FixedRegion>);
+static_assert(CanWrite<ConstFixedRegion>);
+static_assert(!CanWrite<std::span<const std::byte>>);
 
 // The removed (fd, buf, len) shape must not compile: an unsigned third
 // argument would silently become the file offset. Offsets (off_t, or a
 // literal 0 / -1) still select the real overloads.
 template <typename B, typename Off>
-concept CanReadFixedAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
-    rt.ReadFixed(fd, std::forward<B>(buf), off);
+concept CanReadAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
+    rt.Read(fd, std::forward<B>(buf), off);
 };
 template <typename B, typename Off>
-concept CanWriteFixedAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
-    rt.WriteFixed(fd, std::forward<B>(buf), off);
+concept CanWriteAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
+    rt.Write(fd, std::forward<B>(buf), off);
 };
 
-static_assert(!CanReadFixedAt<FixedBuffer&, size_t>);
-static_assert(!CanReadFixedAt<FixedBuffer&, uint32_t>);
-static_assert(CanReadFixedAt<FixedBuffer&, off_t>);
-static_assert(CanReadFixedAt<FixedBuffer&, int>);
-static_assert(CanReadFixedAt<FixedRegion, off_t>);
+static_assert(!CanReadAt<FixedBuffer&, size_t>);
+static_assert(!CanReadAt<FixedBuffer&, uint32_t>);
+static_assert(CanReadAt<FixedBuffer&, off_t>);
+static_assert(CanReadAt<FixedBuffer&, int>);
+static_assert(CanReadAt<FixedRegion, off_t>);
 
-static_assert(!CanWriteFixedAt<const FixedBuffer&, size_t>);
-static_assert(!CanWriteFixedAt<FixedBuffer&, size_t>);
-static_assert(CanWriteFixedAt<const FixedBuffer&, off_t>);
-static_assert(CanWriteFixedAt<const FixedBuffer&, int>);
-static_assert(CanWriteFixedAt<ConstFixedRegion, off_t>);
+static_assert(!CanWriteAt<const FixedBuffer&, size_t>);
+static_assert(!CanWriteAt<FixedBuffer&, size_t>);
+static_assert(CanWriteAt<const FixedBuffer&, off_t>);
+static_assert(CanWriteAt<const FixedBuffer&, int>);
+static_assert(CanWriteAt<ConstFixedRegion, off_t>);
 
 // A region writes and reads back through the ring, at a file offset that is
 // not the start of the slot.
@@ -738,14 +740,14 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
 
         // Write the first half of the slot at file offset 0 (testing unified
         // trailing args: file_offset, rw_flags).
-        auto written = fio.WriteFixed(fd, buf->Slice(0, 2048), 0, 0);
+        auto written = fio.Write(fd, buf->Slice(0, 2048), 0, 0);
         ASSERT_TRUE(written.has_value());
         EXPECT_EQ(*written, 2048u);
 
         // Read it back directly into a prvalue slice of the second half.
         auto reader = fio.TakeFixedBuffer(4096);
         ASSERT_TRUE(reader.has_value());
-        auto read = fio.ReadFixed(fd, reader->Slice(2048, 2048), 0);
+        auto read = fio.Read(fd, reader->Slice(2048, 2048), 0);
         ASSERT_TRUE(read.has_value());
         EXPECT_EQ(*read, 2048u);
         EXPECT_EQ(std::memcmp(reader->Ptr() + 2048, "RRRR", 4), 0);
@@ -756,7 +758,7 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
     io.RunUntilDone();
 }
 
-TEST(FixedRegionTest, ConstFixedBufferSlicingAndWriteFixed) {
+TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
     IoOptions opts;
     opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
     IO io{0, opts};
@@ -778,11 +780,11 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWriteFixed) {
         EXPECT_EQ(cbuf.First(4).size(), 4u);
         EXPECT_EQ(cbuf.Subspan(4, 8).size(), 8u);
 
-        auto w1 = fio.WriteFixed(fd, cbuf.Slice(0, 1024), 0);
+        auto w1 = fio.Write(fd, cbuf.Slice(0, 1024), 0);
         ASSERT_TRUE(w1.has_value());
         EXPECT_EQ(*w1, 1024u);
 
-        auto w2 = fio.WriteFixed(fd, cbuf, 1024);
+        auto w2 = fio.Write(fd, cbuf, 1024);
         ASSERT_TRUE(w2.has_value());
         EXPECT_EQ(*w2, 4096u);
 

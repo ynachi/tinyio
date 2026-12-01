@@ -68,6 +68,7 @@ detail::stack::StackArena* IO::FindOrCreateStackArena(const std::size_t stack_si
     if (normalized == default_stack_arena_->UsableAllocSize()) {
         return default_stack_arena_.get();
     }
+
     for (const auto& arena : extra_stack_arenas_) {
         if (arena->UsableAllocSize() == normalized) {
             return arena.get();
@@ -78,11 +79,13 @@ detail::stack::StackArena* IO::FindOrCreateStackArena(const std::size_t stack_si
     if (!created) {
         return nullptr;
     }
+
     try {
         extra_stack_arenas_.push_back(std::move(created));
     } catch (...) {
         return nullptr;
     }
+
     return extra_stack_arenas_.back().get();
 }
 

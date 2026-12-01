@@ -1,6 +1,7 @@
 #include <chrono>
 #include <csignal>
 #include <cstdint>
+#include <cstring>
 #include <iostream>
 #include <random>
 #include <thread>
@@ -18,19 +19,21 @@ void signal_handler(int) { g_stop_requested = 1; }
 
 Result<void> DoWrite(IO& fio, const std::string& filename) {
     TRY_LOG_ERR(fd, fio.Open(filename, O_CREAT | O_WRONLY | O_TRUNC, 0644), "open");
+    TRY_LOG_ERR(buf, fio.TakeFixedBuffer(64 * 1024), "take_fixed_buffer");
+    std::memset(buf.Ptr(), 'A', buf.Size());
 
-    std::vector<uint8_t> block(64 * 1024, 'A');
     constexpr std::int64_t total_size = 1024LL * 1024 * 1024;
 
     auto start = steady_clock::now();
     std::int64_t offset = 0;
     while (offset < total_size) {
-        TRY_LOG_ERR_VOID(
-            fio.WriteAll(fd,
-                         std::span{reinterpret_cast<const std::byte*>(block.data()), block.size()},
-                         offset),
-            "write");
-        offset += static_cast<std::int64_t>(block.size());
+        const auto remaining = static_cast<std::size_t>(total_size - offset);
+        const auto chunk = std::min(buf.Size(), remaining);
+        TRY_LOG_ERR(written, fio.Write(fd, buf.Slice(0, chunk), offset), "write");
+        if (written == 0) {
+            return Error::FailErrno(EIO, "write");
+        }
+        offset += static_cast<std::int64_t>(written);
     }
     TRY_VOID(fio.Close(std::move(fd)));
 
@@ -42,8 +45,7 @@ Result<void> DoWrite(IO& fio, const std::string& filename) {
 
 Result<void> DoRead(IO& fio, const std::string& filename) {
     TRY_LOG_ERR(fd, fio.Open(filename, O_RDONLY), "open");
-
-    std::vector<uint8_t> block(4096);
+    TRY_LOG_ERR(buf, fio.TakeFixedBuffer(4096), "take_fixed_buffer");
     constexpr std::int64_t total_size = 1024LL * 1024 * 1024;
     constexpr size_t num_reads = 100000;
 
@@ -53,10 +55,7 @@ Result<void> DoRead(IO& fio, const std::string& filename) {
     auto start = steady_clock::now();
     for (size_t i = 0; i < num_reads; ++i) {
         off_t offset = dist(rng);
-        TRY_LOG_ERR_VOID(
-            fio.Read(fd, std::span{reinterpret_cast<std::byte*>(block.data()), block.size()},
-                     offset),
-            "read");
+        TRY_LOG_ERR_VOID(fio.Read(fd, buf, offset), "read");
     }
     TRY_VOID(fio.Close(std::move(fd)));
 
@@ -118,6 +117,10 @@ int main(int argc, char* argv[]) {
     IoOptions opts{.sq_entries = 4096};
 
     if (mode == "write" || mode == "read") {
+        opts.buffer_pools = {BufferPoolConfig{
+            .slot_size = mode == "write" ? 64 * 1024u : 4096u,
+            .slots = 1,
+        }};
         IO worker(0, opts);
         (void)worker.Spawn([&](IO& fio) noexcept {
             if (mode == "write") {

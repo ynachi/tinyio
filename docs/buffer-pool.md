@@ -4,12 +4,14 @@
 > pool. The multiclass change (commit `7c835bd`) went back to a list of size
 > classes: `IoOptions::buffer_pools` is a vector, and
 > `TakeFixedBuffer(slot_size)` / `AcquireFixedBuffer(slot_size)` pick the
-> class. `ReadFixed` / `WriteFixed` accept either a whole `FixedBuffer` or a
-> bounds-checked `FixedRegion` / `ConstFixedRegion` (`buf.Slice(off, n)`), and
-> `OwnsPool()` verifies ownership in O(1) via `pool->Owner() == this &&
-> pool->Registered()`. Section 1's argument for the single-pool shape no longer
-> applies; the mechanics below (chunked registration, FIFO handover, shutdown
-> behaviour) still describe each pool correctly.
+> class. Unregistered file I/O was removed, so `IO::Read` / `IO::Write` are the
+> registered-buffer operations (`IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED`),
+> accepting either a whole `FixedBuffer` or a bounds-checked `FixedRegion` /
+> `ConstFixedRegion` (`buf.Slice(off, n)`), and `OwnsPool()` verifies ownership
+> in O(1) via `pool->Owner() == this && pool->Registered()`. Section 1's
+> argument for the single-pool shape no longer applies; the mechanics below
+> (chunked registration, FIFO handover, shutdown behaviour) still describe each
+> pool correctly.
 
 Status: **LIVING DOCUMENT** — written 2026-10-24, right after the port from
 kio landed, while the reasoning was still fresh. Code:
@@ -48,7 +50,7 @@ to matter more:
 
 - the application had to know the size classes to ask for a buffer at all;
 - "which pool does this buffer belong to" became a runtime-wide question,
-  and the answer had to be checked on every `ReadFixed`/`WriteFixed`;
+  and the answer had to be checked on every `Read`/`Write`;
 - the pools had to be registered together: io_uring takes the whole
   registered-buffer table in one call, and a second
   `io_uring_register_buffers` while a table is registered fails with
@@ -74,7 +76,7 @@ day. Since the runtime owns its pool, it can register it at construction,
 when there is provably nothing else in the table.
 
 The consequence: a buffer that did not come from this runtime's pool cannot
-be used with this runtime's `ReadFixed`/`WriteFixed`. That is a programming
+be used with this runtime's `Read`/`Write`. That is a programming
 error, not an I/O failure, and it terminates with a `TINYIO_CHECK` rather than
 quietly naming the wrong buffer through a stale `buf_index`.
 

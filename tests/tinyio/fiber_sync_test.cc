@@ -387,7 +387,7 @@ TEST_F(FiberSyncTest, BatonPostQueuesWaiterUntilPosterYields) {
 
 // The re-check sleep pattern the HybridLog flusher uses: a fresh one-shot
 // baton per sleep, published through a pointer the poster clears with
-// std::exchange. A wake that lands while the flusher is "in WriteFixed()"
+// std::exchange. A wake that lands while the flusher is "in Write()"
 // (pointer null) is dropped — and must not be lost, because the producer
 // advanced the predicate before waking.
 TEST_F(FiberSyncTest, BatonRecheckPatternDropsNoWakeups) {
@@ -408,7 +408,7 @@ TEST_F(FiberSyncTest, BatonRecheckPatternDropsNoWakeups) {
         };
 
         // The flusher loop: re-check the predicate, then publish a fresh
-        // baton; drains one unit of pending work per "WriteFixed()".
+        // baton; drains one unit of pending work per "Write()".
         (void)rt.Spawn([&](IO& inner) noexcept {
             while (!shutting_down) {
                 if (pending == 0) {        // (1) re-check FIRST

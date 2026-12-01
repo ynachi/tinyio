@@ -11,16 +11,18 @@
 
 #include "tinyio/tinyio.hpp"
 
+using std::byte;
+
 using namespace tinyio;
 
 namespace {
 volatile std::sig_atomic_t g_stop_requested = 0;
 
-void signal_handler(int) { g_stop_requested = 1; }
+void SignalHandler(int) { g_stop_requested = 1; }
 }  // namespace
 
 // A static, valid HTTP/1.1 response with keep-alive
-constexpr std::string_view kHttpResponse =
+constexpr std::string_view k_http_response =
     "HTTP/1.1 200 OK\r\n"
     "Content-Type: text/plain\r\n"
     "Content-Length: 16\r\n"
@@ -29,8 +31,8 @@ constexpr std::string_view kHttpResponse =
     "Hello, io_uring!";
 
 // Handle a single client connection
-static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
-    std::byte buf[1024];
+static Result<void> HandleClient(IO& fio, UniqueFd client_fd) noexcept {
+    std::array<byte, 1024> buf;
 
     while (true) {
         TRY_LOG_ERR(r_n, fio.Recv(client_fd, std::span{buf}), "failed to read from client");
@@ -39,8 +41,8 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
             break;
         }
 
-        const std::span out_buf(reinterpret_cast<const std::byte*>(kHttpResponse.data()),
-                                kHttpResponse.size());
+        const std::span out_buf(reinterpret_cast<const std::byte*>(k_http_response.data()),
+                                k_http_response.size());
 
         if (auto res = fio.SendAll(client_fd, out_buf); !res) {
             TINYIO_LOG(error, "failed to write response: [{}] {}", res.error().Context(),
@@ -53,7 +55,7 @@ static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
 }
 
 // Accept incoming connections on a single worker
-static Result<void> server_loop(IO& fio, uint16_t port) {
+static Result<void> ServerLoop(IO& fio, uint16_t port) {
     TRY_LOG_ERR(server_fd, TcpListener::BindShared(port, "0.0.0.0", 4096), "failed to bind");
 
     TINYIO_LOG(info, "[Worker {}] Listening on http://0.0.0.0:{}", fio.Id(), port);
@@ -72,7 +74,7 @@ static Result<void> server_loop(IO& fio, uint16_t port) {
         }
 
         (void)fio.Spawn([client_fd = std::move(*client_fd_res)](IO& client_fio) mutable noexcept {
-            if (auto res = handle_client(client_fio, std::move(client_fd)); !res) {
+            if (auto res = HandleClient(client_fio, std::move(client_fd)); !res) {
                 TINYIO_LOG(error, "Client handler failed: [{}] {}", res.error().Context(),
                            res.error().Message());
             }
@@ -82,8 +84,8 @@ static Result<void> server_loop(IO& fio, uint16_t port) {
 
 int main() {
     tinyio::SetLogLevel(tinyio::LogLevel::info);
-    std::signal(SIGINT, signal_handler);
-    std::signal(SIGTERM, signal_handler);
+    std::signal(SIGINT, SignalHandler);
+    std::signal(SIGTERM, SignalHandler);
     // Ignore SIGPIPE to prevent the server from crashing when clients abruptly disconnect
     std::signal(SIGPIPE, SIG_IGN);
 
@@ -108,7 +110,7 @@ int main() {
 
             // Spawn the initial accept loop fiber onto this worker
             (void)worker.Spawn([](IO& fio) noexcept {
-                if (auto res = server_loop(fio, port); !res) {
+                if (auto res = ServerLoop(fio, port); !res) {
                     TINYIO_LOG(error, "Server loop failed: [{}] {}", res.error().Context(),
                                res.error().Message());
                 }

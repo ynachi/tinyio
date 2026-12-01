@@ -7,7 +7,6 @@
 
 #include <cerrno>
 #include <chrono>
-#include <climits>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -34,6 +33,7 @@ using namespace std::chrono_literals;
 
 TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
     IoOptions opts;
+    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
     IO io{0, opts};
     (void)io.Spawn([](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_file.txt";
@@ -42,19 +42,39 @@ TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
+        auto buf_res = fio.TakeFixedBuffer(4096);
+        ASSERT_TRUE(buf_res.has_value());
+        auto& fixed_buf = *buf_res;
+
         std::string_view test_data = "Hello, tinyio!";
-        auto write_res = fio.Write(fd, std::as_bytes(std::span(test_data)), 0);
+        std::memcpy(fixed_buf.Ptr(), test_data.data(), test_data.size());
+
+        auto write_res = fio.Write(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(write_res.has_value());
         EXPECT_EQ(*write_res, test_data.size());
 
         auto fsync_res = fio.Fsync(fd);
         EXPECT_TRUE(fsync_res.has_value());
 
-        std::array<char, 128> buf{};
-        auto read_res = fio.Read(fd, std::as_writable_bytes(std::span(buf)), 0);
+        std::memset(fixed_buf.Ptr(), 0, test_data.size());
+        auto read_res = fio.Read(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(read_res.has_value());
         EXPECT_EQ(*read_res, test_data.size());
-        EXPECT_EQ(std::string_view(buf.data(), *read_res), test_data);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(fixed_buf.Ptr()), *read_res),
+                  test_data);
+
+        // Whole-slot overloads read/write the full buffer.
+        std::memset(fixed_buf.Ptr(), 'W', fixed_buf.Size());
+        auto full_w = fio.Write(fd, fixed_buf, 0);
+        ASSERT_TRUE(full_w.has_value());
+        EXPECT_EQ(*full_w, fixed_buf.Size());
+
+        std::memset(fixed_buf.Ptr(), 0, fixed_buf.Size());
+        auto full_r = fio.Read(fd, fixed_buf, 0);
+        ASSERT_TRUE(full_r.has_value());
+        EXPECT_EQ(*full_r, fixed_buf.Size());
+        EXPECT_EQ(fixed_buf.Ptr()[0], std::byte{'W'});
+        EXPECT_EQ(fixed_buf.Ptr()[fixed_buf.Size() - 1], std::byte{'W'});
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path);
@@ -73,55 +93,6 @@ TEST(IOCorrectnessTest, SleepForAccuracy) {
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
         EXPECT_GE(elapsed.count(), 40);
         EXPECT_LE(elapsed.count(), 200);
-    });
-    io.RunUntilDone();
-}
-
-TEST(IOCorrectnessTest, FixedBufferWriteRead) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
-    IO io{0, opts};
-
-    (void)io.Spawn([](IO& fio) noexcept {
-        auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_fixed.txt";
-        auto fd_res = fio.Open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
-        ASSERT_TRUE(fd_res.has_value());
-        UniqueFd fd = std::move(*fd_res);
-
-        auto buf_res = fio.TakeFixedBuffer(4096);
-        ASSERT_TRUE(buf_res.has_value());
-        auto& fixed_buf = *buf_res;
-
-        std::string_view test_data = "Fixed buffer data!";
-        std::memcpy(fixed_buf.Ptr(), test_data.data(), test_data.size());
-
-        auto write_res = fio.WriteFixed(fd, fixed_buf.Slice(0, test_data.size()), 0);
-        ASSERT_TRUE(write_res.has_value());
-        EXPECT_EQ(*write_res, test_data.size());
-
-        std::memset(fixed_buf.Ptr(), 0, test_data.size());
-
-        auto read_res = fio.ReadFixed(fd, fixed_buf.Slice(0, test_data.size()), 0);
-        ASSERT_TRUE(read_res.has_value());
-        EXPECT_EQ(*read_res, test_data.size());
-        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(fixed_buf.Ptr()), *read_res),
-                  test_data);
-
-        // Whole-slot overloads read/write the full buffer.
-        std::memset(fixed_buf.Ptr(), 'W', fixed_buf.Size());
-        auto full_w = fio.WriteFixed(fd, fixed_buf, 0);
-        ASSERT_TRUE(full_w.has_value());
-        EXPECT_EQ(*full_w, fixed_buf.Size());
-
-        std::memset(fixed_buf.Ptr(), 0, fixed_buf.Size());
-        auto full_r = fio.ReadFixed(fd, fixed_buf, 0);
-        ASSERT_TRUE(full_r.has_value());
-        EXPECT_EQ(*full_r, fixed_buf.Size());
-        EXPECT_EQ(fixed_buf.Ptr()[0], std::byte{'W'});
-        EXPECT_EQ(fixed_buf.Ptr()[fixed_buf.Size() - 1], std::byte{'W'});
-
-        (void)fio.Close(std::move(fd));
-        (void)fio.Remove(file_path);
     });
     io.RunUntilDone();
 }
@@ -149,58 +120,30 @@ TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
             .size = 0,
             .buf_index = fixed_buf.Index(),
         };
-        auto zero_write = fio.WriteFixed(fd, empty_region, 0);
+        auto zero_write = fio.Write(fd, empty_region, 0);
         ASSERT_FALSE(zero_write.has_value());
         EXPECT_EQ(zero_write.error().Value(), EINVAL);
 
-        auto zero_read = fio.ReadFixed(fd, empty_region, 0);
+        auto zero_read = fio.Read(fd, empty_region, 0);
         ASSERT_FALSE(zero_read.has_value());
         EXPECT_EQ(zero_read.error().Value(), EINVAL);
 
         // Negative file_offset < -1 is rejected with EINVAL for both buffers and regions.
-        auto neg_buf_read = fio.ReadFixed(fd, fixed_buf, -2);
+        auto neg_buf_read = fio.Read(fd, fixed_buf, -2);
         ASSERT_FALSE(neg_buf_read.has_value());
         EXPECT_EQ(neg_buf_read.error().Value(), EINVAL);
 
-        auto neg_reg_write = fio.WriteFixed(fd, fixed_buf.Slice(0, 16), -2);
+        auto neg_reg_read = fio.Read(fd, fixed_buf.Slice(0, 16), -2);
+        ASSERT_FALSE(neg_reg_read.has_value());
+        EXPECT_EQ(neg_reg_read.error().Value(), EINVAL);
+
+        auto neg_buf_write = fio.Write(fd, fixed_buf, -2);
+        ASSERT_FALSE(neg_buf_write.has_value());
+        EXPECT_EQ(neg_buf_write.error().Value(), EINVAL);
+
+        auto neg_reg_write = fio.Write(fd, fixed_buf.Slice(0, 16), -2);
         ASSERT_FALSE(neg_reg_write.has_value());
         EXPECT_EQ(neg_reg_write.error().Value(), EINVAL);
-
-        (void)fio.Close(std::move(fd));
-        (void)fio.Remove(file_path);
-    });
-    io.RunUntilDone();
-}
-
-TEST(IOCorrectnessTest, WriteAllAndReadExactRoundtrip) {
-    IoOptions opts;
-    IO io{0, opts};
-
-    (void)io.Spawn([](IO& fio) noexcept {
-        auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_exact.txt";
-        auto fd_res = fio.Open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
-        ASSERT_TRUE(fd_res.has_value());
-        UniqueFd fd = std::move(*fd_res);
-
-        std::string_view payload = "WriteAll + ReadExact verification payload";
-        auto w_res = fio.WriteAll(fd, std::as_bytes(std::span(payload)), 0);
-        ASSERT_TRUE(w_res.has_value());
-
-        std::array<char, 64> buf{};
-        auto r_res =
-            fio.ReadExact(fd, std::as_writable_bytes(std::span(buf).first(payload.size())), 0);
-        ASSERT_TRUE(r_res.has_value());
-        EXPECT_EQ(std::string_view(buf.data(), payload.size()), payload);
-
-        // Reading past EOF fails with EIO.
-        auto eof_res = fio.ReadExact(fd, std::as_writable_bytes(std::span(buf)), 0);
-        ASSERT_FALSE(eof_res.has_value());
-        EXPECT_EQ(eof_res.error().Value(), EIO);
-
-        // Negative offset < -1 fails with EINVAL.
-        auto bad_off = fio.Read(fd, std::as_writable_bytes(std::span(buf)), -2);
-        ASSERT_FALSE(bad_off.has_value());
-        EXPECT_EQ(bad_off.error().Value(), EINVAL);
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path);
@@ -281,10 +224,10 @@ TEST(IOCorrectnessTest, TcpAcceptEcho) {
         ASSERT_TRUE(client_fd_res.has_value());
         (void)fio.Spawn([client_fd = std::move(*client_fd_res)](IO& client_fio) mutable noexcept {
             std::array<char, 128> buf{};
-            auto read_res = client_fio.Read(client_fd, std::as_writable_bytes(std::span(buf)));
+            auto read_res = client_fio.Recv(client_fd, std::as_writable_bytes(std::span(buf)));
             if (read_res.has_value() && *read_res > 0) {
-                (void)client_fio.Write(client_fd,
-                                       std::as_bytes(std::span(buf).subspan(0, *read_res)));
+                (void)client_fio.SendAll(client_fd,
+                                         std::as_bytes(std::span(buf).subspan(0, *read_res)));
             }
             (void)client_fio.Close(std::move(client_fd));
         });
@@ -299,11 +242,11 @@ TEST(IOCorrectnessTest, TcpAcceptEcho) {
         ASSERT_TRUE(conn_res.has_value());
 
         std::string_view test_data = "Echo this!";
-        auto write_res = fio.Write(client_fd, std::as_bytes(std::span(test_data)));
+        auto write_res = fio.SendAll(client_fd, std::as_bytes(std::span(test_data)));
         ASSERT_TRUE(write_res.has_value());
 
         std::array<char, 128> buf{};
-        auto read_res = fio.Read(client_fd, std::as_writable_bytes(std::span(buf)));
+        auto read_res = fio.Recv(client_fd, std::as_writable_bytes(std::span(buf)));
         ASSERT_TRUE(read_res.has_value());
         EXPECT_EQ(std::string_view(buf.data(), *read_res), test_data);
         (void)fio.Close(std::move(client_fd));
@@ -368,124 +311,29 @@ TEST(IOCorrectnessTest, BindSharedSharesPort) {
     EXPECT_EQ(plain.error(), std::errc::address_in_use);
 }
 
-TEST(IOCorrectnessTest, ReadExactEnforcesCumulativeTimeout) {
-    int fds[2]{-1, -1};
-    ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
-    UniqueFd rfd(fds[0]);
-    UniqueFd wfd(fds[1]);
-
-    IO io{0, IoOptions{}};
-    bool reader_done = false;
-    Result<void> read_res;
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        std::array<std::byte, 6> buf{};
-        read_res = fio.Timeout(150ms).ReadExact(rfd, buf);
-        reader_done = true;
-    });
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        const std::byte b{0x42};
-        for (int i = 0; i < 6 && !reader_done; ++i) {
-            (void)fio.SleepForNs(80ms);
-            if (reader_done) {
-                break;
-            }
-            if (!fio.Write(wfd, std::span{&b, 1})) {
-                break;
-            }
-        }
-    });
-
-    io.RunUntilDone();
-    ASSERT_FALSE(read_res.has_value());
-    EXPECT_EQ(read_res.error().Value(), ETIMEDOUT);
-}
-
-// The reader frees the whole pipe every 40 ms, so every single Write() makes
-// progress well inside 150 ms: a per-call timeout never fires and the 16-pipe
-// payload (~640 ms of draining) would succeed. Only a deadline shared across
-// the whole WriteAll() turns it into ETIMEDOUT.
-TEST(IOCorrectnessTest, WriteAllEnforcesCumulativeTimeout) {
-    int fds[2]{-1, -1};
-    ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
-    (void)::fcntl(fds[1], F_SETPIPE_SZ, 4096);
-    const int pipe_size = ::fcntl(fds[1], F_GETPIPE_SZ);
-    ASSERT_GT(pipe_size, 0);
-    UniqueFd rfd(fds[0]);
-    UniqueFd wfd(fds[1]);
-
-    IO io{0, IoOptions{}};
-    bool writer_done = false;
-    Result<void> write_res;
-    std::vector<std::byte> payload(16 * static_cast<size_t>(pipe_size), std::byte{0x5a});
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        write_res = fio.Timeout(150ms).WriteAll(wfd, payload);
-        writer_done = true;
-    });
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        // A pipe page is only freed once fully read, so drain a whole pipe's
-        // worth each time. The read timeout keeps this fiber from waiting
-        // forever on an empty pipe once the writer has given up.
-        std::vector<std::byte> sink(static_cast<size_t>(pipe_size));
-        while (!writer_done) {
-            (void)fio.SleepForNs(40ms);
-            if (writer_done) {
-                break;
-            }
-            (void)fio.Timeout(100ms).Read(rfd, sink);
-        }
-    });
-
-    io.RunUntilDone();
-    ASSERT_FALSE(write_res.has_value());
-    EXPECT_EQ(write_res.error().Value(), ETIMEDOUT);
-}
-
 TEST(IOCorrectnessTest, MaxTimeoutDoesNotOverflowAndExpireImmediately) {
-    int fds[2]{-1, -1};
-    ASSERT_EQ(::pipe2(fds, O_NONBLOCK | O_CLOEXEC), 0);
-    UniqueFd rfd(fds[0]);
-    UniqueFd wfd(fds[1]);
+    int sv[2]{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    UniqueFd rfd(sv[0]);
+    UniqueFd wfd(sv[1]);
 
     IO io{0, IoOptions{}};
-    Result<uint32_t> read_res = Error::FailErrno(EINVAL, "uninitialized");
+    Result<uint32_t> recv_res = Error::FailErrno(EINVAL, "uninitialized");
     std::array<std::byte, 8> buf{};
 
     (void)io.Spawn([&](IO& fio) noexcept {
-        read_res = fio.Timeout(std::chrono::nanoseconds::max()).Read(rfd, buf);
+        recv_res = fio.Timeout(std::chrono::nanoseconds::max()).Recv(rfd, buf);
     });
 
     (void)io.Spawn([&](IO& fio) noexcept {
         (void)fio.SleepForNs(30ms);
         const std::array<std::byte, 2> msg{std::byte{'o'}, std::byte{'k'}};
-        (void)fio.Write(wfd, msg);
+        (void)fio.Send(wfd, msg);
     });
 
     io.RunUntilDone();
-    ASSERT_TRUE(read_res.has_value());
-    EXPECT_EQ(*read_res, 2u);
-}
-
-TEST(IOCorrectnessTest, ReadvAndWritevRejectExcessIovecs) {
-    IO io{0, IoOptions{}};
-    Result<uint32_t> rv = 0u;
-    Result<uint32_t> wv = 0u;
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        UniqueFd dummy;
-        std::vector<iovec> iovs(static_cast<size_t>(IOV_MAX) + 1);
-        rv = fio.Readv(dummy, iovs);
-        wv = fio.Writev(dummy, iovs);
-    });
-
-    io.RunUntilDone();
-    ASSERT_FALSE(rv.has_value());
-    EXPECT_EQ(rv.error().Value(), EINVAL);
-    ASSERT_FALSE(wv.has_value());
-    EXPECT_EQ(wv.error().Value(), EINVAL);
+    ASSERT_TRUE(recv_res.has_value());
+    EXPECT_EQ(*recv_res, 2u);
 }
 
 TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
@@ -685,15 +533,14 @@ TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
 namespace {
 
 template <typename T>
-concept HasReadFixed = requires(T t, const UniqueFd& fd, FixedBuffer& b) { t.ReadFixed(fd, b); };
+concept HasRead = requires(T t, const UniqueFd& fd, FixedBuffer& b) { t.Read(fd, b); };
 template <typename T>
-concept HasWriteFixed =
-    requires(T t, const UniqueFd& fd, const FixedBuffer& b) { t.WriteFixed(fd, b); };
+concept HasWrite = requires(T t, const UniqueFd& fd, const FixedBuffer& b) { t.Write(fd, b); };
 template <typename T>
 concept HasFsync = requires(T t, const UniqueFd& fd) { t.Fsync(fd); };
 
-static_assert(!HasReadFixed<Timed>);
-static_assert(!HasWriteFixed<Timed>);
+static_assert(!HasRead<Timed>);
+static_assert(!HasWrite<Timed>);
 static_assert(!HasFsync<Timed>);
 
 }  // namespace

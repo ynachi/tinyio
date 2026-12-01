@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 
 #include "tinyio/net/net.hpp"
 #include "tinyio/runtime/runtime.hpp"
@@ -88,103 +87,6 @@ Result<void> IO::Close(UniqueFd fd) noexcept {
 //
 // ======================= Timed Methods =======================================
 //
-
-Result<uint32_t> Timed::Read(const UniqueFd& fd, const std::span<std::byte> buf,
-                             const off_t offset) const noexcept {
-    TRY_VOID(CheckOffset(offset, "read"));
-    // A span past the kernel's per-op cap would truncate through the unsigned
-    // SQE length; clamp so the caller gets a short read instead of a wrong one.
-    const auto len = static_cast<unsigned int>(std::min(buf.size(), k_max_rw_len));
-    return io_->Syscall(
-        "read",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_read(sqe, fd.Get(), buf.data(), len, static_cast<std::uint64_t>(offset));
-        },
-        deadline_ns_);
-}
-
-Result<void> Timed::ReadExact(const UniqueFd& fd, std::span<std::byte> buf,
-                              off_t offset) const noexcept {
-    TRY_VOID(CheckOffset(offset, "read_exact"));
-    if (deadline_ns_ != 0 && io_->NowNs() >= deadline_ns_) {
-        return Error::FailErrno(ETIMEDOUT, "read_exact");
-    }
-    while (!buf.empty()) {
-        TRY(const n, Read(fd, buf, offset));
-        if (n == 0) {
-            return Error::FailErrno(EIO, "read_exact");
-        }
-        buf = buf.subspan(n);
-        if (offset >= 0) {
-            offset += static_cast<off_t>(n);
-        }
-    }
-    return {};
-}
-
-Result<uint32_t> Timed::Write(const UniqueFd& fd, const std::span<const std::byte> buf,
-                              const off_t offset) const noexcept {
-    TRY_VOID(CheckOffset(offset, "write"));
-    // Same clamp as Read: a partial write beats a truncated length.
-    const auto len = static_cast<unsigned int>(std::min(buf.size(), k_max_rw_len));
-    return io_->Syscall(
-        "write",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_write(sqe, fd.Get(), buf.data(), len, static_cast<std::uint64_t>(offset));
-        },
-        deadline_ns_);
-}
-
-Result<void> Timed::WriteAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                             off_t offset) const noexcept {
-    TRY_VOID(CheckOffset(offset, "write_all"));
-    if (deadline_ns_ != 0 && io_->NowNs() >= deadline_ns_) {
-        return Error::FailErrno(ETIMEDOUT, "write_all");
-    }
-    while (!buf.empty()) {
-        TRY(const n, Write(fd, buf, offset));
-        if (n == 0) {
-            return Error::FailErrno(EIO, "write_all");
-        }
-        buf = buf.subspan(n);
-        if (offset >= 0) {
-            offset += static_cast<off_t>(n);
-        }
-    }
-    return {};
-}
-
-Result<uint32_t> Timed::Readv(const UniqueFd& fd, std::span<const iovec> iovecs,
-                              const off_t offset) const noexcept {
-    TRY_VOID(CheckOffset(offset, "readv"));
-    if (iovecs.size() > static_cast<size_t>(IOV_MAX)) {
-        return Error::FailErrno(EINVAL, "readv");
-    }
-    return io_->Syscall(
-        "readv",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_readv(sqe, fd.Get(), iovecs.data(),
-                                static_cast<unsigned int>(iovecs.size()),
-                                static_cast<std::uint64_t>(offset));
-        },
-        deadline_ns_);
-}
-
-Result<uint32_t> Timed::Writev(const UniqueFd& fd, std::span<const iovec> iovecs,
-                               const off_t offset, const int rw_flags) const noexcept {
-    TRY_VOID(CheckOffset(offset, "writev"));
-    if (iovecs.size() > static_cast<size_t>(IOV_MAX)) {
-        return Error::FailErrno(EINVAL, "writev");
-    }
-    return io_->Syscall(
-        "writev",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_writev2(sqe, fd.Get(), iovecs.data(),
-                                  static_cast<unsigned int>(iovecs.size()),
-                                  static_cast<std::uint64_t>(offset), rw_flags);
-        },
-        deadline_ns_);
-}
 
 Result<UniqueFd> Timed::Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
                                const int flags) const noexcept {
@@ -279,47 +181,26 @@ Result<uint32_t> Timed::Poll(const UniqueFd& fd, const unsigned poll_mask) const
 // ======================= IO Methods ==========================================
 //
 
-Result<uint32_t> IO::Read(const UniqueFd& fd, const std::span<std::byte> buf,
-                          const off_t offset) noexcept {
-    return Timed(this, 0).Read(fd, buf, offset);
-}
-
-Result<void> IO::ReadExact(const UniqueFd& fd, const std::span<std::byte> buf,
-                           const off_t offset) noexcept {
-    return Timed(this, 0).ReadExact(fd, buf, offset);
-}
-
-Result<uint32_t> IO::Write(const UniqueFd& fd, const std::span<const std::byte> buf,
-                           const off_t offset) noexcept {
-    return Timed(this, 0).Write(fd, buf, offset);
-}
-
-Result<void> IO::WriteAll(const UniqueFd& fd, const std::span<const std::byte> buf,
-                          const off_t offset) noexcept {
-    return Timed(this, 0).WriteAll(fd, buf, offset);
-}
-
-Result<uint32_t> IO::ReadFixed(const UniqueFd& fd, FixedRegion region,
-                               const off_t file_offset) noexcept {
-    TRY_VOID(CheckOffset(file_offset, "read_fixed"));
-    TRY(const safe_len, FixedRegionRange(region, "read_fixed"));
-    return Syscall("read_fixed", [&](io_uring_sqe* sqe) {
+Result<uint32_t> IO::Read(const UniqueFd& fd, FixedRegion region,
+                          const off_t file_offset) noexcept {
+    TRY_VOID(CheckOffset(file_offset, "read"));
+    TRY(const safe_len, FixedRegionRange(region, "read"));
+    return Syscall("read", [&](io_uring_sqe* sqe) {
         io_uring_prep_read_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
                                  static_cast<std::uint64_t>(file_offset),
                                  static_cast<int>(region.Index()));
     });
 }
 
-Result<uint32_t> IO::ReadFixed(const UniqueFd& fd, FixedBuffer& buf,
-                               const off_t file_offset) noexcept {
-    return ReadFixed(fd, static_cast<FixedRegion>(buf), file_offset);
+Result<uint32_t> IO::Read(const UniqueFd& fd, FixedBuffer& buf, const off_t file_offset) noexcept {
+    return Read(fd, static_cast<FixedRegion>(buf), file_offset);
 }
 
-Result<uint32_t> IO::WriteFixed(const UniqueFd& fd, const ConstFixedRegion region,
-                                const off_t file_offset, const int rw_flags) noexcept {
-    TRY_VOID(CheckOffset(file_offset, "write_fixed"));
-    TRY(const safe_len, FixedRegionRange(region, "write_fixed"));
-    return Syscall("write_fixed", [&](io_uring_sqe* sqe) {
+Result<uint32_t> IO::Write(const UniqueFd& fd, const ConstFixedRegion region,
+                           const off_t file_offset, const int rw_flags) noexcept {
+    TRY_VOID(CheckOffset(file_offset, "write"));
+    TRY(const safe_len, FixedRegionRange(region, "write"));
+    return Syscall("write", [&](io_uring_sqe* sqe) {
         io_uring_prep_write_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
                                   static_cast<std::uint64_t>(file_offset),
                                   static_cast<int>(region.Index()));
@@ -327,19 +208,9 @@ Result<uint32_t> IO::WriteFixed(const UniqueFd& fd, const ConstFixedRegion regio
     });
 }
 
-Result<uint32_t> IO::WriteFixed(const UniqueFd& fd, const FixedBuffer& buf, const off_t file_offset,
-                                const int rw_flags) noexcept {
-    return WriteFixed(fd, static_cast<ConstFixedRegion>(buf), file_offset, rw_flags);
-}
-
-Result<uint32_t> IO::Readv(const UniqueFd& fd, const std::span<const iovec> iovecs,
-                           const off_t offset) noexcept {
-    return Timed(this, 0).Readv(fd, iovecs, offset);
-}
-
-Result<uint32_t> IO::Writev(const UniqueFd& fd, const std::span<const iovec> iovecs,
-                            const off_t offset, const int rw_flags) noexcept {
-    return Timed(this, 0).Writev(fd, iovecs, offset, rw_flags);
+Result<uint32_t> IO::Write(const UniqueFd& fd, const FixedBuffer& buf, const off_t file_offset,
+                           const int rw_flags) noexcept {
+    return Write(fd, static_cast<ConstFixedRegion>(buf), file_offset, rw_flags);
 }
 
 Result<void> IO::Fsync(const UniqueFd& fd, const bool datasync) noexcept {
