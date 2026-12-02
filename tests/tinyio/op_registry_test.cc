@@ -58,7 +58,10 @@ TEST(OpRegistryTest, LifoWarmthOrder) {
 
 TEST(OpRegistryTest, ExhaustionAndRecovery) {
     std::array<Fiber, 2> fibers{};
-    OpRegistry reg(2);
+    OpRegistry reg;
+    EXPECT_FALSE(reg.HasFreeSlot());
+    EXPECT_EQ(reg.Available(), 0u);
+    reg.Init(2);
 
     EXPECT_TRUE(reg.HasFreeSlot());
     EXPECT_EQ(reg.Available(), 2u);
@@ -145,6 +148,9 @@ TEST(OpRegistryDeathTest, InvalidCapacityTerminates) {
     EXPECT_DEATH(
         (void)OpRegistry(static_cast<std::size_t>(std::numeric_limits<std::uint32_t>::max()) + 1),
         "capacity");
+
+    OpRegistry reg(1);
+    EXPECT_DEATH(reg.Init(1), "called twice");
 }
 
 #ifndef NDEBUG

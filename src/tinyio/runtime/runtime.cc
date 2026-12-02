@@ -12,6 +12,7 @@
 #include <cstring>
 #include <format>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <stop_token>
 #include <system_error>
@@ -79,7 +80,7 @@ IO::~IO() noexcept {
     //
     // If the ring was activated and there is still live work (fibers waiting
     // on io_uring CQEs, ready fibers not yet resumed), we must cancel and drain
-    // here so the kernel does not reference freed Operation* pointers after
+    // here so the kernel does not reference freed fiber stack buffers or Op slots after
     // io_uring_queue_exit().
     //
     // This MUST run on the owner thread: IORING_SETUP_SINGLE_ISSUER forbids
@@ -155,6 +156,12 @@ Result<void> IO::Initialize() noexcept {
         return Error::FailErrno(-rc, "io_uring_queue_init_params");
     }
     ring_initialized_ = true;
+
+    try {
+        op_registry_.Init(ring_.sq.ring_entries);
+    } catch (const std::bad_alloc&) {
+        return Error::FailErrno(ENOMEM, "op_registry");
+    }
 
     wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake_fd_ < 0) {
@@ -244,8 +251,8 @@ void IO::DriveToQuiescence(const char* who) noexcept {
     int consecutive_errors = 0;
     while (inflight_ops_ > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
         // Giving up must not return: operations would still be in flight when
-        // the ring is torn down, and the kernel would then reference Operation
-        // objects that live inside the fibers about to be freed.
+        // the ring is torn down, and the kernel would then reference stack buffers
+        // or Op slots about to be freed.
         if (!TickCounted(consecutive_errors, who)) {
             TINYIO_FATAL(
                 "IO #{} {}: {} operation(s) still in flight after {} failed ticks; "

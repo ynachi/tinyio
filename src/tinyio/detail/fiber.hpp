@@ -4,6 +4,7 @@
 #include <cstdint>
 
 #include "tinyio/detail/context.hpp"
+#include "tinyio/detail/op_registry.hpp"
 #include "tinyio/detail/sanitizer_hooks.hpp"
 
 namespace tinyio {
@@ -72,33 +73,13 @@ inline constexpr std::size_t k_wait_kind_count = static_cast<std::size_t>(WaitKi
 
 struct Fiber;
 
-/// \brief State for a single asynchronous I/O operation.
-///
-/// The owning Fiber* is passed directly to `io_uring_sqe_set_data64()`. When the
-/// kernel finishes the operation, the scheduler recovers the Fiber* directly
-/// from the CQE without an extra pointer hop.
-struct Operation {
-    /// Absolute CLOCK_MONOTONIC deadline (ns) while this op is armed in the
-    /// runtime's TimerWheel; 0 when no timeout is attached.
-    uint64_t deadline_ns = 0;
-
-    /// The kernel's result, copied from the CQE: a negative errno on failure,
-    /// otherwise the operation's result (bytes transferred, a new fd, or 0).
-    /// IO::Syscall() turns it into a Result once the fiber resumes.
-    int cqe_res = 0;
-
-    /// Set by the timer wheel when it expires this op (before issuing the
-    /// ASYNC_CANCEL). Lets Syscall() map the resulting -ECANCELED to
-    /// ETIMEDOUT instead of ECANCELED.
-    bool timed_out = false;
-};
-
 /// \brief Represents a single cooperative thread of execution (fiber).
 ///
 /// Fields are ordered so the hot CQE-drain and context-switch path
 /// (context, runtime, state, wait_kind, timer_armed, timer_level, timer_slot,
-/// operation, id, all_fibers_index, task_ptr) fits inside a single 64-byte
-/// cache line in release builds.
+/// timed_out, pending_ops, active_token_count, deadline_ns, id,
+/// all_fibers_index, task_ptr) fits inside a single 64-byte cache line in
+/// release builds.
 struct alignas(64) Fiber {
     /// Holds the CPU register state (Stack Pointer) when the fiber is suspended.
     context::Context context{};
@@ -122,15 +103,17 @@ struct alignas(64) Fiber {
     /// TimerWheel slot index [0..63] within timer_level while timer_armed.
     std::uint8_t timer_slot = 0;
 
-    /// The pre-allocated I/O operation data. By embedding this inside the fiber,
-    /// we avoid heap allocations for every single read/write operation.
-    ///
-    /// Invariant: only one operation may be in flight per fiber at a time.
-    /// This is enforced structurally — the fiber is suspended (state == waiting)
-    /// for the entire duration of an operation, so it cannot submit a second one
-    /// until the first CQE is received and the fiber is resumed. The assertion
-    /// `state == FiberState::running` in IO::Syscall() makes this explicit.
-    Operation operation{};
+    /// Set by ProcessExpiredTimers() when cancelling this fiber's overdue op(s).
+    bool timed_out = false;
+
+    /// Number of in-flight I/O ops this fiber is waiting on before waking.
+    std::uint32_t pending_ops = 0;
+
+    /// Length of the stack-resident active_tokens array while parked in I/O.
+    std::uint32_t active_token_count = 0;
+
+    /// Absolute CLOCK_MONOTONIC deadline (ns) while armed in TimerWheel; 0 otherwise.
+    std::uint64_t deadline_ns = 0;
 
     /// A unique, monotonically increasing identifier for debugging.
     FiberId id = 0;
@@ -140,6 +123,9 @@ struct alignas(64) Fiber {
 
     /// Pointer to the callable constructed at the top of this fiber's stack.
     void* task_ptr = nullptr;
+
+    /// Stack-resident tokens for in-flight op(s); read only on timer expiry.
+    const OpToken* active_tokens = nullptr;
 
     /// Intrusive doubly-linked list links owned by TimerWheel while timer_armed.
     Fiber* timer_prev = nullptr;
@@ -168,9 +154,9 @@ struct alignas(64) Fiber {
     }
 };
 
-static_assert(sizeof(Operation) == 16);
 static_assert(offsetof(Fiber, timer_slot) + sizeof(Fiber::timer_slot) <= 64);
-static_assert(offsetof(Fiber, operation) + sizeof(Operation) <= 64);
+static_assert(offsetof(Fiber, task_ptr) + sizeof(Fiber::task_ptr) == 64);
+static_assert(offsetof(Fiber, active_tokens) == 64);
 static_assert(offsetof(Fiber, timer_prev) >= 64);
 
 /// \brief Zero-allocation intrusive FIFO queue of stack-allocated wait nodes.

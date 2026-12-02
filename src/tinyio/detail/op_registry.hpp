@@ -29,7 +29,11 @@ static_assert(sizeof(Op) == 16);
 
 class OpRegistry {
 public:
-    explicit OpRegistry(const std::size_t capacity) {
+    OpRegistry() noexcept = default;
+    explicit OpRegistry(const std::size_t capacity) { Init(capacity); }
+
+    void Init(const std::size_t capacity) {
+        TINYIO_CHECK(ops_.empty()) << "OpRegistry::Init called twice";
         TINYIO_CHECK(capacity > 0 && capacity <= std::numeric_limits<std::uint32_t>::max())
             << "OpRegistry capacity must be in [1, UINT32_MAX]";
         ops_.resize(capacity);

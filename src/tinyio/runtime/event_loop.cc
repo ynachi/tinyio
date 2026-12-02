@@ -275,14 +275,15 @@ std::size_t IO::DrainCompletions() noexcept {
 
         --inflight_ops_;
 
-        // Anything else is the Fiber* passed directly as sqe->user_data.
-        auto* fiber = reinterpret_cast<detail::fiber::Fiber*>(data);
-        fiber->operation.cqe_res = cqe->res;
-        // The common case of a timed op beating its deadline. O(1) unlink.
-        if (fiber->timer_armed) [[unlikely]] {
-            timer_wheel_->Disarm(fiber);
+        auto* fiber = op_registry_.Complete(data, cqe->res);
+        TINYIO_CHECK(fiber->pending_ops > 0) << "CQE for fiber with zero pending_ops";
+        if (--fiber->pending_ops == 0) {
+            // The common case of a timed op beating its deadline. O(1) unlink.
+            if (fiber->timer_armed) [[unlikely]] {
+                timer_wheel_->Disarm(fiber);
+            }
+            PushReady(fiber);
         }
-        PushReady(fiber);
     }
 
     io_uring_cq_advance(&ring_, count);
@@ -320,44 +321,47 @@ void IO::ProcessExpiredTimers() noexcept {
     }
 
     const uint64_t now_ns = NowNs();
-    bool issued = false;
     timer_wheel_->Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
         // A prior GetSqe() in this pass may have reaped completions via
-        // ReapOverflow(); skip fibers whose op already completed.
-        if (fiber->state != detail::fiber::FiberState::waiting) {
+        // ReapOverflow(); skip fibers whose op(s) already completed.
+        if (fiber->pending_ops == 0) {
             return;
         }
-        auto res = GetSqe();
-        if (fiber->state != detail::fiber::FiberState::waiting) {
-            if (res) {
+        for (std::uint32_t i = 0; i < fiber->active_token_count; ++i) {
+            const detail::OpToken tok = fiber->active_tokens[i];
+            if (!op_registry_.IsInFlight(tok)) {
+                continue;
+            }
+
+            auto res = GetSqe();
+            if (!res) {
+                // Only re-arm if this fiber still has uncompleted ops (ReapOverflow()
+                // inside GetSqe() may have finished it and queued it ready).
+                if (fiber->pending_ops > 0) {
+                    TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}",
+                               res.error().Context(), res.error().Message());
+                    timer_wheel_->Arm(
+                        fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns),
+                        now_ns);
+                }
+                return;
+            }
+
+            if (!op_registry_.TryMarkCanceled(tok)) {
+                // GetSqe() triggered ReapOverflow() and completed tok mid-call;
+                // consume the acquired SQE with a skipped NOP filler.
                 io_uring_prep_nop(res.value());
                 res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
                 io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
-                issued = true;
+                continue;
             }
-            return;
-        }
-        if (!res) {
-            // Could not cancel now: re-arm one tick out and retry.
-            TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
-                       res.error().Message());
-            timer_wheel_->Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns),
-                              now_ns);
-            return;
-        }
-        fiber->operation.timed_out = true;
-        io_uring_prep_cancel64(res.value(), reinterpret_cast<__u64>(fiber), 0);
-        res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
-        io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
-        issued = true;
-    });
 
-    if (issued) {
-        // Submit immediately (rare path, cheap insurance): the cancel must
-        // reach the kernel before any future SQE that reuses this Fiber*
-        // as user_data, so it can never match a successor op.
-        (void)SubmitSqes(false);
-    }
+            fiber->timed_out = true;
+            io_uring_prep_cancel64(res.value(), tok, 0);
+            res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
+            io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
+        }
+    });
 }
 
 //

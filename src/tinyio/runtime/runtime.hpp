@@ -22,6 +22,7 @@
 
 #include "tinyio/check.hpp"
 #include "tinyio/detail/fiber.hpp"
+#include "tinyio/detail/op_registry.hpp"
 #include "tinyio/detail/ring_buffer.hpp"
 #include "tinyio/detail/timer_wheel.hpp"
 #include "tinyio/error.hpp"
@@ -515,13 +516,21 @@ private:
 
         assert(current_fiber_->state == detail::fiber::FiberState::running);
 
+        if (!op_registry_.HasFreeSlot()) {
+            return Error::FailErrno(EBUSY, op_name);
+        }
+
         TRY_LOG_ERR(sqe, GetSqe(), "failed to get sqe: io ops [{}]", op_name);
 
-        detail::fiber::Operation& op = current_fiber_->operation;
-        op.timed_out = false;
+        const detail::OpToken tok = op_registry_.Acquire(current_fiber_);
 
         std::forward<Prep>(prep)(sqe);
-        io_uring_sqe_set_data64(sqe, reinterpret_cast<__u64>(current_fiber_));
+        io_uring_sqe_set_data64(sqe, tok);
+
+        current_fiber_->timed_out = false;
+        current_fiber_->pending_ops = 1;
+        current_fiber_->active_tokens = &tok;
+        current_fiber_->active_token_count = 1;
 
         if (deadline_ns != 0) {
             timer_wheel_->Arm(current_fiber_, deadline_ns, now_ns);
@@ -533,17 +542,22 @@ private:
 
         SuspendFiber(current_fiber_);
 
+        current_fiber_->active_tokens = nullptr;
+        current_fiber_->active_token_count = 0;
+
         // On resume the fiber is always disarmed: DrainCompletions() disarms on
         // completion, ProcessExpiredTimers() on expiry.
-        if (op.cqe_res < 0) {
-            const int err = (op.cqe_res == -ECANCELED && op.timed_out) ? ETIMEDOUT : -op.cqe_res;
+        const std::int32_t cqe_res = op_registry_.Release(tok);
+        if (cqe_res < 0) {
+            const int err =
+                (cqe_res == -ECANCELED && current_fiber_->timed_out) ? ETIMEDOUT : -cqe_res;
             return Error::FailErrno(err, op_name);
         }
 
         if constexpr (std::is_same_v<T, void>) {
             return {};
         } else {
-            return static_cast<T>(op.cqe_res);
+            return static_cast<T>(cqe_res);
         }
     }
 
@@ -595,6 +609,7 @@ private:
     /// Per-op timeout bookkeeping. Owner-thread only (allocated separately to
     /// keep the 12 KiB wheel out of IO's hot cache lines).
     std::unique_ptr<detail::TimerWheel> timer_wheel_;
+    detail::OpRegistry op_registry_;
     uint64_t wake_value_{0};
     bool wake_armed_{false};
     /// When true, a tick returns instead of sleeping once the runtime has
