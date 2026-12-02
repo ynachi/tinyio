@@ -7,6 +7,7 @@
 
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <format>
@@ -42,23 +43,6 @@ IO::IO(const uint32_t id, const IoOptions& opts)
       id_(id),
       opts_(opts),
       default_stack_arena_(MakeDefaultStackArena(opts)) {
-    if (!opts.buffer_pools.empty()) {
-        buffer_pools_.reserve(opts.buffer_pools.size());
-        for (const auto& cfg : opts.buffer_pools) {
-            // Two classes of the same size would make "take a slot of N bytes"
-            // ambiguous, so they are rejected here rather than silently
-            // shadowing each other.
-            for (const auto& pool : buffer_pools_) {
-                if (pool->SlotSize() == cfg.slot_size) {
-                    throw std::invalid_argument(
-                        "two buffer pools with the same slot size are ambiguous");
-                }
-            }
-            buffer_pools_.push_back(std::make_unique<FixedBufferPool>(cfg.slot_size, cfg.slots));
-            buffer_pools_.back()->SetOwner(this);
-        }
-    }
-
     if (auto res = Initialize(); !res) {
         // The destructor does not run when a constructor throws: release what
         // Initialize() created before it failed.
@@ -122,6 +106,11 @@ IO::~IO() noexcept {
         TINYIO_LOG(warn, "IO #{} teardown: {} fiber(s) never ran", id_, live_fibers_);
     }
 
+    if (buffers_registered_) {
+        (void)io_uring_unregister_buffers(&ring_);
+        buffers_registered_ = false;
+    }
+
     if (ring_initialized_) {
         io_uring_queue_exit(&ring_);
         ring_initialized_ = false;
@@ -172,42 +161,39 @@ Result<void> IO::Initialize() noexcept {
         return Error::FailErrno(errno, "eventfd");
     }
 
-    // One iovec per <= 1 GiB chunk, not per slot: the kernel's registered
-    // buffer table is far smaller than the number of slots a pool holds. The
-    // kernel pins the pages, which counts against RLIMIT_MEMLOCK unless the
-    // process has CAP_IPC_LOCK.
-    //
-    // Every pool contributes its chunks to the one table of the ring, and
-    // each pool keeps the index its own chunks start at.
-    if (!buffer_pools_.empty()) {
-        std::vector<iovec> table;
-        size_t pinned_bytes = 0;
-        for (auto& pool : buffer_pools_) {
-            pool->AppendRegions(table);
-            pinned_bytes += pool->AllocatedBytes();
-            TINYIO_LOG(info, "registered a buffer pool of {} x {} bytes", pool->Capacity(),
-                       pool->SlotSize());
-        }
-        if (const int ret = io_uring_register_buffers(&ring_, table.data(),
-                                                      static_cast<unsigned int>(table.size()));
-            ret < 0) {
-            TINYIO_LOG(error,
-                       "io_uring_register_buffers failed: {} ({} regions, {} bytes pinned){}",
-                       std::strerror(-ret), table.size(), pinned_bytes,
-                       ret == -ENOMEM ? "; check `ulimit -l` (RLIMIT_MEMLOCK) or LimitMEMLOCK= "
-                                        "in the unit file"
-                                      : "");
-            return Error::FailErrno(-ret, "io_uring_register_buffers");
-        }
-        for (auto& pool : buffer_pools_) {
-            pool->MarkRegistered();
-        }
-    }
-
     TINYIO_LOG(info, "Initialized IO context with {} submission entries (SQPOLL: {})",
                opts_.sq_entries,
                (opts_.additional_uring_flags & IORING_SETUP_SQPOLL) ? "enabled" : "disabled");
 
+    return {};
+}
+
+Result<void> IO::RegisterBuffers(const std::span<const iovec> regions) noexcept {
+    if (is_activated_ || buffers_registered_) {
+        return Error::FailErrno(EBUSY, "register_buffers");
+    }
+    if (regions.empty() || regions.size() > static_cast<size_t>(IOV_MAX)) {
+        return Error::FailErrno(EINVAL, "register_buffers");
+    }
+
+    size_t pinned_bytes = 0;
+    for (const auto& iov : regions) {
+        pinned_bytes += iov.iov_len;
+    }
+
+    if (const int ret = io_uring_register_buffers(&ring_, regions.data(),
+                                                  static_cast<unsigned int>(regions.size()));
+        ret < 0) {
+        TINYIO_LOG(error, "io_uring_register_buffers failed: {} ({} regions, {} bytes pinned){}",
+                   std::strerror(-ret), regions.size(), pinned_bytes,
+                   ret == -ENOMEM ? "; check `ulimit -l` (RLIMIT_MEMLOCK) or LimitMEMLOCK= "
+                                    "in the unit file"
+                                  : "");
+        return Error::FailErrno(-ret, "register_buffers");
+    }
+
+    buffers_registered_ = true;
+    TINYIO_LOG(info, "registered {} buffer region(s) ({} bytes)", regions.size(), pinned_bytes);
     return {};
 }
 

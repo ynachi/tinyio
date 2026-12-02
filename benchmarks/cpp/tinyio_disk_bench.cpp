@@ -82,7 +82,7 @@ tinyio::Result<void> tinyio_fiber_write_all(tinyio::IO& fio, tinyio::UniqueFd& f
                                             const tinyio::FixedBuffer& block, std::uint64_t bytes) {
     std::uint64_t offset = 0;
     while (offset < bytes) {
-        const auto len = std::min<std::uint64_t>(block.Size(), bytes - offset);
+        const auto len = std::min<std::uint64_t>(block.Span().size(), bytes - offset);
         TRY(written, fio.Write(fd, block.Slice(0, static_cast<std::size_t>(len)),
                                static_cast<off_t>(offset)));
         if (written != len) {
@@ -103,15 +103,19 @@ BenchResult bench_tinyio_fiber(const Options& opts) {
     }
 
     tinyio::UniqueFd fd{raw_fd};
-    tinyio::IoOptions io_opts;
-    io_opts.buffer_pools = {tinyio::BufferPoolConfig{.slot_size = opts.block, .slots = 1}};
-    tinyio::IO io(0, io_opts);
+    tinyio::FixedBufferPool pool(opts.block, 1);
+    tinyio::IO io(0, tinyio::IoOptions{});
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    if (auto reg = io.RegisterBuffers(iovs); !reg) {
+        throw std::runtime_error("register_buffers failed: " + reg.error().Message());
+    }
 
-    auto buf = io.TakeFixedBuffer(opts.block);
+    auto buf = pool.Take();
     if (!buf) {
         throw std::runtime_error("take_fixed_buffer failed: " + buf.error().Message());
     }
-    std::memset(buf->Ptr(), 0x42, buf->Size());
+    std::memset(buf->Span().data(), 0x42, buf->Span().size());
     const tinyio::FixedBuffer& block = *buf;
 
     std::optional<tinyio::Result<void>> result;
@@ -156,15 +160,19 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
     }
 
     tinyio::UniqueFd fd{raw_fd};
-    tinyio::IoOptions io_opts;
-    io_opts.buffer_pools = {tinyio::BufferPoolConfig{.slot_size = opts.block, .slots = 1}};
-    tinyio::IO io(0, io_opts);
+    tinyio::FixedBufferPool pool(opts.block, 1);
+    tinyio::IO io(0, tinyio::IoOptions{});
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    if (auto reg = io.RegisterBuffers(iovs); !reg) {
+        throw std::runtime_error("register_buffers failed: " + reg.error().Message());
+    }
 
-    auto buf = io.TakeFixedBuffer(opts.block);
+    auto buf = pool.Take();
     if (!buf) {
         throw std::runtime_error("take_fixed_buffer failed: " + buf.error().Message());
     }
-    std::memset(buf->Ptr(), 0x42, buf->Size());
+    std::memset(buf->Span().data(), 0x42, buf->Span().size());
     const tinyio::FixedBuffer& block = *buf;
 
     const auto start = Clock::now();
@@ -182,7 +190,7 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
                                seg_end](tinyio::IO&) noexcept -> tinyio::Result<std::uint64_t> {
                 std::uint64_t offset = seg_start;
                 while (offset < seg_end) {
-                    const auto len = std::min<std::uint64_t>(block.Size(), seg_end - offset);
+                    const auto len = std::min<std::uint64_t>(block.Span().size(), seg_end - offset);
                     TRY(written, fio.Write(fd, block.Slice(0, static_cast<std::size_t>(len)),
                                            static_cast<off_t>(offset)));
                     if (written != len) {

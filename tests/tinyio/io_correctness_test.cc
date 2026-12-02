@@ -31,22 +31,25 @@ using namespace tinyio;
 using namespace std::chrono_literals;
 
 TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
-    IO io{0, opts};
-    (void)io.Spawn([](IO& fio) noexcept {
+    FixedBufferPool pool(4096, 1);
+    IO io{0, IoOptions{}};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
+
+    (void)io.Spawn([&pool](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_file.txt";
 
         auto fd_res = fio.Open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
-        auto buf_res = fio.TakeFixedBuffer(4096);
+        auto buf_res = pool.Take();
         ASSERT_TRUE(buf_res.has_value());
         auto& fixed_buf = *buf_res;
 
         std::string_view test_data = "Hello, tinyio!";
-        std::memcpy(fixed_buf.Ptr(), test_data.data(), test_data.size());
+        std::memcpy(fixed_buf.Span().data(), test_data.data(), test_data.size());
 
         auto write_res = fio.Write(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(write_res.has_value());
@@ -55,25 +58,26 @@ TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
         auto fsync_res = fio.Fsync(fd);
         EXPECT_TRUE(fsync_res.has_value());
 
-        std::memset(fixed_buf.Ptr(), 0, test_data.size());
+        std::memset(fixed_buf.Span().data(), 0, test_data.size());
         auto read_res = fio.Read(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(read_res.has_value());
         EXPECT_EQ(*read_res, test_data.size());
-        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(fixed_buf.Ptr()), *read_res),
-                  test_data);
+        EXPECT_EQ(
+            std::string_view(reinterpret_cast<const char*>(fixed_buf.Span().data()), *read_res),
+            test_data);
 
-        // Whole-slot overloads read/write the full buffer.
-        std::memset(fixed_buf.Ptr(), 'W', fixed_buf.Size());
+        // Implicit conversion reads/writes the full buffer.
+        std::memset(fixed_buf.Span().data(), 'W', fixed_buf.Span().size());
         auto full_w = fio.Write(fd, fixed_buf, 0);
         ASSERT_TRUE(full_w.has_value());
-        EXPECT_EQ(*full_w, fixed_buf.Size());
+        EXPECT_EQ(*full_w, fixed_buf.Span().size());
 
-        std::memset(fixed_buf.Ptr(), 0, fixed_buf.Size());
+        std::memset(fixed_buf.Span().data(), 0, fixed_buf.Span().size());
         auto full_r = fio.Read(fd, fixed_buf, 0);
         ASSERT_TRUE(full_r.has_value());
-        EXPECT_EQ(*full_r, fixed_buf.Size());
-        EXPECT_EQ(fixed_buf.Ptr()[0], std::byte{'W'});
-        EXPECT_EQ(fixed_buf.Ptr()[fixed_buf.Size() - 1], std::byte{'W'});
+        EXPECT_EQ(*full_r, fixed_buf.Span().size());
+        EXPECT_EQ(fixed_buf.Span()[0], std::byte{'W'});
+        EXPECT_EQ(fixed_buf.Span().back(), std::byte{'W'});
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path);
@@ -98,28 +102,27 @@ TEST(IOCorrectnessTest, SleepForAccuracy) {
 
 // Invalid offsets and zero-sized regions are rejected with EINVAL.
 TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
-    IO io{0, opts};
+    FixedBufferPool pool(4096, 1);
+    IO io{0, IoOptions{}};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([](IO& fio) noexcept {
+    (void)io.Spawn([&pool](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_fixed_range.txt";
         auto fd_res = fio.Open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
-        auto buf_res = fio.TakeFixedBuffer(4096);
+        auto buf_res = pool.Take();
         ASSERT_TRUE(buf_res.has_value());
         auto& fixed_buf = *buf_res;
 
-        // A zero-length region targeting a registered pool is rejected with EINVAL.
+        // A zero-length region is rejected with EINVAL.
         FixedRegion empty_region{
-#ifndef NDEBUG
-            .pool = fixed_buf.Pool(),
-#endif
-            .data = fixed_buf.Ptr(),
+            .data = fixed_buf.Span().data(),
             .size = 0,
-            .buf_index = fixed_buf.Index(),
+            .buf_index = 0,
         };
         auto zero_write = fio.Write(fd, empty_region, 0);
         ASSERT_FALSE(zero_write.has_value());

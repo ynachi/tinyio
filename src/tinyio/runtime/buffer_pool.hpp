@@ -14,78 +14,33 @@
 
 namespace tinyio {
 
-class IO;
-
-/// @brief Geometry of one fixed buffer pool (IoOptions::buffer_pools).
-struct BufferPoolConfig {
-    size_t slot_size;  ///< Slot size: a power of two >= 4096 that divides 1 GiB.
-    uint32_t slots;    ///< Number of slots. Must be > 0.
-};
-
 class FixedBufferPool;
 
-// ============================================================================
-// ConstFixedRegion / FixedRegion: bounds-checked sub-slices of a FixedBuffer
-// ============================================================================
-// Eliminates positional offset/length mix-ups by binding [off, off + n)
-// directly to the buffer via buf.Slice(off, n). ConstFixedRegion is produced
-// by const FixedBuffers (valid for Write); FixedRegion is produced by
-// mutable FixedBuffers (valid for both Read and Write).
 struct ConstFixedRegion {
-#ifndef NDEBUG
-    const FixedBufferPool* pool = nullptr;
-#endif
     const std::byte* data = nullptr;
     uint32_t size = 0;
     uint16_t buf_index = 0;
 
-    [[nodiscard]] const std::byte* Ptr() const noexcept { return data; }
-    [[nodiscard]] uint32_t Size() const noexcept { return size; }
-    [[nodiscard]] uint16_t Index() const noexcept { return buf_index; }
-#ifndef NDEBUG
-    [[nodiscard]] const FixedBufferPool* Pool() const noexcept { return pool; }
-#endif
-    [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data, size}; }
+    [[nodiscard]] std::span<const std::byte> Span() const noexcept { return {data, size}; }
 };
+static_assert(sizeof(ConstFixedRegion) == 16);
 
 struct FixedRegion {
-#ifndef NDEBUG
-    const FixedBufferPool* pool = nullptr;
-#endif
     std::byte* data = nullptr;
     uint32_t size = 0;
     uint16_t buf_index = 0;
 
-    [[nodiscard]] std::byte* Ptr() noexcept { return data; }
-    [[nodiscard]] const std::byte* Ptr() const noexcept { return data; }
-    [[nodiscard]] uint32_t Size() const noexcept { return size; }
-    [[nodiscard]] uint16_t Index() const noexcept { return buf_index; }
-#ifndef NDEBUG
-    [[nodiscard]] const FixedBufferPool* Pool() const noexcept { return pool; }
-#endif
-    [[nodiscard]] std::span<std::byte> Data() noexcept { return {data, size}; }
-    [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data, size}; }
+    [[nodiscard]] std::span<std::byte> Span() noexcept { return {data, size}; }
+    [[nodiscard]] std::span<const std::byte> Span() const noexcept { return {data, size}; }
 
     // NOLINTNEXTLINE(google-explicit-constructor)
-    [[nodiscard]] operator ConstFixedRegion() const noexcept {
-        return {
-#ifndef NDEBUG
-            .pool = pool,
-#endif
-            .data = data,
-            .size = size,
-            .buf_index = buf_index,
-        };
+    [[nodiscard]] constexpr operator ConstFixedRegion() const noexcept {
+        return {.data = data, .size = size, .buf_index = buf_index};
     }
 };
+static_assert(sizeof(FixedRegion) == 16);
 
-// ============================================================================
-// FixedBuffer: an exclusive lease on one registered buffer slot
-// ============================================================================
-// Movable, non-copyable and RAII: the slot goes back to its pool when the
-// lease is destroyed or explicitly released. Usable like a plain buffer
-// (Data()/Ptr()/Size()/First()/Subspan()/Slice(), span conversions), so ordinary
-// span code works on it.
+/// @brief Exclusive move-only RAII lease on one slot of a FixedBufferPool.
 class FixedBuffer {
 public:
     FixedBuffer() noexcept = default;
@@ -111,86 +66,39 @@ public:
 
     ~FixedBuffer() noexcept { Release(); }
 
-    /// @brief Return the slot to its pool. Idempotent.
     void Release() noexcept;
 
-    /// @brief True while the lease holds a slot.
-    [[nodiscard]] bool Valid() const noexcept { return pool_ != nullptr; }
     [[nodiscard]] explicit operator bool() const noexcept { return pool_ != nullptr; }
 
-    /// @brief View the leased memory as a mutable byte span.
-    [[nodiscard]] std::span<std::byte> Data() noexcept { return {data_, size_}; }
+    [[nodiscard]] std::span<std::byte> Span() noexcept { return {data_, size_}; }
+    [[nodiscard]] std::span<const std::byte> Span() const noexcept { return {data_, size_}; }
 
-    /// @brief View the leased memory as a const byte span.
-    [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data_, size_}; }
-
-    [[nodiscard]] std::byte* Ptr() noexcept { return data_; }
-    [[nodiscard]] const std::byte* Ptr() const noexcept { return data_; }
-    [[nodiscard]] size_t Size() const noexcept { return size_; }
-
-    /// @brief The first n bytes of the slot. Same contract as std::span::first.
-    template <typename Self>
-    [[nodiscard]] auto First(this Self&& self, const size_t n) noexcept {
-        TINYIO_CHECK(n <= self.size_)
-            << "FixedBuffer::first: n=" << n << " exceeds slot size " << self.size_;
-        return self.Data().first(n);
-    }
-
-    /// @brief The sub-range [off, off+n) of the slot. Same contract as std::span::subspan.
-    template <typename Self>
-    [[nodiscard]] auto Subspan(this Self&& self, const size_t off, const size_t n) noexcept {
-        TINYIO_CHECK(off <= self.size_ && n <= self.size_ - off)
-            << "FixedBuffer::subspan: [" << off << ", " << off << "+" << n << ") outside slot of "
-            << self.size_;
-        return self.Data().subspan(off, n);
-    }
-
-    /// @brief Create a mutable registered sub-slice [off, off+n) for Read / Write.
-    /// @code
-    ///   TRY(n, io.Read(fd, buf.Slice(4096, 8192), file_offset));
-    /// @endcode
     template <typename Self>
     [[nodiscard]] auto Slice(this Self&& self, const size_t off, const size_t n) noexcept {
         self.ValidateSlice(off, n);
         using Region = std::conditional_t<std::is_const_v<std::remove_reference_t<Self>>,
                                           ConstFixedRegion, FixedRegion>;
         return Region{
-#ifndef NDEBUG
-            .pool = self.pool_,
-#endif
             .data = self.data_ + off,
             .size = static_cast<uint32_t>(n),
             .buf_index = self.Index(),
         };
     }
 
-    /// @brief Explicit span conversions for span-taking APIs.
-    [[nodiscard]] explicit operator std::span<std::byte>() noexcept { return Data(); }
-    [[nodiscard]] explicit operator std::span<const std::byte>() const noexcept { return Data(); }
-
-    /// @brief Explicit conversions to a full-slot region.
-    ///
-    /// Explicit so whole-buffer and region overloads of Read / Write
-    /// remain unambiguous.
-    [[nodiscard]] explicit operator FixedRegion() noexcept { return Slice(0, size_); }
-    [[nodiscard]] explicit operator ConstFixedRegion() const noexcept { return Slice(0, size_); }
-
-    /// @brief The slot's ordinal within its pool, in [0, Capacity()).
-    [[nodiscard]] uint32_t Ordinal() const noexcept { return ordinal_; }
-
-    /// @brief The pool that owns this slot.
-    [[nodiscard]] FixedBufferPool* Pool() const noexcept { return pool_; }
-
-    /// @brief The io_uring registered-buffer index (the SQE buf_index) of the slot.
-    [[nodiscard]] uint16_t Index() const noexcept;
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    [[nodiscard]] operator FixedRegion() noexcept { return Slice(0, size_); }
+    // NOLINTNEXTLINE(google-explicit-constructor)
+    [[nodiscard]] operator ConstFixedRegion() const noexcept { return Slice(0, size_); }
 
 private:
     friend class FixedBufferPool;
 
+    [[nodiscard]] uint16_t Index() const noexcept;
+
     void ValidateSlice(const size_t off, const size_t n) const noexcept {
-        TINYIO_CHECK(pool_ != nullptr) << "FixedBuffer::slice on an empty lease";
+        TINYIO_CHECK(pool_ != nullptr) << "FixedBuffer::Slice on an empty lease";
         TINYIO_CHECK(off <= size_ && n > 0 && n <= size_ - off)
-            << "FixedBuffer::slice: [" << off << ", " << off << "+" << n << ") outside slot of "
+            << "FixedBuffer::Slice: [" << off << ", " << off << "+" << n << ") outside slot of "
             << size_;
     }
 
@@ -203,9 +111,18 @@ private:
     uint32_t ordinal_ = 0;
 };
 
-// ============================================================================
-// FixedBufferPool: a registered buffer pool
-// ============================================================================
+/// @brief Fixed-size buffer pool carved from a 2 MiB-aligned THP mapping.
+///
+/// Lifetime: declare FixedBufferPool BEFORE IO so ~IO() cancels & drains all
+/// in-flight DMA and unregisters buffers before ~FixedBufferPool() munmaps.
+///
+/// @code
+///   FixedBufferPool pool(4096, 512);  // constructed 1st -> destroyed LAST
+///   IO io(0, IoOptions{});            // ~IO() drains & unregisters before ~pool
+///   std::vector<iovec> iovs;
+///   pool.AppendRegions(iovs);
+///   TRY_VOID(io.RegisterBuffers(iovs));
+/// @endcode
 class FixedBufferPool {
 public:
     static constexpr size_t k_one_gib = 1ULL << 30U;                // 1,073,741,824 bytes
@@ -224,6 +141,15 @@ public:
 
     uint16_t AppendRegions(std::vector<iovec>& table);
 
+    [[nodiscard]] size_t SlotSize() const noexcept { return slot_size_; }
+    [[nodiscard]] uint32_t Capacity() const noexcept { return slots_; }
+    [[nodiscard]] uint32_t Available() const noexcept {
+        return static_cast<uint32_t>(free_slots_.size());
+    }
+
+private:
+    friend class FixedBuffer;
+
     [[nodiscard]] uint16_t RegistrationIndex(const std::byte* ptr) const noexcept {
         TINYIO_CHECK(ptr >= base_ && ptr < base_ + total_bytes_)
             << "RegistrationIndex on a pointer outside the pool mapping";
@@ -232,23 +158,6 @@ public:
         TINYIO_CHECK(index <= 65535) << "registered buffer index overflows the SQE buf_index field";
         return static_cast<uint16_t>(index);
     }
-
-    void SetOwner(IO* io) noexcept { owner_ = io; }
-    [[nodiscard]] IO* Owner() const noexcept { return owner_; }
-    void MarkRegistered() noexcept { registered_ = true; }
-    [[nodiscard]] bool Registered() const noexcept { return registered_; }
-    [[nodiscard]] size_t SlotSize() const noexcept { return slot_size_; }
-    [[nodiscard]] uint32_t Capacity() const noexcept { return slots_; }
-    [[nodiscard]] uint32_t Available() const noexcept {
-        return static_cast<uint32_t>(free_slots_.size());
-    }
-
-    [[nodiscard]] std::byte* Base() const noexcept { return base_; }
-    [[nodiscard]] size_t TotalBytes() const noexcept { return total_bytes_; }
-    [[nodiscard]] size_t AllocatedBytes() const noexcept { return allocated_bytes_; }
-
-private:
-    friend class FixedBuffer;
 
     void Release(uint32_t ordinal) noexcept;
 
@@ -263,9 +172,7 @@ private:
     size_t total_bytes_ = 0;
     size_t allocated_bytes_ = 0;
     uint16_t first_index_ = 0;
-    bool registered_ = false;
     std::vector<uint32_t> free_slots_;
-    IO* owner_ = nullptr;
 };
 
 }  // namespace tinyio

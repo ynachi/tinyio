@@ -238,15 +238,17 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
             samples_for(ops_for_fiber(total_ops, depth, index), latency_every));
     }
     // A tinyio::IO owns its ring and is single-use: one IO per phase.
+    tinyio::FixedBufferPool pool(kBlockSize, static_cast<std::uint32_t>(depth));
     tinyio::IoOptions opts;
     if (flags != 0) {
         opts.additional_uring_flags = flags;
     }
-    opts.buffer_pools = {tinyio::BufferPoolConfig{
-        .slot_size = kBlockSize,
-        .slots = static_cast<std::uint32_t>(depth),
-    }};
     tinyio::IO io(0, opts);
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    if (auto reg = io.RegisterBuffers(iovs); !reg) {
+        throw std::runtime_error("register_buffers failed: " + reg.error().Message());
+    }
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
         tinyio::TaskGroup<void> group(fio);
         for (std::size_t index = 0; index < depth; ++index) {
@@ -258,7 +260,7 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
             Worker* const worker = &workers[index];
             (void)group.Spawn([&, worker, index, file_index, count,
                                latency_every](tinyio::IO& io2) noexcept {
-                auto buf = io2.TakeFixedBuffer(kBlockSize);
+                auto buf = pool.Take();
                 if (!buf.has_value()) {
                     ++worker->errors;
                     return;
@@ -287,7 +289,8 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
                         ++worker->short_reads;
                         return;
                     }
-                    if (!verify(reinterpret_cast<const char*>(buf->Ptr()), block, kBlockSize)) {
+                    if (!verify(reinterpret_cast<const char*>(buf->Span().data()), block,
+                                kBlockSize)) {
                         ++worker->corrupt;
                     }
                 }

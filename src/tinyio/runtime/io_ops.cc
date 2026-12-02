@@ -18,57 +18,14 @@ Result<void> CheckOffset(const off_t offset, const char* op_name) noexcept {
     return {};
 }
 
-}  // namespace
-
-const FixedBufferPool* IO::BufferPool(const size_t slot_size) const noexcept {
-    return FindPool(slot_size);
-}
-
-FixedBufferPool* IO::FindPool(const size_t slot_size) const noexcept {
-    for (const auto& pool : buffer_pools_) {
-        if (pool->SlotSize() == slot_size) {
-            return pool.get();
-        }
-    }
-    return nullptr;
-}
-
-Result<FixedBufferPool*> IO::RequirePool(const size_t slot_size, const char* op_name) noexcept {
-    TINYIO_CHECK(!buffer_pools_.empty())
-        << op_name << ": no buffer pool configured (IoOptions::buffer_pools)";
-    // No fallback: a slot comes from the class of that exact size, or not at
-    // all. A full class never borrows from another one.
-    FixedBufferPool* pool = FindPool(slot_size);
-    if (pool == nullptr) {
-        return Error::FailErrno(ENOENT, op_name);
-    }
-    return pool;
-}
-
-#ifndef NDEBUG
-bool IO::OwnsPool(const FixedBufferPool* pool) const noexcept {
-    return pool != nullptr && pool->Owner() == this && pool->Registered();
-}
-#endif
-
-Result<FixedBuffer> IO::TakeFixedBuffer(const size_t slot_size) noexcept {
-    TRY(pool, RequirePool(slot_size, "take_fixed_buffer"));
-    return pool->Take();
-}
-
-Result<unsigned int> IO::FixedRegionRange(const ConstFixedRegion region,
-                                          const char* op_name) const noexcept {
-#ifndef NDEBUG
-    // The region names a pool, and only a pool of this runtime is registered
-    // with this ring.
-    TINYIO_CHECK(OwnsPool(region.Pool()))
-        << op_name << ": the buffer is not registered with this runtime";
-#endif
-    if (region.Size() == 0) {
+Result<unsigned int> FixedRegionRange(const ConstFixedRegion region, const char* op_name) noexcept {
+    if (region.data == nullptr || region.size == 0) {
         return Error::FailErrno(EINVAL, op_name);
     }
-    return static_cast<unsigned int>(std::min<size_t>(region.Size(), k_max_rw_len));
+    return static_cast<unsigned int>(std::min<size_t>(region.size, k_max_rw_len));
 }
+
+}  // namespace
 
 Result<void> IO::Close(const int fd) noexcept {
     return Syscall<void>("close", [&](io_uring_sqe* sqe) { io_uring_prep_close(sqe, fd); });
@@ -180,19 +137,16 @@ Result<uint32_t> Timed::Poll(const UniqueFd& fd, const unsigned poll_mask) const
 // ======================= IO Methods ==========================================
 //
 
-Result<uint32_t> IO::Read(const UniqueFd& fd, FixedRegion region,
-                          const off_t file_offset) noexcept {
+Result<uint32_t> IO::Read(const UniqueFd& fd, FixedRegion region, const off_t file_offset,
+                          const int rw_flags) noexcept {
     TRY_VOID(CheckOffset(file_offset, "read"));
     TRY(const safe_len, FixedRegionRange(region, "read"));
     return Syscall("read", [&](io_uring_sqe* sqe) {
-        io_uring_prep_read_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
+        io_uring_prep_read_fixed(sqe, fd.Get(), region.data, safe_len,
                                  static_cast<std::uint64_t>(file_offset),
-                                 static_cast<int>(region.Index()));
+                                 static_cast<int>(region.buf_index));
+        sqe->rw_flags = static_cast<__kernel_rwf_t>(rw_flags);
     });
-}
-
-Result<uint32_t> IO::Read(const UniqueFd& fd, FixedBuffer& buf, const off_t file_offset) noexcept {
-    return Read(fd, static_cast<FixedRegion>(buf), file_offset);
 }
 
 Result<uint32_t> IO::Write(const UniqueFd& fd, const ConstFixedRegion region,
@@ -200,16 +154,11 @@ Result<uint32_t> IO::Write(const UniqueFd& fd, const ConstFixedRegion region,
     TRY_VOID(CheckOffset(file_offset, "write"));
     TRY(const safe_len, FixedRegionRange(region, "write"));
     return Syscall("write", [&](io_uring_sqe* sqe) {
-        io_uring_prep_write_fixed(sqe, fd.Get(), region.Ptr(), safe_len,
+        io_uring_prep_write_fixed(sqe, fd.Get(), region.data, safe_len,
                                   static_cast<std::uint64_t>(file_offset),
-                                  static_cast<int>(region.Index()));
+                                  static_cast<int>(region.buf_index));
         sqe->rw_flags = static_cast<__kernel_rwf_t>(rw_flags);
     });
-}
-
-Result<uint32_t> IO::Write(const UniqueFd& fd, const FixedBuffer& buf, const off_t file_offset,
-                           const int rw_flags) noexcept {
-    return Write(fd, static_cast<ConstFixedRegion>(buf), file_offset, rw_flags);
 }
 
 Result<void> IO::Fsync(const UniqueFd& fd, const bool datasync) noexcept {

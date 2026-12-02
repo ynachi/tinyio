@@ -105,20 +105,6 @@ struct IoOptions {
 
     /// Total number of fibers which can be recycle
     std::size_t max_idle_fibers = 1024;
-
-    /// The runtime's fixed buffer pools: one per size class.
-    ///
-    /// Every entry is an independent class with its own slot size. The runtime
-    /// maps each pool and registers all of them with the ring at construction;
-    /// an empty list leaves the fixed-buffer API unavailable.
-    ///
-    /// A request never falls back to another class: a slot is only ever taken
-    /// from the class whose slot size was asked for. A class with no free slot
-    /// fails with EAGAIN instead of borrowing from a neighbour.
-    ///
-    /// Registered pages are pinned: without CAP_IPC_LOCK they count against
-    /// RLIMIT_MEMLOCK (`ulimit -l`), and construction throws ENOMEM past it.
-    std::vector<BufferPoolConfig> buffer_pools{};
 };
 
 class IO final {
@@ -126,10 +112,10 @@ class IO final {
     friend class Timed;
 
 public:
-    /// Sets up the ring (created disabled), the default stack arena and the
-    /// configured buffer pools. Any thread may construct it: the thread that
-    /// first calls Run() or RunUntilDone() becomes its owner. Throws on an
-    /// invalid option or when the ring cannot be set up.
+    /// Sets up the ring (created disabled) and the default stack arena. Any
+    /// thread may construct it: the thread that first calls Run() or
+    /// RunUntilDone() becomes its owner. Throws on an invalid option or when
+    /// the ring cannot be set up.
     explicit IO(uint32_t id, const IoOptions& opts);
 
     /// Destroys the runtime and releases ring resources and all fiber stacks.
@@ -259,28 +245,13 @@ public:
         return stopping_.load(std::memory_order_acquire);
     }
 
-    /// @name Fixed buffers
+    /// Register @p regions once at startup (<= IOV_MAX = 1024), before Run().
     ///
-    /// A fixed buffer is a slot of one of the runtime's pools
-    /// (IoOptions::buffer_pools). Every pool is a size class with its own slot
-    /// size; the pools are registered with the ring at construction, so a read
-    /// or a write can name the slot instead of an address and the kernel does
-    /// not have to copy through a bounce buffer.
-    ///@{
-
-    /// The pool whose slots are @p slot_size bytes, or nullptr when the
-    /// runtime has no class of that size.
-    [[nodiscard]] const FixedBufferPool* BufferPool(size_t slot_size) const noexcept;
-
-    /// How many size classes the runtime has.
-    [[nodiscard]] size_t BufferPoolCount() const noexcept { return buffer_pools_.size(); }
-
-    /// Take a slot of @p slot_size bytes without blocking.
-    ///
-    /// @return The slot, or EAGAIN when that class is exhausted, or ENOENT
-    ///         when the runtime has no class of that size.
-    /// @note Aborts when the runtime has no pool at all.
-    [[nodiscard]] Result<FixedBuffer> TakeFixedBuffer(size_t slot_size) noexcept;
+    /// Registered pages are pinned (count against RLIMIT_MEMLOCK unless the
+    /// process has CAP_IPC_LOCK) and are synchronously unregistered in ~IO()
+    /// after all in-flight operations drain. Declare owning FixedBufferPool(s)
+    /// BEFORE IO so they outlive ~IO().
+    [[nodiscard]] Result<void> RegisterBuffers(std::span<const iovec> regions) noexcept;
 
     // =====
     // IO Methods
@@ -309,36 +280,18 @@ public:
     /// in the SQE's rw_flags field.
     ///
     /// @code
-    /// TRY(buf, fio.TakeFixedBuffer(65536));
+    /// TRY(buf, pool.Take());
     /// TRY(n, fio.Write(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
     [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, ConstFixedRegion region,
                                          off_t file_offset = -1, int rw_flags = 0) noexcept;
 
-    /// Write the whole contents of @p buf to @p fd starting at @p file_offset.
-    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, const FixedBuffer& buf,
-                                         off_t file_offset = -1, int rw_flags = 0) noexcept;
-
     /// Read from @p fd starting at @p file_offset into a registered region.
     ///
     /// Pass @p file_offset = -1 to use the file's current position.
+    /// @p rw_flags are the preadv2 flags; they ride in the SQE's rw_flags field.
     [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, FixedRegion region,
-                                        off_t file_offset = -1) noexcept;
-
-    /// Read up to @p buf.Size() bytes from @p fd into @p buf starting at @p file_offset.
-    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, FixedBuffer& buf,
-                                        off_t file_offset = -1) noexcept;
-
-    /// Rejects calls written for the removed (fd, buf, len) shape: an unsigned
-    /// length there would otherwise bind to @p file_offset and silently read
-    /// the whole slot at the wrong offset. Pass an off_t offset, or
-    /// buf.Slice(0, len) for a partial transfer. A literal 0 or -1 is an int
-    /// and still selects the off_t overload.
-    template <std::unsigned_integral U>
-    Result<uint32_t> Read(const UniqueFd&, FixedBuffer&, U) = delete;
-    /// Same guard for the whole-buffer Write().
-    template <std::unsigned_integral U>
-    Result<uint32_t> Write(const UniqueFd&, const FixedBuffer&, U, int = 0) = delete;
+                                        off_t file_offset = -1, int rw_flags = 0) noexcept;
 
     /// Flush pending writes on @p fd to the storage device.
     ///
@@ -651,6 +604,7 @@ private:
     bool drain_to_completion_{false};
     bool ring_initialized_{false};
     bool is_activated_{false};
+    bool buffers_registered_{false};
 
     // -----------------------------------------------------------------------
     // 2. Cross-thread Post() / Wake() state (own cache line to stop false sharing)
@@ -672,9 +626,6 @@ private:
     /// Every fiber this runtime owns, running, waiting or idle. Unordered:
     /// removal swaps the last fiber into the hole (Fiber::all_fibers_index).
     std::vector<detail::fiber::Fiber*> all_fibers_;
-    /// The fixed buffer pools, one per size class, registered with the ring
-    /// (IoOptions::buffer_pools). Held by pointer so leases stay address-stable.
-    std::vector<std::unique_ptr<FixedBufferPool>> buffer_pools_;
     /// Slab-backed stack arena for default-sized fibers (and extra arenas for
     /// custom SpawnWithStack() sizes). Fibers are embedded above stack.high.
     std::unique_ptr<detail::stack::StackArena> default_stack_arena_;
@@ -720,23 +671,6 @@ private:
 
     /// Initializes the io_uring instance and validates required opcodes.
     [[nodiscard]] Result<void> Initialize() noexcept;
-
-    /// The pool whose slots are @p slot_size bytes, or nullptr when the
-    /// runtime has no class of that size.
-    [[nodiscard]] FixedBufferPool* FindPool(size_t slot_size) const noexcept;
-    [[nodiscard]] Result<FixedBufferPool*> RequirePool(size_t slot_size,
-                                                       const char* op_name) noexcept;
-
-    /// Checks that @p region names a slot of one of this runtime's pools
-    /// (aborts if not) and returns the transfer length; EINVAL for an empty
-    /// region.
-    [[nodiscard]] Result<unsigned int> FixedRegionRange(ConstFixedRegion region,
-                                                        const char* op_name) const noexcept;
-
-#ifndef NDEBUG
-    /// True when @p pool is one of this runtime's pools.
-    [[nodiscard]] bool OwnsPool(const FixedBufferPool* pool) const noexcept;
-#endif
 
     /// Cancels every in-flight request with one SQE, then drives the loop to
     /// quiescence.
