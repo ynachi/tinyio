@@ -55,7 +55,7 @@ Result<void> RunClient(IO& io, const uint64_t thread_id, const uint64_t client_i
         const auto reply = std::span{buf}.first(msg.size());
         TRY_LOG_ERR_VOID(io.RecvExact(sock, reply), "recv from server");
 
-        const std::string_view rec_msg(reinterpret_cast<const char*>(buf), msg.size());
+        const std::string_view rec_msg(reinterpret_cast<const char*>(buf.data()), msg.size());
         if (rec_msg != msg) {
             return tinyio::Error::FailErrno(EBADMSG, "corrupted message");
         }

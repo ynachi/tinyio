@@ -12,20 +12,19 @@
 #include <functional>
 #include <memory>
 #include <new>
-#include <optional>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <liburing.h>
+#include <liburing/io_uring.h>
 
 #include "tinyio/check.hpp"
 #include "tinyio/detail/fiber.hpp"
 #include "tinyio/detail/ring_buffer.hpp"
 #include "tinyio/detail/timer_wheel.hpp"
 #include "tinyio/error.hpp"
-#include "tinyio/logging.hpp"
 #include "tinyio/net/fd.hpp"
 #include "tinyio/runtime/buffer_pool.hpp"
 
@@ -50,8 +49,9 @@ inline constexpr unsigned k_uring_default_additional_flag =
     IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
 
 /// These are mandatory base flags
-inline constexpr unsigned k_uring_base_flags =
-    IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED;
+inline constexpr unsigned k_uring_base_flags = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP |
+                                               IORING_SETUP_R_DISABLED | IORING_SETUP_NO_SQARRAY |
+                                               IORING_SETUP_SUBMIT_ALL;
 
 /// The largest length io_uring accepts for a single read or write.
 inline constexpr size_t k_max_rw_len = 0x7ffff000;

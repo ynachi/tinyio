@@ -16,7 +16,6 @@
 #include <sstream>
 #include <stop_token>
 #include <system_error>
-#include <thread>
 
 #include <gtest/gtest.h>
 
@@ -312,8 +311,8 @@ TEST(IOCorrectnessTest, BindSharedSharesPort) {
 }
 
 TEST(IOCorrectnessTest, MaxTimeoutDoesNotOverflowAndExpireImmediately) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd(sv[0]);
     UniqueFd wfd(sv[1]);
 
@@ -347,6 +346,7 @@ TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
 }
 
 TEST(IOCorrectnessTest, ErrorCompactAndInterop) {
+
     Error ok;
     EXPECT_FALSE(static_cast<bool>(ok));
     EXPECT_EQ(ok.Value(), 0);
@@ -370,6 +370,17 @@ TEST(IOCorrectnessTest, ErrorCompactAndInterop) {
     const std::string formatted = std::format("{}", e1);
     EXPECT_EQ(oss.str(), formatted);
     EXPECT_NE(formatted.find("[open]"), std::string::npos);
+
+    EXPECT_EQ(e1, EINVAL);
+    EXPECT_EQ(EINVAL, e1);
+    EXPECT_NE(e1, EBUSY);
+
+    constexpr Error ce = Error::FromErrno(EINVAL, "open");
+    static_assert(static_cast<bool>(ce));
+    static_assert(ce.Value() == EINVAL);
+    static_assert(ce.Context() == "open");
+    static_assert(ce == EINVAL);
+    static_assert(ce == std::errc::invalid_argument);
 }
 
 TEST(IOCorrectnessTest, SetSocketOptionAndOptions) {
@@ -390,8 +401,8 @@ TEST(IOCorrectnessTest, SetSocketOptionAndOptions) {
 }
 
 TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd a{sv[0]};
     UniqueFd b{sv[1]};
 
@@ -435,8 +446,8 @@ TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
     // Send on a socket whose peer closed fails cleanly with EPIPE (MSG_NOSIGNAL
     // prevents SIGPIPE process termination). Passing other flags must not drop
     // MSG_NOSIGNAL: without it the second Send would kill the test process.
-    int sv2[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2), 0);
+    std::array<int, 2> sv2{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2.data()), 0);
     UniqueFd writer{sv2[0]};
     UniqueFd closed_reader{sv2[1]};
     closed_reader.Reset();
@@ -456,8 +467,8 @@ TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
 TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
     // 1. RecvExact cumulative timeout
     {
-        int sv[2]{-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+        std::array<int, 2> sv{-1, -1};
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
         UniqueFd rfd{sv[0]};
         UniqueFd wfd{sv[1]};
 
@@ -491,8 +502,8 @@ TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
 
     // 2. SendAll cumulative timeout
     {
-        int sv[2]{-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+        std::array<int, 2> sv{-1, -1};
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
         UniqueFd rfd{sv[0]};
         UniqueFd wfd{sv[1]};
 
@@ -546,8 +557,8 @@ static_assert(!HasFsync<Timed>);
 }  // namespace
 
 TEST(IOCorrectnessTest, TimedHandleSharedDeadlineAcrossCalls) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
@@ -590,8 +601,8 @@ TEST(IOCorrectnessTest, TimedHandleSharedDeadlineAcrossCalls) {
 }
 
 TEST(IOCorrectnessTest, ExpiredHandleFailsFastWithoutSubmitting) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
@@ -638,8 +649,8 @@ TEST(IOCorrectnessTest, ExpiredHandleFailsFastWithoutSubmitting) {
 }
 
 TEST(IOCorrectnessTest, OneMsTimerPrecision) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
@@ -663,8 +674,8 @@ TEST(IOCorrectnessTest, OneMsTimerPrecision) {
 }
 
 TEST(IOCorrectnessTest, TimedHandleTightening) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
@@ -698,8 +709,8 @@ TEST(IOCorrectnessTest, TimedHandleTightening) {
 }
 
 TEST(IOCorrectnessTest, DeadlineWithSteadyClock) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
@@ -723,8 +734,8 @@ TEST(IOCorrectnessTest, DeadlineWithSteadyClock) {
 }
 
 TEST(IOCorrectnessTest, TimedOutRecvDoesNotHoldUpRunUntilDone) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
