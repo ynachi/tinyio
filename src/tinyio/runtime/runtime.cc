@@ -132,13 +132,6 @@ IO::~IO() noexcept {
         wake_fd_ = -1;
     }
 
-    // Detach the pools before the fibers go away: a fiber parked on a slot
-    // points at memory that is about to be freed, so the pool must not try to
-    // unpark it afterwards.
-    for (auto& pool : buffer_pools_) {
-        pool->Detach();
-    }
-
     // Release all fiber stacks and Fiber objects (both live and idle).
     DestroyAllFibers();
 }
@@ -279,8 +272,7 @@ void IO::DriveToQuiescence(const char* who) noexcept {
 
 void IO::AbortIfParkedFibers() const noexcept {
     // Called once quiesced: nothing ready, nothing in flight. A fiber still
-    // live is parked on a sync primitive or on the buffer pool, and nothing
-    // can ever wake it.
+    // live is parked on a sync primitive, and nothing can ever wake it.
     if (live_fibers_ == 0) {
         return;
     }
@@ -288,7 +280,7 @@ void IO::AbortIfParkedFibers() const noexcept {
     // Name the culprit: every parked fiber records what it is waiting on, so
     // the report says "1 on Mutex (fiber 4)" instead of a count plus guesses.
     // Grouped by WaitKind, in enum order.
-    constexpr auto k_kinds = static_cast<size_t>(detail::fiber::WaitKind::buffer_pool) + 1;
+    constexpr auto k_kinds = static_cast<size_t>(detail::fiber::WaitKind::task_group) + 1;
     std::array<std::string, k_kinds> ids;
     std::array<size_t, k_kinds> counts{};
     for (const detail::fiber::Fiber* fiber : all_fibers_) {

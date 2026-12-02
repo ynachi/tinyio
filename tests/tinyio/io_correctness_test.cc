@@ -114,7 +114,9 @@ TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
 
         // A zero-length region targeting a registered pool is rejected with EINVAL.
         FixedRegion empty_region{
+#ifndef NDEBUG
             .pool = fixed_buf.Pool(),
+#endif
             .data = fixed_buf.Ptr(),
             .size = 0,
             .buf_index = fixed_buf.Index(),
@@ -346,7 +348,6 @@ TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
 }
 
 TEST(IOCorrectnessTest, ErrorCompactAndInterop) {
-
     Error ok;
     EXPECT_FALSE(static_cast<bool>(ok));
     EXPECT_EQ(ok.Value(), 0);
@@ -468,7 +469,8 @@ TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
     // 1. RecvExact cumulative timeout
     {
         std::array<int, 2> sv{-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()),
+                  0);
         UniqueFd rfd{sv[0]};
         UniqueFd wfd{sv[1]};
 
@@ -503,7 +505,8 @@ TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
     // 2. SendAll cumulative timeout
     {
         std::array<int, 2> sv{-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()),
+                  0);
         UniqueFd rfd{sv[0]};
         UniqueFd wfd{sv[1]};
 

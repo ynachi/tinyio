@@ -5,11 +5,11 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
 #include "tinyio/check.hpp"
-#include "tinyio/detail/fiber.hpp"
 #include "tinyio/error.hpp"
 
 namespace tinyio {
@@ -32,35 +32,50 @@ class FixedBufferPool;
 // by const FixedBuffers (valid for Write); FixedRegion is produced by
 // mutable FixedBuffers (valid for both Read and Write).
 struct ConstFixedRegion {
+#ifndef NDEBUG
     const FixedBufferPool* pool = nullptr;
+#endif
     const std::byte* data = nullptr;
-    size_t size = 0;
+    uint32_t size = 0;
     uint16_t buf_index = 0;
 
     [[nodiscard]] const std::byte* Ptr() const noexcept { return data; }
-    [[nodiscard]] size_t Size() const noexcept { return size; }
+    [[nodiscard]] uint32_t Size() const noexcept { return size; }
     [[nodiscard]] uint16_t Index() const noexcept { return buf_index; }
+#ifndef NDEBUG
     [[nodiscard]] const FixedBufferPool* Pool() const noexcept { return pool; }
+#endif
     [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data, size}; }
 };
 
 struct FixedRegion {
+#ifndef NDEBUG
     const FixedBufferPool* pool = nullptr;
+#endif
     std::byte* data = nullptr;
-    size_t size = 0;
+    uint32_t size = 0;
     uint16_t buf_index = 0;
 
     [[nodiscard]] std::byte* Ptr() noexcept { return data; }
     [[nodiscard]] const std::byte* Ptr() const noexcept { return data; }
-    [[nodiscard]] size_t Size() const noexcept { return size; }
+    [[nodiscard]] uint32_t Size() const noexcept { return size; }
     [[nodiscard]] uint16_t Index() const noexcept { return buf_index; }
+#ifndef NDEBUG
     [[nodiscard]] const FixedBufferPool* Pool() const noexcept { return pool; }
+#endif
     [[nodiscard]] std::span<std::byte> Data() noexcept { return {data, size}; }
     [[nodiscard]] std::span<const std::byte> Data() const noexcept { return {data, size}; }
 
     // NOLINTNEXTLINE(google-explicit-constructor)
     [[nodiscard]] operator ConstFixedRegion() const noexcept {
-        return {.pool = pool, .data = data, .size = size, .buf_index = buf_index};
+        return {
+#ifndef NDEBUG
+            .pool = pool,
+#endif
+            .data = data,
+            .size = size,
+            .buf_index = buf_index,
+        };
     }
 };
 
@@ -134,27 +149,18 @@ public:
     /// @code
     ///   TRY(n, io.Read(fd, buf.Slice(4096, 8192), file_offset));
     /// @endcode
-    [[nodiscard]] FixedRegion Slice(const size_t off, const size_t n) noexcept {
-        ValidateSlice(off, n);
-        return FixedRegion{
-            .pool = pool_,
-            .data = data_ + off,
-            .size = n,
-            .buf_index = Index(),
-        };
-    }
-
-    /// @brief Create a read-only registered sub-slice [off, off+n) for Write.
-    /// @code
-    ///   TRY(n, io.Write(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
-    /// @endcode
-    [[nodiscard]] ConstFixedRegion Slice(const size_t off, const size_t n) const noexcept {
-        ValidateSlice(off, n);
-        return ConstFixedRegion{
-            .pool = pool_,
-            .data = data_ + off,
-            .size = n,
-            .buf_index = Index(),
+    template <typename Self>
+    [[nodiscard]] auto Slice(this Self&& self, const size_t off, const size_t n) noexcept {
+        self.ValidateSlice(off, n);
+        using Region = std::conditional_t<std::is_const_v<std::remove_reference_t<Self>>,
+                                          ConstFixedRegion, FixedRegion>;
+        return Region{
+#ifndef NDEBUG
+            .pool = self.pool_,
+#endif
+            .data = self.data_ + off,
+            .size = static_cast<uint32_t>(n),
+            .buf_index = self.Index(),
         };
     }
 
@@ -215,14 +221,6 @@ public:
     FixedBufferPool& operator=(FixedBufferPool&&) = delete;
 
     [[nodiscard]] Result<FixedBuffer> Take() noexcept;
-    [[nodiscard]] Result<FixedBuffer> Acquire(IO& io) noexcept;
-    void Close() noexcept;
-
-    void Detach() noexcept {
-        owner_ = nullptr;
-        registered_ = false;
-        waiters_.Clear();
-    }
 
     uint16_t AppendRegions(std::vector<iovec>& table);
 
@@ -244,21 +242,13 @@ public:
     [[nodiscard]] uint32_t Available() const noexcept {
         return static_cast<uint32_t>(free_slots_.size());
     }
-    [[nodiscard]] size_t Waiting() const noexcept { return waiters_.Size(); }
-    [[nodiscard]] bool Closed() const noexcept { return closed_; }
+
     [[nodiscard]] std::byte* Base() const noexcept { return base_; }
     [[nodiscard]] size_t TotalBytes() const noexcept { return total_bytes_; }
     [[nodiscard]] size_t AllocatedBytes() const noexcept { return allocated_bytes_; }
 
 private:
     friend class FixedBuffer;
-
-    struct WaitNode {
-        detail::fiber::Fiber* fiber = nullptr;
-        WaitNode* next = nullptr;
-        uint32_t handed_slot = 0;
-        bool has_handed_slot = false;
-    };
 
     void Release(uint32_t ordinal) noexcept;
 
@@ -273,10 +263,8 @@ private:
     size_t total_bytes_ = 0;
     size_t allocated_bytes_ = 0;
     uint16_t first_index_ = 0;
-    bool closed_ = false;
     bool registered_ = false;
     std::vector<uint32_t> free_slots_;
-    detail::fiber::IntrusiveQueue<WaitNode> waiters_;
     IO* owner_ = nullptr;
 };
 

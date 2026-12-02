@@ -45,30 +45,29 @@ Result<FixedBufferPool*> IO::RequirePool(const size_t slot_size, const char* op_
     return pool;
 }
 
+#ifndef NDEBUG
 bool IO::OwnsPool(const FixedBufferPool* pool) const noexcept {
     return pool != nullptr && pool->Owner() == this && pool->Registered();
 }
+#endif
 
 Result<FixedBuffer> IO::TakeFixedBuffer(const size_t slot_size) noexcept {
     TRY(pool, RequirePool(slot_size, "take_fixed_buffer"));
     return pool->Take();
 }
 
-Result<FixedBuffer> IO::AcquireFixedBuffer(const size_t slot_size) noexcept {
-    TRY(pool, RequirePool(slot_size, "acquire_fixed_buffer"));
-    return pool->Acquire(*this);
-}
-
 Result<unsigned int> IO::FixedRegionRange(const ConstFixedRegion region,
                                           const char* op_name) const noexcept {
+#ifndef NDEBUG
     // The region names a pool, and only a pool of this runtime is registered
     // with this ring.
     TINYIO_CHECK(OwnsPool(region.Pool()))
         << op_name << ": the buffer is not registered with this runtime";
+#endif
     if (region.Size() == 0) {
         return Error::FailErrno(EINVAL, op_name);
     }
-    return static_cast<unsigned int>(std::min(region.Size(), k_max_rw_len));
+    return static_cast<unsigned int>(std::min<size_t>(region.Size(), k_max_rw_len));
 }
 
 Result<void> IO::Close(const int fd) noexcept {

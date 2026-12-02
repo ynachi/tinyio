@@ -3,13 +3,11 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <chrono>
 #include <concepts>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <optional>
 #include <set>
 #include <system_error>
 #include <type_traits>
@@ -37,12 +35,6 @@ IoOptions WithPools(const std::vector<BufferPoolConfig>& pools) {
     opts.buffer_pools = pools;
     return opts;
 }
-
-// A runtime with a single 4 KiB slot: every handoff is observable.
-class FixedBufferPoolFiberTest : public ::testing::Test {
-protected:
-    IO io_{0, WithPool(4096, 1)};
-};
 
 }  // namespace
 
@@ -312,6 +304,7 @@ TEST(FixedBufferPoolDeathTest, RegistrationIndexOutsideMappingTerminates) {
                  "outside the pool mapping");
 }
 
+#ifndef NDEBUG
 // The kernel resolves the buf_index against the registered table, so a lease
 // from a pool this runtime does not know about names the wrong buffer. That
 // is a programming error, not an I/O failure: it terminates.
@@ -325,161 +318,7 @@ TEST(FixedBufferPoolDeathTest, ReadOnAnUnregisteredPoolTerminates) {
 
     EXPECT_DEATH((void)io.Read(UniqueFd{}, *buf, 0), "not registered with this runtime");
 }
-
-TEST(FixedBufferPoolDeathTest, ReadOnStandaloneAcquiredPoolTerminates) {
-    const auto run = [] {
-        IO io{0, WithPool(4096, 1)};
-        FixedBufferPool foreign{4096, 1};
-        (void)io.Spawn([&](IO& rt) noexcept {
-            auto buf = foreign.Acquire(rt);
-            ASSERT_TRUE(buf.has_value());
-            (void)rt.Read(UniqueFd{}, *buf, 0);
-        });
-        io.RunUntilDone();
-    };
-    EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGABRT), "not registered with this runtime");
-}
-
-// ---------------------------------------------------------------------------
-// Asynchronous acquisition (fiber driven)
-// ---------------------------------------------------------------------------
-
-// The holder takes the only slot, sleeps, then releases it: the release is
-// what wakes waiter #1, whose own release chains the wake to #2, then #3.
-TEST_F(FixedBufferPoolFiberTest, FifoWakeChain) {
-    std::vector<int> order;
-
-    (void)io_.Spawn([](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        EXPECT_TRUE(buf.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(10));
-        buf->Release();
-    });
-
-    for (int id = 1; id <= 3; ++id) {
-        (void)io_.Spawn([&order, id](IO& rt) noexcept {
-            auto buf = rt.AcquireFixedBuffer(4096);
-            EXPECT_TRUE(buf.has_value());
-            order.push_back(id);
-            buf->Release();
-        });
-    }
-
-    io_.RunUntilDone();
-
-    // Completions come out in spawn order despite the single slot.
-    EXPECT_EQ(order, (std::vector{1, 2, 3}));
-}
-
-// The releaser must not steal the slot it just handed to the woken waiter:
-// the slot is handed over, not put back on the free list.
-TEST_F(FixedBufferPoolFiberTest, ReleasedSlotIsHandedToTheWaiter) {
-    bool thief_blocked = false;
-    bool waiter_ok = false;
-
-    (void)io_.Spawn([&thief_blocked](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        EXPECT_TRUE(buf.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(10));
-        buf->Release();
-        // The slot went to the parked waiter, so the free list is empty.
-        auto stolen = rt.TakeFixedBuffer(4096);
-        thief_blocked = !stolen.has_value();
-    });
-
-    (void)io_.Spawn([&waiter_ok](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        waiter_ok = buf.has_value();
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(thief_blocked);
-    EXPECT_TRUE(waiter_ok);
-}
-
-// Closing a pool wakes every parked fiber with operation_canceled. The
-// runtime never closes its own pool, so this drives a standalone one.
-TEST_F(FixedBufferPoolFiberTest, CloseCancelsWaiters) {
-    FixedBufferPool pool(4096, 1);
-    bool holder_ok = false;
-    bool w1_canceled = false;
-    bool w1_code_ok = false;
-    bool w2_canceled = false;
-    bool w2_code_ok = false;
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        holder_ok = buf.has_value();
-        (void)rt.SleepForNs(std::chrono::milliseconds(5));
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        w1_canceled = !buf.has_value();
-        if (w1_canceled) {
-            w1_code_ok = buf.error() == std::errc::operation_canceled;
-        }
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        w2_canceled = !buf.has_value();
-        if (w2_canceled) {
-            w2_code_ok = buf.error() == std::errc::operation_canceled;
-        }
-    });
-
-    (void)io_.Spawn([&pool](IO& rt) noexcept {
-        (void)rt.SleepForNs(std::chrono::milliseconds(2));
-        pool.Close();
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(holder_ok);
-    EXPECT_TRUE(w1_canceled);
-    EXPECT_TRUE(w1_code_ok);
-    EXPECT_TRUE(w2_canceled);
-    EXPECT_TRUE(w2_code_ok);
-}
-
-// A slot handed to a parked waiter is the waiter's, even when the pool is
-// closed before the waiter gets to run: it must neither be lost in the
-// handoff queue nor turn into operation_canceled.
-TEST_F(FixedBufferPoolFiberTest, SlotHandedOverBeforeCloseReachesTheWaiter) {
-    FixedBufferPool pool(4096, 1);
-    bool waiter_got_slot = false;
-
-    (void)io_.Spawn([&pool](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        EXPECT_TRUE(buf.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(5));
-        buf->Release();  // handed to the parked waiter, which has not run yet
-        pool.Close();
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        waiter_got_slot = buf.has_value();
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(waiter_got_slot);
-    EXPECT_EQ(pool.Available(), 1u);
-}
-
-// A closed pool hands out nothing, not even to a fiber that asks later.
-TEST_F(FixedBufferPoolFiberTest, ClosedPoolHandsOutNothing) {
-    FixedBufferPool pool(4096, 2);
-    pool.Close();
-
-    auto buf = pool.Take();
-    ASSERT_FALSE(buf.has_value());
-    EXPECT_EQ(buf.error() == std::errc::operation_canceled, true);
-    EXPECT_TRUE(pool.Closed());
-}
+#endif
 
 // ---------------------------------------------------------------------------
 // Runtime level: one runtime, one pool
@@ -590,33 +429,17 @@ TEST(FixedBufferPoolRuntimeTest, DuplicateSlotSizeIsRejected) {
                  std::invalid_argument);
 }
 
-// A fiber waiting for a full class parks; it never wakes up with a slot of
-// another size.
-TEST_F(FixedBufferPoolFiberTest, AcquireOnAFullClassParksInsteadOfBorrowing) {
-    bool acquired = false;
-    size_t acquired_size = 0;
-
-    (void)io_.Spawn([](IO& rt) noexcept {
-        auto held = rt.TakeFixedBuffer(4096);
-        EXPECT_TRUE(held.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(20));
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        acquired = buf.has_value();
-        acquired_size = buf.has_value() ? buf->Size() : 0;
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(acquired);
-    EXPECT_EQ(acquired_size, 4096u);
-}
-
 // ---------------------------------------------------------------------------
 // FixedRegion: a sub-slice of a leased slot
 // ---------------------------------------------------------------------------
+
+#ifdef NDEBUG
+static_assert(sizeof(FixedRegion) == 16);
+static_assert(sizeof(ConstFixedRegion) == 16);
+#else
+static_assert(sizeof(FixedRegion) == 24);
+static_assert(sizeof(ConstFixedRegion) == 24);
+#endif
 
 TEST(FixedRegionTest, SliceStaysInsideTheSlot) {
     IO io{0, WithPool(65536, 2)};
@@ -627,7 +450,9 @@ TEST(FixedRegionTest, SliceStaysInsideTheSlot) {
     auto region = buf->Slice(4096, 8192);
     EXPECT_EQ(region.Size(), 8192u);
     EXPECT_EQ(region.Ptr(), buf->Ptr() + 4096);
+#ifndef NDEBUG
     EXPECT_EQ(region.Pool(), buf->Pool());
+#endif
     // The registration index is the one of the chunk the slot lives in, so
     // the kernel resolves the address inside the right registered region.
     EXPECT_EQ(region.Index(), buf->Index());
@@ -792,31 +617,4 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
         (void)fio.Remove(path);
     });
     io.RunUntilDone();
-}
-
-// ---------------------------------------------------------------------------
-// Runtime teardown with a fiber parked on a slot
-// ---------------------------------------------------------------------------
-
-// kio's model: the runtime never wakes a fiber parked on its pool. One still
-// parked once the runtime has quiesced waits for a lease nobody will ever
-// release (here, one that escaped its fiber), and the runtime aborts instead
-// of hanging or handing the waiter a made-up operation_canceled.
-TEST(FixedBufferPoolDeathTest, ParkedWaiterAtQuiesceAborts) {
-    const auto park_forever = [] {
-        IO io{0, WithPool(4096, 1)};
-        std::optional<FixedBuffer> escaped;
-
-        (void)io.Spawn([&escaped](IO& rt) noexcept {
-            auto buf = rt.AcquireFixedBuffer(4096);
-            if (buf.has_value()) {
-                escaped.emplace(std::move(*buf));
-            }
-        });
-        (void)io.Spawn([](IO& rt) noexcept { (void)rt.AcquireFixedBuffer(4096); });
-
-        io.RunUntilDone();
-    };
-
-    EXPECT_DEATH(park_forever(), "parked fiber");
 }

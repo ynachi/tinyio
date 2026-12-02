@@ -114,7 +114,7 @@ struct IoOptions {
     ///
     /// A request never falls back to another class: a slot is only ever taken
     /// from the class whose slot size was asked for. A class with no free slot
-    /// fails (Take) or parks (Acquire) instead of borrowing from a neighbour.
+    /// fails with EAGAIN instead of borrowing from a neighbour.
     ///
     /// Registered pages are pinned: without CAP_IPC_LOCK they count against
     /// RLIMIT_MEMLOCK (`ulimit -l`), and construction throws ENOMEM past it.
@@ -281,20 +281,6 @@ public:
     ///         when the runtime has no class of that size.
     /// @note Aborts when the runtime has no pool at all.
     [[nodiscard]] Result<FixedBuffer> TakeFixedBuffer(size_t slot_size) noexcept;
-
-    /// Take a slot of @p slot_size bytes, parking the running fiber while
-    /// that class is empty.
-    ///
-    /// The fiber wakes when a released slot of *that* class is handed to it. A
-    /// full class never borrows a slot from another class: the fiber waits.
-    ///
-    /// Like any sync park, shutdown does not cancel it: a fiber still parked
-    /// here once the runtime has quiesced waits for a lease nobody will
-    /// release, and the runtime aborts (see AbortIfParkedFibers()).
-    ///
-    /// @return The slot, or ENOENT when the runtime has no class of that size.
-    /// @note Owner-thread only, inside a fiber.
-    [[nodiscard]] Result<FixedBuffer> AcquireFixedBuffer(size_t slot_size) noexcept;
 
     // =====
     // IO Methods
@@ -747,8 +733,10 @@ private:
     [[nodiscard]] Result<unsigned int> FixedRegionRange(ConstFixedRegion region,
                                                         const char* op_name) const noexcept;
 
+#ifndef NDEBUG
     /// True when @p pool is one of this runtime's pools.
     [[nodiscard]] bool OwnsPool(const FixedBufferPool* pool) const noexcept;
+#endif
 
     /// Cancels every in-flight request with one SQE, then drives the loop to
     /// quiescence.

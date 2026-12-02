@@ -49,8 +49,6 @@ enum class WaitKind : std::uint8_t {
     baton,
     /// Parked on a TaskGroup.
     task_group,
-    /// Parked waiting for a fixed buffer slot.
-    buffer_pool,
 };
 
 /// @brief The human-readable name of a wait reason, for diagnostics.
@@ -70,8 +68,6 @@ enum class WaitKind : std::uint8_t {
             return "Baton";
         case WaitKind::task_group:
             return "TaskGroup";
-        case WaitKind::buffer_pool:
-            return "FixedBufferPool";
     }
     return "unknown";
 }
