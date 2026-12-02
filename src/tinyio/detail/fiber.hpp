@@ -47,9 +47,9 @@ enum class WaitKind : std::uint8_t {
     latch,
     /// Parked on a one-shot Baton.
     baton,
-    /// Parked on a TaskGroup.
-    task_group,
 };
+
+inline constexpr std::size_t k_wait_kind_count = static_cast<std::size_t>(WaitKind::baton) + 1;
 
 /// @brief The human-readable name of a wait reason, for diagnostics.
 [[nodiscard]] constexpr const char* WaitKindName(const WaitKind kind) noexcept {
@@ -66,8 +66,6 @@ enum class WaitKind : std::uint8_t {
             return "Latch";
         case WaitKind::baton:
             return "Baton";
-        case WaitKind::task_group:
-            return "TaskGroup";
     }
     return "unknown";
 }

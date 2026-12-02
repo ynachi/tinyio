@@ -178,7 +178,7 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
     const auto start = Clock::now();
 
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
-        tinyio::TaskGroup<std::uint64_t> group(fio, n_fibers);
+        tinyio::Latch done(fio, static_cast<std::ptrdiff_t>(n_fibers));
 
         for (std::size_t i = 0; i < n_fibers; ++i) {
             const std::uint64_t seg_start = i * segment;
@@ -186,23 +186,27 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
 
             // Each fiber writes its own region; all use the same read-only
             // registered slot (safe: single thread, buffer is never modified).
-            (void)group.Spawn([&fio, &fd, &block, seg_start,
-                               seg_end](tinyio::IO&) noexcept -> tinyio::Result<std::uint64_t> {
-                std::uint64_t offset = seg_start;
-                while (offset < seg_end) {
-                    const auto len = std::min<std::uint64_t>(block.Span().size(), seg_end - offset);
-                    TRY(written, fio.Write(fd, block.Slice(0, static_cast<std::size_t>(len)),
-                                           static_cast<off_t>(offset)));
-                    if (written != len) {
-                        return tinyio::Error::FailErrno(EIO, "write");
+            auto spawned =
+                fio.Spawn([&fio, &fd, &block, &done, seg_start, seg_end](tinyio::IO&) noexcept {
+                    std::uint64_t offset = seg_start;
+                    while (offset < seg_end) {
+                        const auto len =
+                            std::min<std::uint64_t>(block.Span().size(), seg_end - offset);
+                        auto written = fio.Write(fd, block.Slice(0, static_cast<std::size_t>(len)),
+                                                 static_cast<off_t>(offset));
+                        if (!written || *written != len) {
+                            break;
+                        }
+                        offset += len;
                     }
-                    offset += len;
-                }
-                return seg_end - seg_start;
-            });
+                    done.CountDown();
+                });
+            if (!spawned) {
+                done.CountDown();
+            }
         }
 
-        group.Wait();
+        done.Wait();
     });
 
     io.RunUntilDone();

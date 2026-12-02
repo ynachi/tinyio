@@ -323,25 +323,30 @@ TEST(ShutdownCancellationTest, MutexHandoffDuringShutdownSucceeds) {
     mu.Unlock();
 }
 
-// 9. A parent waiting on a TaskGroup is woken by its cancelled children, not
-// by the runtime, and leaves its scope with the group empty.
-TEST(ShutdownCancellationTest, TaskGroupParentWokenByCancelledChildren) {
+// 9. A parent waiting on a Latch is woken by its cancelled children, not
+// by the runtime, and leaves its scope after all children finish unwinding.
+TEST(ShutdownCancellationTest, LatchParentWokenByCancelledChildren) {
     IoOptions opts;
     IO io(0, opts);
     int cancelled_children = 0;
     bool parent_done = false;
 
     (void)io.Spawn([&](IO& rt) noexcept {
-        TaskGroup group(rt);
+        Latch done(rt, 3);
         for (int i = 0; i < 3; ++i) {
-            (void)group.Spawn([&](IO& child) noexcept {
-                auto res = child.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
-                if (!res && res.error().Value() == ECANCELED) {
+            auto res = rt.Spawn([&](IO& child) noexcept {
+                auto sleep_res =
+                    child.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
+                if (!sleep_res && sleep_res.error().Value() == ECANCELED) {
                     ++cancelled_children;
                 }
+                done.CountDown();
             });
+            if (!res) {
+                done.CountDown();
+            }
         }
-        group.Wait();
+        done.Wait();
         parent_done = true;
     });
 

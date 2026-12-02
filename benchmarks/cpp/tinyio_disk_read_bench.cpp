@@ -250,7 +250,7 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
         throw std::runtime_error("register_buffers failed: " + reg.error().Message());
     }
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
-        tinyio::TaskGroup<void> group(fio);
+        tinyio::Latch done(fio, static_cast<std::ptrdiff_t>(depth));
         for (std::size_t index = 0; index < depth; ++index) {
             const std::size_t count = ops_for_fiber(total_ops, depth, index);
             const std::size_t file_index = index % files.size();
@@ -258,8 +258,13 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
             // after the loop iteration that created it has ended, so a by-reference
             // capture would dangle and the fiber would read/write a bogus Worker.
             Worker* const worker = &workers[index];
-            (void)group.Spawn([&, worker, index, file_index, count,
-                               latency_every](tinyio::IO& io2) noexcept {
+            auto spawned = fio.Spawn([&, worker, index, file_index, count,
+                                      latency_every](tinyio::IO& io2) noexcept {
+                struct CountDownGuard {
+                    tinyio::Latch& latch;
+                    ~CountDownGuard() noexcept { latch.CountDown(); }
+                } const guard{done};
+
                 auto buf = pool.Take();
                 if (!buf.has_value()) {
                     ++worker->errors;
@@ -295,8 +300,12 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
                     }
                 }
             });
+            if (!spawned) {
+                ++worker->errors;
+                done.CountDown();
+            }
         }
-        group.Wait();
+        done.Wait();
     });
     io.RunUntilDone();
 }

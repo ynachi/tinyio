@@ -211,7 +211,7 @@ void IO::CancelAndDrain() noexcept {
     // cancelling it costs one extra completion and nothing else.
     //
     // Sync-parked fibers are never woken by the runtime. They might be waiting
-    // for the IO fibers to finish (e.g., TaskGroup::Wait, Latch::Wait), and
+    // for the IO fibers to finish (e.g., Latch::Wait, Baton::Wait), and
     // waking them early would let them destroy synchronization primitives
     // while the IO fibers are still unwinding, causing Use-After-Free.
     if (inflight_ops_ > 0) {
@@ -266,7 +266,7 @@ void IO::AbortIfParkedFibers() const noexcept {
     // Name the culprit: every parked fiber records what it is waiting on, so
     // the report says "1 on Mutex (fiber 4)" instead of a count plus guesses.
     // Grouped by WaitKind, in enum order.
-    constexpr auto k_kinds = static_cast<size_t>(detail::fiber::WaitKind::task_group) + 1;
+    constexpr auto k_kinds = detail::fiber::k_wait_kind_count;
     std::array<std::string, k_kinds> ids;
     std::array<size_t, k_kinds> counts{};
     for (const detail::fiber::Fiber* fiber : all_fibers_) {
