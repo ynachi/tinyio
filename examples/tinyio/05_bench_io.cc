@@ -18,7 +18,7 @@ void signal_handler(int) { g_stop_requested = 1; }
 }  // namespace
 
 Result<void> DoWrite(IO& fio, FixedBufferPool& pool, const std::string& filename) {
-    TRY_LOG_ERR(fd, fio.Open(filename, O_CREAT | O_WRONLY | O_TRUNC, 0644), "open");
+    TRY_LOG_ERR(fd, fio.Open(filename.c_str(), O_CREAT | O_WRONLY | O_TRUNC, 0644), "open");
     TRY_LOG_ERR(buf, pool.Take(), "take_fixed_buffer");
     std::memset(buf.Span().data(), 'A', buf.Span().size());
 
@@ -44,7 +44,7 @@ Result<void> DoWrite(IO& fio, FixedBufferPool& pool, const std::string& filename
 }
 
 Result<void> DoRead(IO& fio, FixedBufferPool& pool, const std::string& filename) {
-    TRY_LOG_ERR(fd, fio.Open(filename, O_RDONLY), "open");
+    TRY_LOG_ERR(fd, fio.Open(filename.c_str(), O_RDONLY), "open");
     TRY_LOG_ERR(buf, pool.Take(), "take_fixed_buffer");
     constexpr std::int64_t total_size = 1024LL * 1024 * 1024;
     constexpr size_t num_reads = 100000;
@@ -65,18 +65,32 @@ Result<void> DoRead(IO& fio, FixedBufferPool& pool, const std::string& filename)
     return {};
 }
 
+Result<void> SendAll(IO& fio, const UniqueFd& fd, const void* data, size_t len) noexcept {
+    const auto* ptr = static_cast<const std::byte*>(data);
+    while (len > 0) {
+        const iovec iov{.iov_base = const_cast<std::byte*>(ptr), .iov_len = len};
+        TRY(sent, fio.Send(fd, std::span{&iov, 1}));
+        if (sent == 0) {
+            return Error::FailErrno(EIO, "send_all");
+        }
+        ptr += sent;
+        len -= sent;
+    }
+    return {};
+}
+
 Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
     constexpr std::string_view kResponse =
         "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";
-    const auto response = std::as_bytes(std::span{kResponse.data(), kResponse.size()});
     std::byte buf[4096];
+    const iovec recv_iov{.iov_base = buf, .iov_len = sizeof(buf)};
     while (true) {
-        TRY(r_n, fio.Recv(client_fd, std::span{buf}));
+        TRY(r_n, fio.Recv(client_fd, std::span{&recv_iov, 1}));
         if (r_n == 0) {
             break;
         }
 
-        if (!fio.SendAll(client_fd, response)) {
+        if (!SendAll(fio, client_fd, kResponse.data(), kResponse.size())) {
             break;
         }
     }

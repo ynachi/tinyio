@@ -450,7 +450,7 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
     (void)io.Spawn([&pool](IO& fio) noexcept {
         const auto path = std::filesystem::temp_directory_path() / "tinyio_region_test.bin";
 
-        auto fd_res = fio.Open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        auto fd_res = fio.Open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
@@ -473,7 +473,7 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
         EXPECT_EQ(std::memcmp(reader->Span().data() + 2048, "RRRR", 4), 0);
 
         (void)fio.Close(std::move(fd));
-        (void)fio.Remove(path);
+        (void)fio.Remove(path.c_str());
     });
     io.RunUntilDone();
 }
@@ -487,7 +487,7 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
 
     (void)io.Spawn([&pool](IO& fio) noexcept {
         const auto path = std::filesystem::temp_directory_path() / "tinyio_const_region_test.bin";
-        auto fd_res = fio.Open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        auto fd_res = fio.Open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
@@ -510,7 +510,7 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
         EXPECT_EQ(*w2, 4096u);
 
         (void)fio.Close(std::move(fd));
-        (void)fio.Remove(path);
+        (void)fio.Remove(path.c_str());
     });
     io.RunUntilDone();
 }

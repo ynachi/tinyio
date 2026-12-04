@@ -4,8 +4,12 @@
 // Demonstrate
 //  - timeout
 //  - error management
+#include <sys/uio.h>
+
 #include <chrono>
+#include <cstddef>
 #include <cstdlib>
+#include <span>
 #include <string>
 
 #include "tinyio/tinyio.hpp"
@@ -26,8 +30,23 @@ struct Options {
 
 Options g_opts;
 
+Result<void> SendAll(IO& io, const UniqueFd& fd, const void* data, size_t len) noexcept {
+    const auto* ptr = static_cast<const std::byte*>(data);
+    while (len > 0) {
+        const iovec iov{.iov_base = const_cast<std::byte*>(ptr), .iov_len = len};
+        TRY(sent, io.Send(fd, std::span{&iov, 1}));
+        if (sent == 0) {
+            return tinyio::Error::FailErrno(EIO, "send_all");
+        }
+        ptr += sent;
+        len -= sent;
+    }
+    return {};
+}
+
 Result<void> HandleClient(IO& io, UniqueFd client) {
     std::byte buf[4096];
+    const iovec recv_iov{.iov_base = buf, .iov_len = sizeof(buf)};
     while (true) {
         // Looks blocking yet asynchronous
         // TRY_LOG_ERR, unwrap the value if any or log the error and propagate it to
@@ -36,7 +55,7 @@ Result<void> HandleClient(IO& io, UniqueFd client) {
         // context to debug.
         // Note: if this fails, the function will exit and the UniqueFd close will not run.
         // But the fd destructor will close it anyway synchronously.
-        TRY_LOG_ERR(n, io.Recv(client, buf), "failed to read from client");
+        TRY_LOG_ERR(n, io.Recv(client, std::span{&recv_iov, 1}), "failed to read from client");
 
         if (n == 0) {
             TINYIO_LOG(info, "client disconnected");
@@ -44,8 +63,7 @@ Result<void> HandleClient(IO& io, UniqueFd client) {
         }
 
         // another way to manage error
-        if (auto err = io.SendAll(client, std::span<const std::byte>(buf).first(n));
-            !err.has_value()) {
+        if (auto err = SendAll(io, client, buf, n); !err.has_value()) {
             TINYIO_LOG(error, "failed to write to client, err = [{}] {}", err.error().Context(),
                        err.error().Message());
             break;

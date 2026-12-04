@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <utility>
@@ -276,7 +277,7 @@ std::size_t IO::DrainCompletions() noexcept {
         --inflight_ops_;
 
         auto* fiber = op_registry_.Complete(data, cqe->res);
-        TINYIO_CHECK(fiber->pending_ops > 0) << "CQE for fiber with zero pending_ops";
+        assert(fiber->pending_ops > 0);
         if (--fiber->pending_ops == 0) {
             // The common case of a timed op beating its deadline. O(1) unlink.
             if (fiber->timer_armed) [[unlikely]] {

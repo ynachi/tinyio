@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #include <algorithm>
 #include <atomic>
@@ -8,10 +9,10 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
-#include <filesystem>
 #include <functional>
 #include <memory>
 #include <new>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -303,13 +304,13 @@ public:
     /// @return {} on success, or an error code.
     [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false) noexcept;
 
-    Result<struct statx> Statx(const UniqueFd& fd, unsigned int mask) noexcept;
-    Result<struct statx> Statx(const std::filesystem::path& path, unsigned int mask,
-                               int flags) noexcept;
+    [[nodiscard]] Result<struct statx> Statx(const UniqueFd& fd, unsigned int mask) noexcept;
+    [[nodiscard]] Result<struct statx> Statx(const char* path, unsigned int mask,
+                                             int flags = 0) noexcept;
 
     /// Open or create the file at @p path and return a file descriptor.
     ///
-    /// @param path
+    /// @param path   Null-terminated path (must stay valid across suspension).
     /// @param flags  Standard open(2) flags such as O_RDONLY, O_CREAT | O_WRONLY.
     /// @param mode   Permission bits used when O_CREAT creates a new file.
     ///               Ignored if O_CREAT is not set.
@@ -318,8 +319,7 @@ public:
     /// @code
     /// TRY(fd, fio.Open("/var/log/app.log", O_CREAT | O_WRONLY | O_APPEND, 0644));
     /// @endcode
-    [[nodiscard]] Result<UniqueFd> Open(const std::filesystem::path& path, int flags,
-                                        mode_t mode = 0644) noexcept;
+    [[nodiscard]] Result<UniqueFd> Open(const char* path, int flags, mode_t mode = 0644) noexcept;
 
     /// Accept a new connection on @p server_fd, retrieving the client address.
     ///
@@ -346,11 +346,11 @@ public:
     [[nodiscard]] Result<void> Close(UniqueFd fd) noexcept;
 
     /// Remove (unlink) the file at @p path.
-    [[nodiscard]] Result<void> Remove(const std::filesystem::path& path) noexcept;
+    [[nodiscard]] Result<void> Remove(const char* path) noexcept;
 
-    /// Rename the file from @p from to @p to.
-    [[nodiscard]] Result<void> Rename(const std::filesystem::path& from,
-                                      const std::filesystem::path& to) noexcept;
+    /// Rename the file from @p from to @p to (e.g. RENAME_NOREPLACE / RENAME_EXCHANGE).
+    [[nodiscard]] Result<void> Rename(const char* from, const char* to,
+                                      unsigned int flags = 0) noexcept;
 
     /// Poll for the specified events on @p fd.
     ///
@@ -362,29 +362,18 @@ public:
     /// Note: @p addr must outlive this function call.
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept;
 
-    /// Receive up to @p buf.size() bytes from a connected socket @p fd.
+    /// Receive into @p iovs from a connected socket @p fd.
     ///
-    /// Wraps recv(2) via io_uring's RECV operation.
-    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+    /// Uses RECV directly for 0 or 1 iovecs and RECVMSG for > 1 iovecs.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) noexcept;
 
-    /// Receive exactly @p buf.size() bytes from socket @p fd, retrying on short
-    /// reads. Rejects MSG_PEEK with EINVAL; fails with EIO if the peer closes early.
-    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         int flags = 0) noexcept;
-
-    /// Send up to @p buf.size() bytes on a connected socket @p fd.
+    /// Send @p iovs on a connected socket @p fd.
     ///
-    /// Wraps send(2) via io_uring's SEND operation. MSG_NOSIGNAL is always
-    /// added to @p flags, so a write to a closed peer returns EPIPE instead of
-    /// raising SIGPIPE, whatever else the caller passes.
-    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+    /// Uses SEND directly for 0 or 1 iovecs and SENDMSG for > 1 iovecs.
+    /// MSG_NOSIGNAL is always added to @p flags.
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) noexcept;
-
-    /// Send all @p buf.size() bytes on socket @p fd, retrying on short writes.
-    /// MSG_NOSIGNAL is always added, as in Send().
-    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       int flags = 0) noexcept;
 
     /// Allocate or deallocate disk space for @p fd in the range [@p offset, @p offset + @p
     /// len).
@@ -753,21 +742,13 @@ public:
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd,
                                        const SocketAddress& addr) const noexcept;
 
-    /// Receive up to @p buf.size() bytes before the deadline.
-    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+    /// Receive into @p iovs before the deadline.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) const noexcept;
 
-    /// Receive exactly @p buf.size() bytes before the deadline, bounding the whole call.
-    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         int flags = 0) const noexcept;
-
-    /// Send up to @p buf.size() bytes before the deadline (always adds MSG_NOSIGNAL).
-    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+    /// Send @p iovs before the deadline (always adds MSG_NOSIGNAL).
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) const noexcept;
-
-    /// Send all @p buf.size() bytes before the deadline, bounding the whole call.
-    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       int flags = 0) const noexcept;
 
     /// Poll @p fd for @p poll_mask events before the deadline.
     [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) const noexcept;
