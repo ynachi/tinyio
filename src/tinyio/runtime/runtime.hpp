@@ -1,6 +1,7 @@
 #pragma once
 
 #include <sys/socket.h>
+#include <sys/uio.h>
 
 #include <algorithm>
 #include <atomic>
@@ -8,24 +9,24 @@
 #include <chrono>
 #include <concepts>
 #include <cstdint>
-#include <filesystem>
 #include <functional>
 #include <memory>
 #include <new>
-#include <optional>
+#include <span>
 #include <thread>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 #include <liburing.h>
+#include <liburing/io_uring.h>
 
 #include "tinyio/check.hpp"
 #include "tinyio/detail/fiber.hpp"
+#include "tinyio/detail/op_registry.hpp"
 #include "tinyio/detail/ring_buffer.hpp"
 #include "tinyio/detail/timer_wheel.hpp"
 #include "tinyio/error.hpp"
-#include "tinyio/logging.hpp"
 #include "tinyio/net/fd.hpp"
 #include "tinyio/runtime/buffer_pool.hpp"
 
@@ -50,8 +51,9 @@ inline constexpr unsigned k_uring_default_additional_flag =
     IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
 
 /// These are mandatory base flags
-inline constexpr unsigned k_uring_base_flags =
-    IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED;
+inline constexpr unsigned k_uring_base_flags = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP |
+                                               IORING_SETUP_R_DISABLED | IORING_SETUP_NO_SQARRAY |
+                                               IORING_SETUP_SUBMIT_ALL;
 
 /// The largest length io_uring accepts for a single read or write.
 inline constexpr size_t k_max_rw_len = 0x7ffff000;
@@ -105,20 +107,6 @@ struct IoOptions {
 
     /// Total number of fibers which can be recycle
     std::size_t max_idle_fibers = 1024;
-
-    /// The runtime's fixed buffer pools: one per size class.
-    ///
-    /// Every entry is an independent class with its own slot size. The runtime
-    /// maps each pool and registers all of them with the ring at construction;
-    /// an empty list leaves the fixed-buffer API unavailable.
-    ///
-    /// A request never falls back to another class: a slot is only ever taken
-    /// from the class whose slot size was asked for. A class with no free slot
-    /// fails (Take) or parks (Acquire) instead of borrowing from a neighbour.
-    ///
-    /// Registered pages are pinned: without CAP_IPC_LOCK they count against
-    /// RLIMIT_MEMLOCK (`ulimit -l`), and construction throws ENOMEM past it.
-    std::vector<BufferPoolConfig> buffer_pools{};
 };
 
 class IO final {
@@ -126,10 +114,10 @@ class IO final {
     friend class Timed;
 
 public:
-    /// Sets up the ring (created disabled), the default stack arena and the
-    /// configured buffer pools. Any thread may construct it: the thread that
-    /// first calls Run() or RunUntilDone() becomes its owner. Throws on an
-    /// invalid option or when the ring cannot be set up.
+    /// Sets up the ring (created disabled) and the default stack arena. Any
+    /// thread may construct it: the thread that first calls Run() or
+    /// RunUntilDone() becomes its owner. Throws on an invalid option or when
+    /// the ring cannot be set up.
     explicit IO(uint32_t id, const IoOptions& opts);
 
     /// Destroys the runtime and releases ring resources and all fiber stacks.
@@ -259,42 +247,13 @@ public:
         return stopping_.load(std::memory_order_acquire);
     }
 
-    /// @name Fixed buffers
+    /// Register @p regions once at startup (<= IOV_MAX = 1024), before Run().
     ///
-    /// A fixed buffer is a slot of one of the runtime's pools
-    /// (IoOptions::buffer_pools). Every pool is a size class with its own slot
-    /// size; the pools are registered with the ring at construction, so a read
-    /// or a write can name the slot instead of an address and the kernel does
-    /// not have to copy through a bounce buffer.
-    ///@{
-
-    /// The pool whose slots are @p slot_size bytes, or nullptr when the
-    /// runtime has no class of that size.
-    [[nodiscard]] const FixedBufferPool* BufferPool(size_t slot_size) const noexcept;
-
-    /// How many size classes the runtime has.
-    [[nodiscard]] size_t BufferPoolCount() const noexcept { return buffer_pools_.size(); }
-
-    /// Take a slot of @p slot_size bytes without blocking.
-    ///
-    /// @return The slot, or EAGAIN when that class is exhausted, or ENOENT
-    ///         when the runtime has no class of that size.
-    /// @note Aborts when the runtime has no pool at all.
-    [[nodiscard]] Result<FixedBuffer> TakeFixedBuffer(size_t slot_size) noexcept;
-
-    /// Take a slot of @p slot_size bytes, parking the running fiber while
-    /// that class is empty.
-    ///
-    /// The fiber wakes when a released slot of *that* class is handed to it. A
-    /// full class never borrows a slot from another class: the fiber waits.
-    ///
-    /// Like any sync park, shutdown does not cancel it: a fiber still parked
-    /// here once the runtime has quiesced waits for a lease nobody will
-    /// release, and the runtime aborts (see AbortIfParkedFibers()).
-    ///
-    /// @return The slot, or ENOENT when the runtime has no class of that size.
-    /// @note Owner-thread only, inside a fiber.
-    [[nodiscard]] Result<FixedBuffer> AcquireFixedBuffer(size_t slot_size) noexcept;
+    /// Registered pages are pinned (count against RLIMIT_MEMLOCK unless the
+    /// process has CAP_IPC_LOCK) and are synchronously unregistered in ~IO()
+    /// after all in-flight operations drain. Declare owning FixedBufferPool(s)
+    /// BEFORE IO so they outlive ~IO().
+    [[nodiscard]] Result<void> RegisterBuffers(std::span<const iovec> regions) noexcept;
 
     // =====
     // IO Methods
@@ -323,36 +282,18 @@ public:
     /// in the SQE's rw_flags field.
     ///
     /// @code
-    /// TRY(buf, fio.TakeFixedBuffer(65536));
+    /// TRY(buf, pool.Take());
     /// TRY(n, fio.Write(fd, buf.Slice(4096, 8192), file_offset, RWF_DSYNC));
     /// @endcode
     [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, ConstFixedRegion region,
                                          off_t file_offset = -1, int rw_flags = 0) noexcept;
 
-    /// Write the whole contents of @p buf to @p fd starting at @p file_offset.
-    [[nodiscard]] Result<uint32_t> Write(const UniqueFd& fd, const FixedBuffer& buf,
-                                         off_t file_offset = -1, int rw_flags = 0) noexcept;
-
     /// Read from @p fd starting at @p file_offset into a registered region.
     ///
     /// Pass @p file_offset = -1 to use the file's current position.
+    /// @p rw_flags are the preadv2 flags; they ride in the SQE's rw_flags field.
     [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, FixedRegion region,
-                                        off_t file_offset = -1) noexcept;
-
-    /// Read up to @p buf.Size() bytes from @p fd into @p buf starting at @p file_offset.
-    [[nodiscard]] Result<uint32_t> Read(const UniqueFd& fd, FixedBuffer& buf,
-                                        off_t file_offset = -1) noexcept;
-
-    /// Rejects calls written for the removed (fd, buf, len) shape: an unsigned
-    /// length there would otherwise bind to @p file_offset and silently read
-    /// the whole slot at the wrong offset. Pass an off_t offset, or
-    /// buf.Slice(0, len) for a partial transfer. A literal 0 or -1 is an int
-    /// and still selects the off_t overload.
-    template <std::unsigned_integral U>
-    Result<uint32_t> Read(const UniqueFd&, FixedBuffer&, U) = delete;
-    /// Same guard for the whole-buffer Write().
-    template <std::unsigned_integral U>
-    Result<uint32_t> Write(const UniqueFd&, const FixedBuffer&, U, int = 0) = delete;
+                                        off_t file_offset = -1, int rw_flags = 0) noexcept;
 
     /// Flush pending writes on @p fd to the storage device.
     ///
@@ -363,13 +304,13 @@ public:
     /// @return {} on success, or an error code.
     [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false) noexcept;
 
-    Result<struct statx> Statx(const UniqueFd& fd, unsigned int mask) noexcept;
-    Result<struct statx> Statx(const std::filesystem::path& path, unsigned int mask,
-                               int flags) noexcept;
+    [[nodiscard]] Result<struct statx> Statx(const UniqueFd& fd, unsigned int mask) noexcept;
+    [[nodiscard]] Result<struct statx> Statx(const char* path, unsigned int mask,
+                                             int flags = 0) noexcept;
 
     /// Open or create the file at @p path and return a file descriptor.
     ///
-    /// @param path
+    /// @param path   Null-terminated path (must stay valid across suspension).
     /// @param flags  Standard open(2) flags such as O_RDONLY, O_CREAT | O_WRONLY.
     /// @param mode   Permission bits used when O_CREAT creates a new file.
     ///               Ignored if O_CREAT is not set.
@@ -378,8 +319,7 @@ public:
     /// @code
     /// TRY(fd, fio.Open("/var/log/app.log", O_CREAT | O_WRONLY | O_APPEND, 0644));
     /// @endcode
-    [[nodiscard]] Result<UniqueFd> Open(const std::filesystem::path& path, int flags,
-                                        mode_t mode = 0644) noexcept;
+    [[nodiscard]] Result<UniqueFd> Open(const char* path, int flags, mode_t mode = 0644) noexcept;
 
     /// Accept a new connection on @p server_fd, retrieving the client address.
     ///
@@ -406,11 +346,11 @@ public:
     [[nodiscard]] Result<void> Close(UniqueFd fd) noexcept;
 
     /// Remove (unlink) the file at @p path.
-    [[nodiscard]] Result<void> Remove(const std::filesystem::path& path) noexcept;
+    [[nodiscard]] Result<void> Remove(const char* path) noexcept;
 
-    /// Rename the file from @p from to @p to.
-    [[nodiscard]] Result<void> Rename(const std::filesystem::path& from,
-                                      const std::filesystem::path& to) noexcept;
+    /// Rename the file from @p from to @p to (e.g. RENAME_NOREPLACE / RENAME_EXCHANGE).
+    [[nodiscard]] Result<void> Rename(const char* from, const char* to,
+                                      unsigned int flags = 0) noexcept;
 
     /// Poll for the specified events on @p fd.
     ///
@@ -422,29 +362,18 @@ public:
     /// Note: @p addr must outlive this function call.
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept;
 
-    /// Receive up to @p buf.size() bytes from a connected socket @p fd.
+    /// Receive into @p iovs from a connected socket @p fd.
     ///
-    /// Wraps recv(2) via io_uring's RECV operation.
-    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+    /// Uses RECV directly for 0 or 1 iovecs and RECVMSG for > 1 iovecs.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) noexcept;
 
-    /// Receive exactly @p buf.size() bytes from socket @p fd, retrying on short
-    /// reads. Rejects MSG_PEEK with EINVAL; fails with EIO if the peer closes early.
-    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         int flags = 0) noexcept;
-
-    /// Send up to @p buf.size() bytes on a connected socket @p fd.
+    /// Send @p iovs on a connected socket @p fd.
     ///
-    /// Wraps send(2) via io_uring's SEND operation. MSG_NOSIGNAL is always
-    /// added to @p flags, so a write to a closed peer returns EPIPE instead of
-    /// raising SIGPIPE, whatever else the caller passes.
-    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+    /// Uses SEND directly for 0 or 1 iovecs and SENDMSG for > 1 iovecs.
+    /// MSG_NOSIGNAL is always added to @p flags.
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) noexcept;
-
-    /// Send all @p buf.size() bytes on socket @p fd, retrying on short writes.
-    /// MSG_NOSIGNAL is always added, as in Send().
-    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       int flags = 0) noexcept;
 
     /// Allocate or deallocate disk space for @p fd in the range [@p offset, @p offset + @p
     /// len).
@@ -576,13 +505,21 @@ private:
 
         assert(current_fiber_->state == detail::fiber::FiberState::running);
 
+        if (!op_registry_.HasFreeSlot()) {
+            return Error::FailErrno(EBUSY, op_name);
+        }
+
         TRY_LOG_ERR(sqe, GetSqe(), "failed to get sqe: io ops [{}]", op_name);
 
-        detail::fiber::Operation& op = current_fiber_->operation;
-        op.timed_out = false;
+        const detail::OpToken tok = op_registry_.Acquire(current_fiber_);
 
         std::forward<Prep>(prep)(sqe);
-        io_uring_sqe_set_data64(sqe, reinterpret_cast<__u64>(current_fiber_));
+        io_uring_sqe_set_data64(sqe, tok);
+
+        current_fiber_->timed_out = false;
+        current_fiber_->pending_ops = 1;
+        current_fiber_->active_tokens = &tok;
+        current_fiber_->active_token_count = 1;
 
         if (deadline_ns != 0) {
             timer_wheel_->Arm(current_fiber_, deadline_ns, now_ns);
@@ -594,17 +531,22 @@ private:
 
         SuspendFiber(current_fiber_);
 
+        current_fiber_->active_tokens = nullptr;
+        current_fiber_->active_token_count = 0;
+
         // On resume the fiber is always disarmed: DrainCompletions() disarms on
         // completion, ProcessExpiredTimers() on expiry.
-        if (op.cqe_res < 0) {
-            const int err = (op.cqe_res == -ECANCELED && op.timed_out) ? ETIMEDOUT : -op.cqe_res;
+        const std::int32_t cqe_res = op_registry_.Release(tok);
+        if (cqe_res < 0) {
+            const int err =
+                (cqe_res == -ECANCELED && current_fiber_->timed_out) ? ETIMEDOUT : -cqe_res;
             return Error::FailErrno(err, op_name);
         }
 
         if constexpr (std::is_same_v<T, void>) {
             return {};
         } else {
-            return static_cast<T>(op.cqe_res);
+            return static_cast<T>(cqe_res);
         }
     }
 
@@ -656,6 +598,7 @@ private:
     /// Per-op timeout bookkeeping. Owner-thread only (allocated separately to
     /// keep the 12 KiB wheel out of IO's hot cache lines).
     std::unique_ptr<detail::TimerWheel> timer_wheel_;
+    detail::OpRegistry op_registry_;
     uint64_t wake_value_{0};
     bool wake_armed_{false};
     /// When true, a tick returns instead of sleeping once the runtime has
@@ -665,6 +608,7 @@ private:
     bool drain_to_completion_{false};
     bool ring_initialized_{false};
     bool is_activated_{false};
+    bool buffers_registered_{false};
 
     // -----------------------------------------------------------------------
     // 2. Cross-thread Post() / Wake() state (own cache line to stop false sharing)
@@ -686,9 +630,6 @@ private:
     /// Every fiber this runtime owns, running, waiting or idle. Unordered:
     /// removal swaps the last fiber into the hole (Fiber::all_fibers_index).
     std::vector<detail::fiber::Fiber*> all_fibers_;
-    /// The fixed buffer pools, one per size class, registered with the ring
-    /// (IoOptions::buffer_pools). Held by pointer so leases stay address-stable.
-    std::vector<std::unique_ptr<FixedBufferPool>> buffer_pools_;
     /// Slab-backed stack arena for default-sized fibers (and extra arenas for
     /// custom SpawnWithStack() sizes). Fibers are embedded above stack.high.
     std::unique_ptr<detail::stack::StackArena> default_stack_arena_;
@@ -734,21 +675,6 @@ private:
 
     /// Initializes the io_uring instance and validates required opcodes.
     [[nodiscard]] Result<void> Initialize() noexcept;
-
-    /// The pool whose slots are @p slot_size bytes, or nullptr when the
-    /// runtime has no class of that size.
-    [[nodiscard]] FixedBufferPool* FindPool(size_t slot_size) const noexcept;
-    [[nodiscard]] Result<FixedBufferPool*> RequirePool(size_t slot_size,
-                                                       const char* op_name) noexcept;
-
-    /// Checks that @p region names a slot of one of this runtime's pools
-    /// (aborts if not) and returns the transfer length; EINVAL for an empty
-    /// region.
-    [[nodiscard]] Result<unsigned int> FixedRegionRange(ConstFixedRegion region,
-                                                        const char* op_name) const noexcept;
-
-    /// True when @p pool is one of this runtime's pools.
-    [[nodiscard]] bool OwnsPool(const FixedBufferPool* pool) const noexcept;
 
     /// Cancels every in-flight request with one SQE, then drives the loop to
     /// quiescence.
@@ -816,21 +742,13 @@ public:
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd,
                                        const SocketAddress& addr) const noexcept;
 
-    /// Receive up to @p buf.size() bytes before the deadline.
-    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+    /// Receive into @p iovs before the deadline.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) const noexcept;
 
-    /// Receive exactly @p buf.size() bytes before the deadline, bounding the whole call.
-    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
-                                         int flags = 0) const noexcept;
-
-    /// Send up to @p buf.size() bytes before the deadline (always adds MSG_NOSIGNAL).
-    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+    /// Send @p iovs before the deadline (always adds MSG_NOSIGNAL).
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const iovec> iovs,
                                         int flags = 0) const noexcept;
-
-    /// Send all @p buf.size() bytes before the deadline, bounding the whole call.
-    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
-                                       int flags = 0) const noexcept;
 
     /// Poll @p fd for @p poll_mask events before the deadline.
     [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) const noexcept;

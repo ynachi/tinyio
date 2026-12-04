@@ -57,7 +57,7 @@ public:
         if (armed_ == 0) {
             last_tick_ = now_tick;
         }
-        f->operation.deadline_ns = deadline_ns;
+        f->deadline_ns = deadline_ns;
         f->timer_armed = true;
         ++armed_;
         Insert(f);
@@ -70,7 +70,7 @@ public:
         }
         Unlink(f);
         f->timer_armed = false;
-        f->operation.deadline_ns = 0;
+        f->deadline_ns = 0;
         --armed_;
     }
 
@@ -159,9 +159,9 @@ public:
             f->timer_prev = nullptr;
             f->timer_next = nullptr;
 
-            if (f->operation.deadline_ns <= now_ns) {
+            if (f->deadline_ns <= now_ns) {
                 f->timer_armed = false;
-                f->operation.deadline_ns = 0;
+                f->deadline_ns = 0;
                 --armed_;
                 if (expired_tail != nullptr) {
                     expired_tail->timer_next = f;
@@ -239,7 +239,7 @@ private:
     }
 
     void Insert(fiber::Fiber* f) noexcept {
-        const uint64_t exp_tick = f->operation.deadline_ns / k_tick_ns;
+        const uint64_t exp_tick = f->deadline_ns / k_tick_ns;
         if (exp_tick <= last_tick_) {
             PushToSlot(0, static_cast<uint8_t>(last_tick_ & k_slot_mask), f);
             return;
@@ -263,7 +263,7 @@ private:
             overflow_head_ = f;
             f->timer_level = k_overflow_level;
             f->timer_slot = 0;
-            overflow_min_ns_ = std::min(overflow_min_ns_, f->operation.deadline_ns);
+            overflow_min_ns_ = std::min(overflow_min_ns_, f->deadline_ns);
         }
     }
 

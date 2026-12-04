@@ -41,6 +41,7 @@ target_sources(tinyio
         "${PROJECT_BINARY_DIR}/src/tinyio/version.h"
         detail/context.hpp
         detail/fiber.hpp
+        detail/op_registry.hpp
         detail/ring_buffer.hpp
         detail/sanitizer_hooks.hpp
         detail/stack.hpp

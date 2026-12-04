@@ -80,7 +80,7 @@ TEST(TimerWheelTest, ExpireFiresOnlyOverdueDeadlines) {
     ASSERT_EQ(expired.size(), 2u);
     EXPECT_FALSE(fs.At(0)->timer_armed);
     EXPECT_FALSE(fs.At(1)->timer_armed);
-    EXPECT_EQ(fs.At(0)->operation.deadline_ns, 0u);
+    EXPECT_EQ(fs.At(0)->deadline_ns, 0u);
     EXPECT_TRUE(fs.At(2)->timer_armed);
     EXPECT_TRUE(fs.At(3)->timer_armed);
     EXPECT_TRUE(wheel.HasArmed());
