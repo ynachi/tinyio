@@ -82,25 +82,29 @@ IO::~IO() noexcept {
     // Quiesce in-flight work before releasing kernel resources.
     //
     // If the ring was activated and there is still live work (fibers waiting
-    // on io_uring CQEs, ready fibers not yet resumed), we must cancel and drain
-    // here so the kernel does not reference freed fiber stack buffers or Op slots after
-    // io_uring_queue_exit().
+    // on io_uring CQEs, ready fibers not yet resumed, or the internal eventfd
+    // wake-read pointing at &this->wake_value_), we must cancel and drain here
+    // so the kernel does not reference freed fiber stack buffers, Op slots, or
+    // this->wake_value_ after io_uring_queue_exit().
     //
     // This MUST run on the owner thread: IORING_SETUP_SINGLE_ISSUER forbids
     // cross-thread submission.  Destroying the IO from another thread while
     // the ring has live work is a kernel UAF and causes abort.
-    const bool has_live_work = live_fibers_ > 0 || inflight_ops_ > 0 || !ready_queue_.Empty();
+    const bool has_live_user_work = live_fibers_ > 0 || inflight_ops_ > 0 || !ready_queue_.Empty();
+    const bool needs_drain = has_live_user_work || wake_armed_;
 
-    if (is_activated_ && !was_stopping && has_live_work) {
+    if (is_activated_ && !was_stopping && needs_drain) {
         if (!IsOwnerThread()) {
             TINYIO_FATAL(
-                "IO #{} destroyed from a non-owner thread with {} live fiber(s) "
-                "and {} op(s) in-flight — aborting to prevent kernel UAF",
-                id_, live_fibers_, inflight_ops_);
+                "IO #{} destroyed from a non-owner thread with {} live fiber(s), "
+                "{} op(s) in-flight (wake_armed={}) — aborting to prevent kernel UAF",
+                id_, live_fibers_, inflight_ops_, wake_armed_);
         }
 
-        TINYIO_LOG(warn, "IO #{} destroyed with {} live fiber(s); issuing cancels and draining",
-                   id_, live_fibers_);
+        if (has_live_user_work) {
+            TINYIO_LOG(warn, "IO #{} destroyed with {} live fiber(s); issuing cancels and draining",
+                       id_, live_fibers_);
+        }
         CancelAndDrain();
     }
 
@@ -216,15 +220,15 @@ void IO::CancelAndDrain() noexcept {
     //
     // IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY matches every request
     // in the ring, whatever its user_data: at this point every request in the
-    // ring belongs to the runtime, and every one of them has to die. The
-    // wake-read is in the ring too; DrainCompletions() re-arms it, so
-    // cancelling it costs one extra completion and nothing else.
+    // ring belongs to the runtime, and every one of them has to die — including
+    // the internal eventfd wake-read into &this->wake_value_ (which
+    // DrainCompletions() will not re-arm once stopping_ is set).
     //
     // Sync-parked fibers are never woken by the runtime. They might be waiting
     // for the IO fibers to finish (e.g., Latch::Wait, Baton::Wait), and
     // waking them early would let them destroy synchronization primitives
     // while the IO fibers are still unwinding, causing Use-After-Free.
-    if (inflight_ops_ > 0) {
+    if (inflight_ops_ > 0 || wake_armed_) {
         auto sqe = GetSqe();
         if (!sqe) {
             ReapOverflow();
@@ -238,6 +242,9 @@ void IO::CancelAndDrain() noexcept {
         } else {
             TINYIO_LOG(error, "cancel SQE alloc failed: [{}] {}", sqe.error().Context(),
                        sqe.error().Message());
+            if (wake_armed_) {
+                Wake();
+            }
         }
     }
 
@@ -252,15 +259,15 @@ void IO::DriveToQuiescence(const char* who) noexcept {
     // runtime is quiesced: it would wait for a completion that can never come.
     drain_to_completion_ = true;
     int consecutive_errors = 0;
-    while (inflight_ops_ > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
+    while (!IsQuiesced()) {
         // Giving up must not return: operations would still be in flight when
-        // the ring is torn down, and the kernel would then reference stack buffers
-        // or Op slots about to be freed.
+        // the ring is torn down, and the kernel would then reference stack buffers,
+        // Op slots, or wake_value_ about to be freed.
         if (!TickCounted(consecutive_errors, who)) {
             TINYIO_FATAL(
-                "IO #{} {}: {} operation(s) still in flight after {} failed ticks; "
-                "tearing the ring down now would be a kernel use-after-free",
-                id_, who, inflight_ops_, consecutive_errors);
+                "IO #{} {}: {} operation(s) still in flight (wake_armed={}) after {} failed "
+                "ticks; tearing the ring down now would be a kernel use-after-free",
+                id_, who, inflight_ops_, wake_armed_, consecutive_errors);
         }
     }
     drain_to_completion_ = false;

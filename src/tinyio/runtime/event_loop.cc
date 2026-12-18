@@ -39,7 +39,7 @@ Result<void> IO::Tick() noexcept {
     // blocking in submit_and_wait now would wait for a completion that can
     // never arrive. Live fibers do not count: one parked on a sync primitive
     // waits for no completion either.
-    if (drain_to_completion_ && inflight_ops_ == 0 && ready_queue_.Empty() && !HasPendingPosts()) {
+    if (drain_to_completion_ && IsQuiesced()) {
         return {};
     }
 

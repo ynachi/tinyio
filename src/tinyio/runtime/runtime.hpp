@@ -594,6 +594,16 @@ private:
         return (post_state_.load(std::memory_order_acquire) & k_post_count_mask) != 0;
     }
 
+    /// True when the loop has nothing left to drain. During final shutdown
+    /// (stopping_ == true), the internal eventfd wake-read into &wake_value_ is
+    /// not re-armed and must also finish before the ring and IO are torn down.
+    [[nodiscard]] bool IsQuiesced() const noexcept {
+        if (inflight_ops_ > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
+            return false;
+        }
+        return !(stopping_.load(std::memory_order_relaxed) && wake_armed_);
+    }
+
     // -----------------------------------------------------------------------
     // 1. Owner-thread hot loop state
     // -----------------------------------------------------------------------
@@ -810,6 +820,8 @@ struct SchedulerAccess {
     [[nodiscard]] static std::size_t DefaultStackSlabCount(const IO& io) noexcept {
         return io.default_stack_arena_->SlabCount();
     }
+
+    [[nodiscard]] static bool WakeArmed(const IO& io) noexcept { return io.wake_armed_; }
 };
 }  // namespace detail
 

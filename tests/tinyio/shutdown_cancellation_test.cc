@@ -9,6 +9,7 @@
 
 #include <gtest/gtest.h>
 
+#include "tinyio/logging.hpp"
 #include "tinyio/runtime/fiber_sync.hpp"
 #include "tinyio/runtime/runtime.hpp"
 
@@ -364,6 +365,88 @@ TEST(ShutdownCancellationTest, SecondRunFromNonOwnerThreadAborts) {
             IO io(0, IoOptions{});
             io.RunUntilDone();
             std::thread t([&] { io.RunUntilDone(); });
+            t.join();
+        },
+        ::testing::KilledBySignal(SIGABRT), "non-owner thread");
+}
+
+TEST(ShutdownCancellationTest, RunDrainsWakeReadWhenIdleAndWithInflightOps) {
+    // 1. Pre-stopped token with inflight_ops_ == 0: Activate() arms wake_fd_,
+    //    and Run()'s CancelAndDrain() must cancel and drain it before returning.
+    {
+        IO io(0, IoOptions{});
+        std::stop_source ss;
+        (void)ss.request_stop();
+        ShutdownWatchdog watchdog;
+        io.Run(ss.get_token());
+        EXPECT_FALSE(detail::SchedulerAccess::WakeArmed(io));
+    }
+
+    // 2. Idle loop woken from SubmitOrWait() by request_stop() (which re-arms
+    //    wake_fd_ on the waking tick before seeing stop_requested()): final
+    //    CancelAndDrain() must drain that re-armed wake_fd_ read too.
+    {
+        IO io(0, IoOptions{});
+        RunAndStopAfter50ms(io);
+        EXPECT_FALSE(detail::SchedulerAccess::WakeArmed(io));
+    }
+
+    // 3. Stop while a user I/O op is also in flight: both the user op and the
+    //    internal wake_fd_ read must be drained when Run() returns.
+    {
+        IO io(0, IoOptions{});
+        (void)io.Spawn([](IO& rt) noexcept {
+            (void)rt.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));
+        });
+        RunAndStopAfter50ms(io);
+        EXPECT_FALSE(detail::SchedulerAccess::WakeArmed(io));
+    }
+}
+
+namespace {
+std::atomic<int> g_teardown_warns{0};
+
+void CountWarnHandler(const LogLevel level, const char*, int, std::string_view) noexcept {
+    if (level >= LogLevel::warn) {
+        g_teardown_warns.fetch_add(1, std::memory_order_relaxed);
+    }
+}
+}  // namespace
+
+TEST(ShutdownCancellationTest, RunUntilDoneDestructorDrainsWakeReadQuietly) {
+    g_teardown_warns.store(0, std::memory_order_relaxed);
+    SetLogHandler(CountWarnHandler);
+    struct Guard {
+        ~Guard() { SetLogHandler(nullptr); }
+    } const reset_guard;
+
+    {
+        ShutdownWatchdog watchdog;
+        IO io(0, IoOptions{});
+        bool ran = false;
+        (void)io.Spawn([&](IO& rt) noexcept {
+            (void)rt.SleepForNs(std::chrono::milliseconds(5));
+            ran = true;
+        });
+        io.RunUntilDone();
+        EXPECT_TRUE(ran);
+        // wake_fd_ stays armed between RunUntilDone() calls for reuse, and
+        // ~IO() must drain it silently (no warn log) even if a Post() queued
+        // an unread task/wakeup beforehand.
+        EXPECT_TRUE(detail::SchedulerAccess::WakeArmed(io));
+        EXPECT_TRUE(io.Post([](IO&) noexcept {}));
+    }
+
+    EXPECT_EQ(g_teardown_warns.load(std::memory_order_relaxed), 0);
+}
+
+TEST(ShutdownCancellationTest, DestructorAfterRunUntilDoneOnForeignThreadAborts) {
+    GTEST_FLAG_SET(death_test_style, "threadsafe");
+    EXPECT_EXIT(
+        {
+            auto io = std::make_unique<IO>(0, IoOptions{});
+            io->RunUntilDone();
+            std::thread t([io_ptr = io.release()]() { delete io_ptr; });
             t.join();
         },
         ::testing::KilledBySignal(SIGABRT), "non-owner thread");
