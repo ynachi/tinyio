@@ -277,7 +277,8 @@ of its connections.
 
 ```cpp
 IoOptions opts;
-opts.sq_entries         = 4096;     // SQ ring size
+opts.sq_entries         = 4096;     // SQ ring size (kernel sizes CQ to 2x SQ)
+opts.max_inflight_ops   = 65536;    // fixed in-flight op registry cap (~20 B/slot; EBUSY past it)
 opts.stack_size         = 256*1024; // fiber stack size
 opts.guard_size         = 4096;     // guard page below each stack
 opts.max_idle_fibers    = 1024;     // fiber pool high-water mark

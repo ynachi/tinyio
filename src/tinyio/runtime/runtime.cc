@@ -27,6 +27,9 @@ namespace {
 // Builds the default arena, rejecting option sizes the arena cannot represent
 // (its constructor would abort on them instead).
 std::unique_ptr<detail::stack::StackArena> MakeDefaultStackArena(const IoOptions& opts) {
+    if (opts.max_inflight_ops == 0) {
+        throw std::invalid_argument("IoOptions::max_inflight_ops must be > 0");
+    }
     if (!detail::stack::StackArena::SizesValid(opts.stack_size, opts.guard_size,
                                                sizeof(detail::fiber::Fiber))) {
         throw std::invalid_argument("IoOptions::stack_size or guard_size is too large");
@@ -134,8 +137,6 @@ Result<void> IO::Initialize() noexcept {
     // disable the ring first (kUringBaseFlags already includes IORING_SETUP_R_DISABLED)
     params.flags |= k_uring_base_flags | opts_.additional_uring_flags;
 
-    params.cq_entries = opts_.sq_entries * 2;
-
     // Safely configure SQPOLL if requested
     if (params.flags & IORING_SETUP_SQPOLL) {
         params.sq_thread_idle = opts_.sq_thread_idle_ms;
@@ -158,7 +159,7 @@ Result<void> IO::Initialize() noexcept {
     ring_initialized_ = true;
 
     try {
-        op_registry_.Init(ring_.sq.ring_entries);
+        op_registry_.Init(opts_.max_inflight_ops);
     } catch (const std::bad_alloc&) {
         return Error::FailErrno(ENOMEM, "op_registry");
     }
@@ -168,8 +169,10 @@ Result<void> IO::Initialize() noexcept {
         return Error::FailErrno(errno, "eventfd");
     }
 
-    TINYIO_LOG(info, "Initialized IO context with {} submission entries (SQPOLL: {})",
-               opts_.sq_entries,
+    TINYIO_LOG(info,
+               "Initialized IO context (sq_entries={}, cq_entries={}, max_inflight_ops={}, "
+               "SQPOLL: {})",
+               ring_.sq.ring_entries, ring_.cq.ring_entries, opts_.max_inflight_ops,
                (opts_.additional_uring_flags & IORING_SETUP_SQPOLL) ? "enabled" : "disabled");
 
     return {};

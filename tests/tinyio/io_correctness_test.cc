@@ -18,6 +18,7 @@
 #include <format>
 #include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <stop_token>
 #include <system_error>
 #include <vector>
@@ -981,4 +982,114 @@ TEST(IOCorrectnessTest, MetadataOpsNullPathAndRenameNoReplace) {
     ASSERT_FALSE(stat_a_after.has_value());
     EXPECT_EQ(stat_a_after.error().Value(), ENOENT);
     EXPECT_TRUE(remove_res.has_value());
+}
+
+TEST(IOCorrectnessTest, ZeroMaxInflightOpsThrowsInvalidArgument) {
+    IoOptions opts;
+    opts.max_inflight_ops = 0;
+    EXPECT_THROW({ IO io(0, opts); }, std::invalid_argument);
+}
+
+TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
+    // 1. max_inflight_ops < sq_entries: 3rd concurrent op returns EBUSY, then recovers.
+    {
+        std::array<UniqueFd, 3> rfds;
+        std::array<UniqueFd, 3> wfds;
+        for (size_t i = 0; i < 3; ++i) {
+            std::array<int, 2> sv{-1, -1};
+            ASSERT_EQ(
+                ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+            rfds[i] = UniqueFd{sv[0]};
+            wfds[i] = UniqueFd{sv[1]};
+        }
+
+        IoOptions opts;
+        opts.sq_entries = 64;
+        opts.max_inflight_ops = 2;
+        IO io{0, opts};
+
+        size_t completed = 0;
+        Result<uint32_t> third_while_full = 0u;
+        Result<uint32_t> third_after_release = 0u;
+
+        for (size_t i = 0; i < 2; ++i) {
+            (void)io.Spawn([&, i](IO& fio) noexcept {
+                std::byte b{};
+                const iovec riov = MakeIov(&b, 1);
+                auto r = fio.Recv(rfds[i], std::span{&riov, 1});
+                EXPECT_TRUE(r.has_value());
+                ++completed;
+            });
+        }
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            std::byte b{};
+            const iovec riov = MakeIov(&b, 1);
+            // Both OpRegistry slots are held by the two parked Recv fibers.
+            third_while_full = fio.Recv(rfds[2], std::span{&riov, 1});
+
+            const char wake = 'x';
+            ASSERT_EQ(::send(wfds[0].Get(), &wake, 1, 0), 1);
+            ASSERT_EQ(::send(wfds[1].Get(), &wake, 1, 0), 1);
+            while (completed < 2) {
+                (void)fio.Yield();
+            }
+
+            ASSERT_EQ(::send(wfds[2].Get(), &wake, 1, 0), 1);
+            third_after_release = fio.Recv(rfds[2], std::span{&riov, 1});
+        });
+
+        io.RunUntilDone();
+        EXPECT_EQ(completed, 2u);
+        ASSERT_FALSE(third_while_full.has_value());
+        EXPECT_EQ(third_while_full.error().Value(), EBUSY);
+        ASSERT_TRUE(third_after_release.has_value());
+        EXPECT_EQ(*third_after_release, 1u);
+    }
+
+    // 2. max_inflight_ops > sq_entries: more ops stay in flight across ticks than fit in SQ.
+    {
+        constexpr size_t k_ops = 20;
+        std::array<UniqueFd, k_ops> rfds;
+        std::array<UniqueFd, k_ops> wfds;
+        for (size_t i = 0; i < k_ops; ++i) {
+            std::array<int, 2> sv{-1, -1};
+            ASSERT_EQ(
+                ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+            rfds[i] = UniqueFd{sv[0]};
+            wfds[i] = UniqueFd{sv[1]};
+        }
+
+        IoOptions opts;
+        opts.sq_entries = 8;
+        opts.batch_max_size = 4;
+        opts.max_inflight_ops = 32;
+        IO io{0, opts};
+
+        size_t entering_recv = 0;
+        size_t succeeded = 0;
+        for (size_t i = 0; i < k_ops; ++i) {
+            (void)io.Spawn([&, i](IO& fio) noexcept {
+                ++entering_recv;
+                std::byte b{};
+                const iovec riov = MakeIov(&b, 1);
+                if (auto r = fio.Recv(rfds[i], std::span{&riov, 1}); r && *r == 1u) {
+                    ++succeeded;
+                }
+            });
+        }
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            while (entering_recv < k_ops) {
+                (void)fio.Yield();
+            }
+            const char wake = 'y';
+            for (size_t i = 0; i < k_ops; ++i) {
+                ASSERT_EQ(::send(wfds[i].Get(), &wake, 1, 0), 1);
+            }
+        });
+
+        io.RunUntilDone();
+        EXPECT_EQ(succeeded, k_ops);
+    }
 }

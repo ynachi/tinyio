@@ -51,9 +51,8 @@ inline constexpr unsigned k_uring_default_additional_flag =
     IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
 
 /// These are mandatory base flags
-inline constexpr unsigned k_uring_base_flags = IORING_SETUP_CQSIZE | IORING_SETUP_CLAMP |
-                                               IORING_SETUP_R_DISABLED | IORING_SETUP_NO_SQARRAY |
-                                               IORING_SETUP_SUBMIT_ALL;
+inline constexpr unsigned k_uring_base_flags = IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED |
+                                               IORING_SETUP_NO_SQARRAY | IORING_SETUP_SUBMIT_ALL;
 
 /// The largest length io_uring accepts for a single read or write.
 inline constexpr size_t k_max_rw_len = 0x7ffff000;
@@ -68,8 +67,18 @@ struct IoOptions {
     /// Additional flags passed to io_uring
     unsigned additional_uring_flags = k_uring_default_additional_flag;
 
-    /// Number of submission queue entries requested from io_uring.
+    /// Number of submission queue entries requested from io_uring. The kernel
+    /// sizes the completion queue to 2x the submission queue automatically.
     std::uint32_t sq_entries = 4096;
+
+    /// Fixed capacity of the in-flight operation registry (~20 bytes/slot).
+    ///
+    /// Decoupled from @c sq_entries because an SQE is consumed on submit while
+    /// an OpRegistry slot lives until its CQE is reaped and the waiting fiber
+    /// resumes. The registry never grows at runtime; exceeding this number of
+    /// concurrent in-flight I/O operations fails new submissions with EBUSY.
+    /// The IO constructor throws std::invalid_argument if set to 0.
+    std::uint32_t max_inflight_ops = 65536;
 
     /// Default usable stack size for newly spawned fibers. Every fiber gets at
     /// least this much (rounded up to whole pages, at least four pages); the
@@ -267,6 +276,10 @@ public:
     // TimerWheel: arming/disarming allocates no memory and submits no SQE.
     // The kernel is only involved (one fire-and-forget ASYNC_CANCEL with
     // IOSQE_CQE_SKIP_SUCCESS) when a deadline actually expires.
+    //
+    // Concurrency cap: at most IoOptions::max_inflight_ops operations may be in
+    // flight concurrently on one IO instance (the registry does not grow at
+    // runtime); submissions beyond that limit fail immediately with EBUSY.
 
     /// Return a Timed handle with a relative timeout @p d from now.
     /// Non-positive durations produce an already-expired handle.
