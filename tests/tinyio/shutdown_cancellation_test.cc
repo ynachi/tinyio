@@ -277,33 +277,24 @@ TEST(ShutdownCancellationTest, AbortNamesTheStuckPrimitive) {
         ::testing::KilledBySignal(SIGABRT), "1 on Mutex \\(fiber [0-9]+\\)");
 }
 
-// A pool with a single slot: the holder takes it and the waiter parks.
-// Built by a function because a designated initializer has a comma, and the
-// preprocessor would read it as another macro argument.
-static BufferPoolConfig OneSlotPool() { return BufferPoolConfig{.slot_size = 4096, .slots = 1}; }
-
 // Two primitives stuck at once are reported separately, each with its fiber
-// ids: the pool waiter and the latch waiter are told apart.
+// ids: the semaphore waiter and the latch waiter are told apart.
 TEST(ShutdownCancellationTest, AbortNamesEveryStuckPrimitive) {
     GTEST_FLAG_SET(death_test_style, "threadsafe");
     EXPECT_EXIT(
         {
             IoOptions opts;
-            opts.buffer_pools = {OneSlotPool()};
             IO io(0, opts);
             Latch never(io, 1);
-            // Holds the only slot, then parks on the latch forever.
-            (void)io.Spawn([&](IO& rt) noexcept {
-                auto buf = rt.TakeFixedBuffer(4096);
-                ASSERT_TRUE(buf.has_value());
-                never.Wait();
-            });
-            // Parks on the pool: the slot is never released.
-            (void)io.Spawn([&](IO& rt) noexcept { (void)rt.AcquireFixedBuffer(4096); });
+            Semaphore sem(io, 0);
+            // Parks on the latch forever.
+            (void)io.Spawn([&](IO&) noexcept { never.Wait(); });
+            // Parks on the zero-count semaphore forever.
+            (void)io.Spawn([&](IO&) noexcept { sem.Acquire(); });
             RunAndStopAfter50ms(io);
         },
         ::testing::KilledBySignal(SIGABRT),
-        "1 on Latch \\(fiber [0-9]+\\), 1 on FixedBufferPool \\(fiber [0-9]+\\)");
+        "1 on Semaphore \\(fiber [0-9]+\\), 1 on Latch \\(fiber [0-9]+\\)");
 }
 
 // 8. A Mutex handed over during shutdown is owned by the woken fiber: Lock()
@@ -332,25 +323,30 @@ TEST(ShutdownCancellationTest, MutexHandoffDuringShutdownSucceeds) {
     mu.Unlock();
 }
 
-// 9. A parent waiting on a TaskGroup is woken by its cancelled children, not
-// by the runtime, and leaves its scope with the group empty.
-TEST(ShutdownCancellationTest, TaskGroupParentWokenByCancelledChildren) {
+// 9. A parent waiting on a Latch is woken by its cancelled children, not
+// by the runtime, and leaves its scope after all children finish unwinding.
+TEST(ShutdownCancellationTest, LatchParentWokenByCancelledChildren) {
     IoOptions opts;
     IO io(0, opts);
     int cancelled_children = 0;
     bool parent_done = false;
 
     (void)io.Spawn([&](IO& rt) noexcept {
-        TaskGroup group(rt);
+        Latch done(rt, 3);
         for (int i = 0; i < 3; ++i) {
-            (void)group.Spawn([&](IO& child) noexcept {
-                auto res = child.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
-                if (!res && res.error().Value() == ECANCELED) {
+            auto res = rt.Spawn([&](IO& child) noexcept {
+                auto sleep_res =
+                    child.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
+                if (!sleep_res && sleep_res.error().Value() == ECANCELED) {
                     ++cancelled_children;
                 }
+                done.CountDown();
             });
+            if (!res) {
+                done.CountDown();
+            }
         }
-        group.Wait();
+        done.Wait();
         parent_done = true;
     });
 

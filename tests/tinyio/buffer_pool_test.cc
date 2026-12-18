@@ -3,13 +3,12 @@
 #include <fcntl.h>
 #include <unistd.h>
 
-#include <chrono>
+#include <climits>
 #include <concepts>
 #include <csignal>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
-#include <optional>
 #include <set>
 #include <system_error>
 #include <type_traits>
@@ -23,28 +22,8 @@
 
 using namespace tinyio;
 
-namespace {
-
-IoOptions WithPool(const size_t slot_size, const uint32_t slots) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = slot_size, .slots = slots}};
-    return opts;
-}
-
-// A runtime with one class per size: the classes never lend to each other.
-IoOptions WithPools(const std::vector<BufferPoolConfig>& pools) {
-    IoOptions opts;
-    opts.buffer_pools = pools;
-    return opts;
-}
-
-// A runtime with a single 4 KiB slot: every handoff is observable.
-class FixedBufferPoolFiberTest : public ::testing::Test {
-protected:
-    IO io_{0, WithPool(4096, 1)};
-};
-
-}  // namespace
+static_assert(sizeof(FixedRegion) == 16);
+static_assert(sizeof(ConstFixedRegion) == 16);
 
 // ---------------------------------------------------------------------------
 // Construction
@@ -63,13 +42,16 @@ TEST(FixedBufferPoolTest, ConstructorRejectsBadSlotGeometry) {
 
 TEST(FixedBufferPoolTest, GeometryIsTwoMiBAligned) {
     FixedBufferPool pool(4096, 8);
+    std::vector<iovec> table;
+    EXPECT_EQ(pool.AppendRegions(table), 0u);
 
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(pool.Base()) % FixedBufferPool::k_huge_page_size, 0u);
-    EXPECT_EQ(pool.AllocatedBytes() % FixedBufferPool::k_huge_page_size, 0u);
-    EXPECT_GE(pool.AllocatedBytes(), pool.TotalBytes());
-    EXPECT_EQ(pool.TotalBytes(), 4096u * 8u);
+    ASSERT_EQ(table.size(), 1u);
+    EXPECT_EQ(reinterpret_cast<uintptr_t>(table[0].iov_base) % FixedBufferPool::k_huge_page_size,
+              0u);
+    EXPECT_EQ(table[0].iov_len, 4096u * 8u);
     EXPECT_EQ(pool.SlotSize(), 4096u);
     EXPECT_EQ(pool.Capacity(), 8u);
+    EXPECT_EQ(pool.Available(), 8u);
 }
 
 // ---------------------------------------------------------------------------
@@ -83,19 +65,27 @@ TEST(FixedBufferPoolTest, SlotMathTwoRegions) {
 
     std::vector<iovec> table;
     const uint16_t base_idx = pool.AppendRegions(table);
+    const size_t total_bytes = pool.SlotSize() * pool.Capacity();
 
     EXPECT_EQ(table.size(), 2u);
     EXPECT_EQ(base_idx, 0);
     EXPECT_EQ(table[0].iov_len, FixedBufferPool::k_one_gib);
-    EXPECT_EQ(table[1].iov_len, pool.TotalBytes() - FixedBufferPool::k_one_gib);
+    EXPECT_EQ(table[1].iov_len, total_bytes - FixedBufferPool::k_one_gib);
 
     // Branchless region math: region 0 holds slots [0, 1023], region 1 the
-    // remaining 513.
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base()), 0);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + size_t{0} * pool.SlotSize()), 0);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + size_t{1023} * pool.SlotSize()), 0);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + size_t{1024} * pool.SlotSize()), 1);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + size_t{1536} * pool.SlotSize()), 1);
+    // remaining 513. LIFO seeding pops slots 0..1536 in order.
+    std::vector<FixedBuffer> leases;
+    leases.reserve(1537);
+    for (uint32_t i = 0; i < 1537; ++i) {
+        auto buf = pool.Take();
+        ASSERT_TRUE(buf.has_value());
+        leases.push_back(std::move(*buf));
+    }
+
+    EXPECT_EQ(FixedRegion(leases[0]).buf_index, 0);
+    EXPECT_EQ(FixedRegion(leases[1023]).buf_index, 0);
+    EXPECT_EQ(FixedRegion(leases[1024]).buf_index, 1);
+    EXPECT_EQ(FixedRegion(leases[1536]).buf_index, 1);
 }
 
 TEST(FixedBufferPoolTest, ThreeRegionAppendAndBoundaryIndexes) {
@@ -108,19 +98,29 @@ TEST(FixedBufferPoolTest, ThreeRegionAppendAndBoundaryIndexes) {
         {nullptr, 1},
     };  // two foreign entries
     const uint16_t first = pool.AppendRegions(table);
+    const size_t total_bytes = pool.SlotSize() * pool.Capacity();
 
     EXPECT_EQ(first, 2u);
     ASSERT_EQ(table.size(), 5u);
     EXPECT_EQ(table[2].iov_len, FixedBufferPool::k_one_gib);
     EXPECT_EQ(table[3].iov_len, FixedBufferPool::k_one_gib);
-    EXPECT_EQ(table[4].iov_len, pool.TotalBytes() - 2 * FixedBufferPool::k_one_gib);
+    EXPECT_EQ(table[4].iov_len, total_bytes - 2 * FixedBufferPool::k_one_gib);
 
-    // Chunk-boundary bytes resolve to the right table index.
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base()), 2u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + FixedBufferPool::k_one_gib - 1), 2u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + FixedBufferPool::k_one_gib), 3u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + 2 * FixedBufferPool::k_one_gib), 4u);
-    EXPECT_EQ(pool.RegistrationIndex(pool.Base() + pool.TotalBytes() - 1), 4u);
+    // Chunk-boundary slots resolve to the right table index.
+    std::vector<FixedBuffer> leases;
+    leases.reserve(40960);
+    for (uint32_t i = 0; i < 40960; ++i) {
+        auto buf = pool.Take();
+        ASSERT_TRUE(buf.has_value());
+        leases.push_back(std::move(*buf));
+    }
+
+    EXPECT_EQ(FixedRegion(leases[0]).buf_index, 2u);
+    EXPECT_EQ(FixedRegion(leases[16383]).buf_index, 2u);
+    EXPECT_EQ(FixedRegion(leases[16384]).buf_index, 3u);
+    EXPECT_EQ(FixedRegion(leases[32767]).buf_index, 3u);
+    EXPECT_EQ(FixedRegion(leases[32768]).buf_index, 4u);
+    EXPECT_EQ(FixedRegion(leases[40959]).buf_index, 4u);
 
     // No slot may straddle a 1 GiB registration boundary: the slot size
     // (64 KiB = 2^16) evenly divides 1 GiB (2^30), so every chunk boundary
@@ -142,17 +142,15 @@ TEST(FixedBufferPoolTest, TakeReturnsValidBuffer) {
 
     auto buf = pool.Take();
     ASSERT_TRUE(buf.has_value());
-    EXPECT_TRUE(buf->Valid());
-    EXPECT_NE(buf->Ptr(), nullptr);
-    EXPECT_EQ(buf->Size(), 4096u);
-    EXPECT_EQ(buf->Data().size(), 4096u);
+    EXPECT_TRUE(static_cast<bool>(*buf));
+    EXPECT_NE(buf->Span().data(), nullptr);
+    EXPECT_EQ(buf->Span().size(), 4096u);
     EXPECT_EQ(pool.Available(), 3u);
 }
 
 TEST(FixedBufferPoolTest, LifoWarmthOrder) {
     FixedBufferPool pool(4096, 4);
 
-    // Seeded slots-1..0, so pops come out 0, 1, 2, 3.
     auto a = pool.Take();
     auto b = pool.Take();
     auto c = pool.Take();
@@ -161,12 +159,10 @@ TEST(FixedBufferPoolTest, LifoWarmthOrder) {
     ASSERT_TRUE(b.has_value());
     ASSERT_TRUE(c.has_value());
     ASSERT_TRUE(d.has_value());
-    EXPECT_EQ(a->Ordinal(), 0u);
-    EXPECT_EQ(b->Ordinal(), 1u);
-    EXPECT_EQ(c->Ordinal(), 2u);
-    EXPECT_EQ(d->Ordinal(), 3u);
+    const std::byte* b_ptr = b->Span().data();
+    const std::byte* d_ptr = d->Span().data();
 
-    // Release 1 then 3: the LIFO top is now 3, then 1 (recently returned slots
+    // Release b then d: the LIFO top is now d, then b (recently returned slots
     // are the hot ones).
     b->Release();
     d->Release();
@@ -176,12 +172,15 @@ TEST(FixedBufferPoolTest, LifoWarmthOrder) {
     auto f = pool.Take();
     ASSERT_TRUE(e.has_value());
     ASSERT_TRUE(f.has_value());
-    EXPECT_EQ(e->Ordinal(), 3u);
-    EXPECT_EQ(f->Ordinal(), 1u);
+    EXPECT_EQ(e->Span().data(), d_ptr);
+    EXPECT_EQ(f->Span().data(), b_ptr);
 }
 
-TEST(FixedBufferPoolTest, OrdinalsAreUniqueAndDense) {
+TEST(FixedBufferPoolTest, SlotsAreUniqueAndDense) {
     FixedBufferPool pool(4096, 8);
+    std::vector<iovec> table;
+    pool.AppendRegions(table);
+    auto* base = static_cast<std::byte*>(table[0].iov_base);
 
     std::vector<FixedBuffer> leases;
     for (uint32_t i = 0; i < 8; ++i) {
@@ -190,14 +189,16 @@ TEST(FixedBufferPoolTest, OrdinalsAreUniqueAndDense) {
         leases.push_back(std::move(*buf));
     }
 
-    std::set<uint32_t> ordinals;
+    std::set<std::byte*> ptrs;
     for (const auto& lease : leases) {
-        EXPECT_TRUE(lease.Valid());
-        ordinals.insert(lease.Ordinal());
-        EXPECT_EQ(lease.Ptr(), pool.Base() + size_t{lease.Ordinal()} * pool.SlotSize());
-        EXPECT_EQ(lease.Size(), 4096u);
+        EXPECT_TRUE(static_cast<bool>(lease));
+        ptrs.insert(const_cast<std::byte*>(lease.Span().data()));
+        const auto offset = static_cast<size_t>(lease.Span().data() - base);
+        EXPECT_EQ(offset % pool.SlotSize(), 0u);
+        EXPECT_LT(offset, pool.SlotSize() * pool.Capacity());
+        EXPECT_EQ(lease.Span().size(), 4096u);
     }
-    EXPECT_EQ(ordinals.size(), 8u);
+    EXPECT_EQ(ptrs.size(), 8u);
 
     // Exhausted: the next non-blocking take fails with EAGAIN.
     auto extra = pool.Take();
@@ -225,7 +226,7 @@ TEST(FixedBufferPoolTest, ExplicitReleaseIsIdempotent) {
     ASSERT_TRUE(buf.has_value());
 
     buf->Release();
-    EXPECT_FALSE(buf->Valid());
+    EXPECT_FALSE(static_cast<bool>(*buf));
     EXPECT_EQ(pool.Available(), 4u);
 
     // A second release must be a no-op -- no double return to the pool.
@@ -246,8 +247,8 @@ TEST(FixedBufferPoolTest, MoveConstructorTransfersOwnership) {
 
     FixedBuffer dst = std::move(*src);
 
-    EXPECT_TRUE(dst.Valid());
-    EXPECT_FALSE(src->Valid());
+    EXPECT_TRUE(static_cast<bool>(dst));
+    EXPECT_FALSE(static_cast<bool>(*src));
     // Still one slot outstanding -- the move did not release it.
     EXPECT_EQ(pool.Available(), 3u);
 }
@@ -265,8 +266,8 @@ TEST(FixedBufferPoolTest, MoveAssignmentReleasesExistingBuffer) {
     // buf2's.
     *buf1 = std::move(*buf2);
 
-    EXPECT_TRUE(buf1->Valid());
-    EXPECT_FALSE(buf2->Valid());
+    EXPECT_TRUE(static_cast<bool>(*buf1));
+    EXPECT_FALSE(static_cast<bool>(*buf2));
     // One slot was released (old buf1), one is still held (now in buf1).
     EXPECT_EQ(pool.Available(), 3u);
 }
@@ -293,325 +294,67 @@ TEST(FixedBufferPoolTest, SelfMoveAssignmentIsNoOp) {
 #endif
 
     // The buffer must still be valid after the self-move.
-    EXPECT_TRUE(buf->Valid());
+    EXPECT_TRUE(static_cast<bool>(*buf));
     EXPECT_EQ(pool.Available(), 3u);
 }
 
-TEST(FixedBufferPoolDeathTest, LeaseBoundsChecksTerminate) {
-    FixedBufferPool pool(4096, 1);
-    auto buf = pool.Take();
-    ASSERT_TRUE(buf.has_value());
-
-    EXPECT_DEATH((void)buf->First(4097), "exceeds slot size");
-    EXPECT_DEATH((void)buf->Subspan(4000, 100), "outside slot");
-}
-
-TEST(FixedBufferPoolDeathTest, RegistrationIndexOutsideMappingTerminates) {
-    FixedBufferPool pool(4096, 1);
-    EXPECT_DEATH((void)pool.RegistrationIndex(pool.Base() + pool.TotalBytes()),
-                 "outside the pool mapping");
-}
-
-// The kernel resolves the buf_index against the registered table, so a lease
-// from a pool this runtime does not know about names the wrong buffer. That
-// is a programming error, not an I/O failure: it terminates.
-TEST(FixedBufferPoolDeathTest, ReadOnAnUnregisteredPoolTerminates) {
-    IO io{0, WithPool(4096, 1)};
-
-    // A pool that was never registered with this runtime.
-    FixedBufferPool foreign{4096, 1};
-    auto buf = foreign.Take();
-    ASSERT_TRUE(buf.has_value());
-
-    EXPECT_DEATH((void)io.Read(UniqueFd{}, *buf, 0), "not registered with this runtime");
-}
-
-TEST(FixedBufferPoolDeathTest, ReadOnStandaloneAcquiredPoolTerminates) {
-    const auto run = [] {
-        IO io{0, WithPool(4096, 1)};
-        FixedBufferPool foreign{4096, 1};
-        (void)io.Spawn([&](IO& rt) noexcept {
-            auto buf = foreign.Acquire(rt);
-            ASSERT_TRUE(buf.has_value());
-            (void)rt.Read(UniqueFd{}, *buf, 0);
-        });
-        io.RunUntilDone();
-    };
-    EXPECT_EXIT(run(), ::testing::KilledBySignal(SIGABRT), "not registered with this runtime");
-}
-
 // ---------------------------------------------------------------------------
-// Asynchronous acquisition (fiber driven)
+// IO::RegisterBuffers
 // ---------------------------------------------------------------------------
 
-// The holder takes the only slot, sleeps, then releases it: the release is
-// what wakes waiter #1, whose own release chains the wake to #2, then #3.
-TEST_F(FixedBufferPoolFiberTest, FifoWakeChain) {
-    std::vector<int> order;
-
-    (void)io_.Spawn([](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        EXPECT_TRUE(buf.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(10));
-        buf->Release();
-    });
-
-    for (int id = 1; id <= 3; ++id) {
-        (void)io_.Spawn([&order, id](IO& rt) noexcept {
-            auto buf = rt.AcquireFixedBuffer(4096);
-            EXPECT_TRUE(buf.has_value());
-            order.push_back(id);
-            buf->Release();
-        });
-    }
-
-    io_.RunUntilDone();
-
-    // Completions come out in spawn order despite the single slot.
-    EXPECT_EQ(order, (std::vector{1, 2, 3}));
-}
-
-// The releaser must not steal the slot it just handed to the woken waiter:
-// the slot is handed over, not put back on the free list.
-TEST_F(FixedBufferPoolFiberTest, ReleasedSlotIsHandedToTheWaiter) {
-    bool thief_blocked = false;
-    bool waiter_ok = false;
-
-    (void)io_.Spawn([&thief_blocked](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        EXPECT_TRUE(buf.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(10));
-        buf->Release();
-        // The slot went to the parked waiter, so the free list is empty.
-        auto stolen = rt.TakeFixedBuffer(4096);
-        thief_blocked = !stolen.has_value();
-    });
-
-    (void)io_.Spawn([&waiter_ok](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        waiter_ok = buf.has_value();
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(thief_blocked);
-    EXPECT_TRUE(waiter_ok);
-}
-
-// Closing a pool wakes every parked fiber with operation_canceled. The
-// runtime never closes its own pool, so this drives a standalone one.
-TEST_F(FixedBufferPoolFiberTest, CloseCancelsWaiters) {
-    FixedBufferPool pool(4096, 1);
-    bool holder_ok = false;
-    bool w1_canceled = false;
-    bool w1_code_ok = false;
-    bool w2_canceled = false;
-    bool w2_code_ok = false;
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        holder_ok = buf.has_value();
-        (void)rt.SleepForNs(std::chrono::milliseconds(5));
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        w1_canceled = !buf.has_value();
-        if (w1_canceled) {
-            w1_code_ok = buf.error() == std::errc::operation_canceled;
-        }
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        w2_canceled = !buf.has_value();
-        if (w2_canceled) {
-            w2_code_ok = buf.error() == std::errc::operation_canceled;
-        }
-    });
-
-    (void)io_.Spawn([&pool](IO& rt) noexcept {
-        (void)rt.SleepForNs(std::chrono::milliseconds(2));
-        pool.Close();
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(holder_ok);
-    EXPECT_TRUE(w1_canceled);
-    EXPECT_TRUE(w1_code_ok);
-    EXPECT_TRUE(w2_canceled);
-    EXPECT_TRUE(w2_code_ok);
-}
-
-// A slot handed to a parked waiter is the waiter's, even when the pool is
-// closed before the waiter gets to run: it must neither be lost in the
-// handoff queue nor turn into operation_canceled.
-TEST_F(FixedBufferPoolFiberTest, SlotHandedOverBeforeCloseReachesTheWaiter) {
-    FixedBufferPool pool(4096, 1);
-    bool waiter_got_slot = false;
-
-    (void)io_.Spawn([&pool](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        EXPECT_TRUE(buf.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(5));
-        buf->Release();  // handed to the parked waiter, which has not run yet
-        pool.Close();
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = pool.Acquire(rt);
-        waiter_got_slot = buf.has_value();
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(waiter_got_slot);
-    EXPECT_EQ(pool.Available(), 1u);
-}
-
-// A closed pool hands out nothing, not even to a fiber that asks later.
-TEST_F(FixedBufferPoolFiberTest, ClosedPoolHandsOutNothing) {
+TEST(FixedBufferPoolRuntimeTest, RegisterBuffersValidation) {
     FixedBufferPool pool(4096, 2);
-    pool.Close();
-
-    auto buf = pool.Take();
-    ASSERT_FALSE(buf.has_value());
-    EXPECT_EQ(buf.error() == std::errc::operation_canceled, true);
-    EXPECT_TRUE(pool.Closed());
-}
-
-// ---------------------------------------------------------------------------
-// Runtime level: one runtime, one pool
-// ---------------------------------------------------------------------------
-
-TEST(FixedBufferPoolRuntimeTest, NoPoolUnlessConfigured) {
-    IO io{0, IoOptions{}};
-    EXPECT_EQ(io.BufferPool(4096), nullptr);
-}
-
-TEST(FixedBufferPoolRuntimeTest, PoolFollowsTheConfig) {
-    IO io{0, WithPool(8192, 3)};
-
-    const auto* pool = io.BufferPool(8192);
-    ASSERT_NE(pool, nullptr);
-    EXPECT_EQ(pool->SlotSize(), 8192u);
-    EXPECT_EQ(pool->Capacity(), 3u);
-
-    auto buf = io.TakeFixedBuffer(8192);
-    ASSERT_TRUE(buf.has_value());
-    EXPECT_EQ(buf->Size(), 8192u);
-    EXPECT_EQ(buf->Pool(), pool);
-    EXPECT_EQ(pool->Available(), 2u);
-}
-
-TEST(FixedBufferPoolRuntimeTest, ExhaustedPoolReturnsEagain) {
-    IO io{0, WithPool(4096, 1)};
-
-    auto held = io.TakeFixedBuffer(4096);
-    ASSERT_TRUE(held.has_value());
-
-    auto extra = io.TakeFixedBuffer(4096);
-    ASSERT_FALSE(extra.has_value());
-    EXPECT_EQ(extra.error().Value(), EAGAIN);
-}
-
-// Asking a runtime without a pool for a fixed buffer is a programming error.
-TEST(FixedBufferPoolDeathTest, TakeWithoutAPoolTerminates) {
     IO io{0, IoOptions{}};
 
-    EXPECT_DEATH((void)io.TakeFixedBuffer(4096), "no buffer pool configured");
+    // Empty region list is rejected.
+    auto empty_res = io.RegisterBuffers({});
+    ASSERT_FALSE(empty_res.has_value());
+    EXPECT_EQ(empty_res.error().Value(), EINVAL);
+
+    // Too many regions (> IOV_MAX) is rejected.
+    std::vector<iovec> too_many(static_cast<size_t>(IOV_MAX) + 1);
+    auto over_res = io.RegisterBuffers(too_many);
+    ASSERT_FALSE(over_res.has_value());
+    EXPECT_EQ(over_res.error().Value(), EINVAL);
+
+    // Registering once succeeds; a second call returns EBUSY.
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
+    auto second_res = io.RegisterBuffers(iovs);
+    ASSERT_FALSE(second_res.has_value());
+    EXPECT_EQ(second_res.error().Value(), EBUSY);
 }
 
-// ---------------------------------------------------------------------------
-// Runtime level: several size classes
-// ---------------------------------------------------------------------------
+TEST(FixedBufferPoolRuntimeTest, RegisterBuffersAfterActivateReturnsEbusy) {
+    FixedBufferPool pool(4096, 1);
+    IO io{0, IoOptions{}};
+    io.RunUntilDone();
 
-// Two classes, two slot sizes, one runtime: a 4 KiB lease and a 64 KiB lease
-// live in the same ring and never see each other.
-TEST(FixedBufferPoolRuntimeTest, SizeClassesCoexist) {
-    IO io{0, WithPools({BufferPoolConfig{.slot_size = 4096, .slots = 2},
-                        BufferPoolConfig{.slot_size = 65536, .slots = 4}})};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    auto res = io.RegisterBuffers(iovs);
+    ASSERT_FALSE(res.has_value());
+    EXPECT_EQ(res.error().Value(), EBUSY);
+}
 
-    EXPECT_EQ(io.BufferPoolCount(), 2u);
-    ASSERT_NE(io.BufferPool(4096), nullptr);
-    ASSERT_NE(io.BufferPool(65536), nullptr);
-    EXPECT_EQ(io.BufferPool(4096)->SlotSize(), 4096u);
-    EXPECT_EQ(io.BufferPool(65536)->SlotSize(), 65536u);
-    EXPECT_EQ(io.BufferPool(4096)->Capacity(), 2u);
-    EXPECT_EQ(io.BufferPool(65536)->Capacity(), 4u);
+TEST(FixedBufferPoolRuntimeTest, MultiplePoolsShareOneRegistrationTable) {
+    FixedBufferPool small_pool(4096, 2);
+    FixedBufferPool large_pool(65536, 4);
+    IO io{0, IoOptions{}};
 
-    auto small = io.TakeFixedBuffer(4096);
-    auto large = io.TakeFixedBuffer(65536);
+    std::vector<iovec> iovs;
+    EXPECT_EQ(small_pool.AppendRegions(iovs), 0u);
+    EXPECT_EQ(large_pool.AppendRegions(iovs), 1u);
+    ASSERT_EQ(iovs.size(), 2u);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
+
+    auto small = small_pool.Take();
+    auto large = large_pool.Take();
     ASSERT_TRUE(small.has_value());
     ASSERT_TRUE(large.has_value());
-    EXPECT_EQ(small->Size(), 4096u);
-    EXPECT_EQ(large->Size(), 65536u);
-    EXPECT_NE(small->Pool(), large->Pool());
-    EXPECT_EQ(io.BufferPool(4096)->Available(), 1u);
-    EXPECT_EQ(io.BufferPool(65536)->Available(), 3u);
-}
-
-// No fallback: a full class fails instead of borrowing a slot of another
-// size. The neighbour class is untouched and still hands out its own slots.
-TEST(FixedBufferPoolRuntimeTest, ExhaustedClassDoesNotBorrowFromAnother) {
-    IO io{0, WithPools({BufferPoolConfig{.slot_size = 4096, .slots = 1},
-                        BufferPoolConfig{.slot_size = 65536, .slots = 1}})};
-
-    auto held = io.TakeFixedBuffer(4096);
-    ASSERT_TRUE(held.has_value());
-
-    auto extra = io.TakeFixedBuffer(4096);
-    ASSERT_FALSE(extra.has_value());
-    EXPECT_EQ(extra.error().Value(), EAGAIN);
-
-    // The 64 KiB class is untouched and still has its slot.
-    auto large = io.TakeFixedBuffer(65536);
-    ASSERT_TRUE(large.has_value());
-    EXPECT_EQ(large->Size(), 65536u);
-    EXPECT_EQ(io.BufferPool(65536)->Available(), 0u);
-}
-
-// A size no class was configured for is ENOENT, not a slot of another size.
-TEST(FixedBufferPoolRuntimeTest, UnknownSizeClassIsEnoent) {
-    IO io{0, WithPools({BufferPoolConfig{.slot_size = 4096, .slots = 1}})};
-
-    auto missing = io.TakeFixedBuffer(12345);
-    ASSERT_FALSE(missing.has_value());
-    EXPECT_EQ(missing.error().Value(), ENOENT);
-
-    EXPECT_EQ(io.BufferPool(12345), nullptr);
-}
-
-// Two classes of the same size would make "a slot of N bytes" ambiguous.
-TEST(FixedBufferPoolRuntimeTest, DuplicateSlotSizeIsRejected) {
-    EXPECT_THROW(IO(0, WithPools({BufferPoolConfig{.slot_size = 4096, .slots = 1},
-                                  BufferPoolConfig{.slot_size = 4096, .slots = 2}})),
-                 std::invalid_argument);
-}
-
-// A fiber waiting for a full class parks; it never wakes up with a slot of
-// another size.
-TEST_F(FixedBufferPoolFiberTest, AcquireOnAFullClassParksInsteadOfBorrowing) {
-    bool acquired = false;
-    size_t acquired_size = 0;
-
-    (void)io_.Spawn([](IO& rt) noexcept {
-        auto held = rt.TakeFixedBuffer(4096);
-        EXPECT_TRUE(held.has_value());
-        (void)rt.SleepForNs(std::chrono::milliseconds(20));
-    });
-
-    (void)io_.Spawn([&](IO& rt) noexcept {
-        auto buf = rt.AcquireFixedBuffer(4096);
-        acquired = buf.has_value();
-        acquired_size = buf.has_value() ? buf->Size() : 0;
-    });
-
-    io_.RunUntilDone();
-
-    EXPECT_TRUE(acquired);
-    EXPECT_EQ(acquired_size, 4096u);
+    EXPECT_EQ(FixedRegion(*small).buf_index, 0u);
+    EXPECT_EQ(FixedRegion(*large).buf_index, 1u);
 }
 
 // ---------------------------------------------------------------------------
@@ -619,31 +362,32 @@ TEST_F(FixedBufferPoolFiberTest, AcquireOnAFullClassParksInsteadOfBorrowing) {
 // ---------------------------------------------------------------------------
 
 TEST(FixedRegionTest, SliceStaysInsideTheSlot) {
-    IO io{0, WithPool(65536, 2)};
+    FixedBufferPool pool(65536, 2);
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
 
-    auto buf = io.TakeFixedBuffer(65536);
+    auto buf = pool.Take();
     ASSERT_TRUE(buf.has_value());
 
     auto region = buf->Slice(4096, 8192);
-    EXPECT_EQ(region.Size(), 8192u);
-    EXPECT_EQ(region.Ptr(), buf->Ptr() + 4096);
-    EXPECT_EQ(region.Pool(), buf->Pool());
-    // The registration index is the one of the chunk the slot lives in, so
-    // the kernel resolves the address inside the right registered region.
-    EXPECT_EQ(region.Index(), buf->Index());
-    EXPECT_EQ(region.Data().size(), 8192u);
+    EXPECT_EQ(region.size, 8192u);
+    EXPECT_EQ(region.data, buf->Span().data() + 4096);
+    EXPECT_EQ(region.buf_index, FixedRegion(*buf).buf_index);
+    EXPECT_EQ(region.Span().size(), 8192u);
 }
 
 TEST(FixedRegionTest, WholeSlotConvertsToARegion) {
-    IO io{0, WithPool(4096, 2)};
+    FixedBufferPool pool(4096, 2);
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
 
-    auto buf = io.TakeFixedBuffer(4096);
+    auto buf = pool.Take();
     ASSERT_TRUE(buf.has_value());
 
-    FixedRegion region(*buf);
-    EXPECT_EQ(region.Size(), 4096u);
-    EXPECT_EQ(region.Ptr(), buf->Ptr());
-    EXPECT_EQ(region.Index(), buf->Index());
+    FixedRegion region = *buf;
+    EXPECT_EQ(region.size, 4096u);
+    EXPECT_EQ(region.data, buf->Span().data());
+    EXPECT_EQ(region.buf_index, 0u);
 }
 
 // An empty lease has nothing to slice: converting it aborts rather than
@@ -653,25 +397,23 @@ TEST(FixedRegionDeathTest, EmptyLeaseConversionTerminates) {
 
     EXPECT_DEATH(
         {
-            const FixedRegion region(empty);
+            const FixedRegion region = empty;
             (void)region;
         },
         "empty lease");
 }
 
 TEST(FixedRegionDeathTest, SliceOutsideTheSlotTerminates) {
-    IO io{0, WithPool(4096, 2)};
-
-    auto buf = io.TakeFixedBuffer(4096);
+    FixedBufferPool pool(4096, 2);
+    auto buf = pool.Take();
     ASSERT_TRUE(buf.has_value());
 
     EXPECT_DEATH((void)buf->Slice(4096, 1), "outside slot");
 }
 
 TEST(FixedRegionDeathTest, EmptySliceTerminates) {
-    IO io{0, WithPool(4096, 2)};
-
-    auto buf = io.TakeFixedBuffer(4096);
+    FixedBufferPool pool(4096, 2);
+    auto buf = pool.Take();
     ASSERT_TRUE(buf.has_value());
 
     EXPECT_DEATH((void)buf->Slice(0, 0), "outside slot");
@@ -696,47 +438,25 @@ static_assert(CanWrite<FixedRegion>);
 static_assert(CanWrite<ConstFixedRegion>);
 static_assert(!CanWrite<std::span<const std::byte>>);
 
-// The removed (fd, buf, len) shape must not compile: an unsigned third
-// argument would silently become the file offset. Offsets (off_t, or a
-// literal 0 / -1) still select the real overloads.
-template <typename B, typename Off>
-concept CanReadAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
-    rt.Read(fd, std::forward<B>(buf), off);
-};
-template <typename B, typename Off>
-concept CanWriteAt = requires(IO& rt, const UniqueFd& fd, B&& buf, Off off) {
-    rt.Write(fd, std::forward<B>(buf), off);
-};
-
-static_assert(!CanReadAt<FixedBuffer&, size_t>);
-static_assert(!CanReadAt<FixedBuffer&, uint32_t>);
-static_assert(CanReadAt<FixedBuffer&, off_t>);
-static_assert(CanReadAt<FixedBuffer&, int>);
-static_assert(CanReadAt<FixedRegion, off_t>);
-
-static_assert(!CanWriteAt<const FixedBuffer&, size_t>);
-static_assert(!CanWriteAt<FixedBuffer&, size_t>);
-static_assert(CanWriteAt<const FixedBuffer&, off_t>);
-static_assert(CanWriteAt<const FixedBuffer&, int>);
-static_assert(CanWriteAt<ConstFixedRegion, off_t>);
-
 // A region writes and reads back through the ring, at a file offset that is
 // not the start of the slot.
 TEST(FixedRegionTest, RegionWriteAndReadBack) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 2}};
-    IO io{0, opts};
+    FixedBufferPool pool(4096, 2);
+    IO io{0, IoOptions{}};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([](IO& fio) noexcept {
+    (void)io.Spawn([&pool](IO& fio) noexcept {
         const auto path = std::filesystem::temp_directory_path() / "tinyio_region_test.bin";
 
-        auto fd_res = fio.Open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        auto fd_res = fio.Open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
-        auto buf = fio.TakeFixedBuffer(4096);
+        auto buf = pool.Take();
         ASSERT_TRUE(buf.has_value());
-        std::memset(buf->Ptr(), 'R', 4096);
+        std::memset(buf->Span().data(), 'R', buf->Span().size());
 
         // Write the first half of the slot at file offset 0 (testing unified
         // trailing args: file_offset, rw_flags).
@@ -745,40 +465,41 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
         EXPECT_EQ(*written, 2048u);
 
         // Read it back directly into a prvalue slice of the second half.
-        auto reader = fio.TakeFixedBuffer(4096);
+        auto reader = pool.Take();
         ASSERT_TRUE(reader.has_value());
         auto read = fio.Read(fd, reader->Slice(2048, 2048), 0);
         ASSERT_TRUE(read.has_value());
         EXPECT_EQ(*read, 2048u);
-        EXPECT_EQ(std::memcmp(reader->Ptr() + 2048, "RRRR", 4), 0);
+        EXPECT_EQ(std::memcmp(reader->Span().data() + 2048, "RRRR", 4), 0);
 
         (void)fio.Close(std::move(fd));
-        (void)fio.Remove(path);
+        (void)fio.Remove(path.c_str());
     });
     io.RunUntilDone();
 }
 
 TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
-    IO io{0, opts};
+    FixedBufferPool pool(4096, 1);
+    IO io{0, IoOptions{}};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([](IO& fio) noexcept {
+    (void)io.Spawn([&pool](IO& fio) noexcept {
         const auto path = std::filesystem::temp_directory_path() / "tinyio_const_region_test.bin";
-        auto fd_res = fio.Open(path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        auto fd_res = fio.Open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
-        auto buf = fio.TakeFixedBuffer(4096);
+        auto buf = pool.Take();
         ASSERT_TRUE(buf.has_value());
-        std::memset(buf->Ptr(), 'C', 4096);
+        std::memset(buf->Span().data(), 'C', buf->Span().size());
 
         const FixedBuffer& cbuf = *buf;
-        static_assert(std::is_same_v<decltype(cbuf.First(4)), std::span<const std::byte>>);
-        static_assert(std::is_same_v<decltype(cbuf.Subspan(4, 4)), std::span<const std::byte>>);
+        static_assert(std::is_same_v<decltype(cbuf.Span()), std::span<const std::byte>>);
         static_assert(std::is_same_v<decltype(cbuf.Slice(0, 1024)), ConstFixedRegion>);
-        EXPECT_EQ(cbuf.First(4).size(), 4u);
-        EXPECT_EQ(cbuf.Subspan(4, 8).size(), 8u);
+        EXPECT_EQ(cbuf.Span().first(4).size(), 4u);
+        EXPECT_EQ(cbuf.Span().subspan(4, 8).size(), 8u);
 
         auto w1 = fio.Write(fd, cbuf.Slice(0, 1024), 0);
         ASSERT_TRUE(w1.has_value());
@@ -789,34 +510,7 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
         EXPECT_EQ(*w2, 4096u);
 
         (void)fio.Close(std::move(fd));
-        (void)fio.Remove(path);
+        (void)fio.Remove(path.c_str());
     });
     io.RunUntilDone();
-}
-
-// ---------------------------------------------------------------------------
-// Runtime teardown with a fiber parked on a slot
-// ---------------------------------------------------------------------------
-
-// kio's model: the runtime never wakes a fiber parked on its pool. One still
-// parked once the runtime has quiesced waits for a lease nobody will ever
-// release (here, one that escaped its fiber), and the runtime aborts instead
-// of hanging or handing the waiter a made-up operation_canceled.
-TEST(FixedBufferPoolDeathTest, ParkedWaiterAtQuiesceAborts) {
-    const auto park_forever = [] {
-        IO io{0, WithPool(4096, 1)};
-        std::optional<FixedBuffer> escaped;
-
-        (void)io.Spawn([&escaped](IO& rt) noexcept {
-            auto buf = rt.AcquireFixedBuffer(4096);
-            if (buf.has_value()) {
-                escaped.emplace(std::move(*buf));
-            }
-        });
-        (void)io.Spawn([](IO& rt) noexcept { (void)rt.AcquireFixedBuffer(4096); });
-
-        io.RunUntilDone();
-    };
-
-    EXPECT_DEATH(park_forever(), "parked fiber");
 }

@@ -78,18 +78,32 @@ std::optional<int> parse_args(int argc, char** argv, Options& opts) {
 // Hot path — called inside a fiber on the handler IO
 // ---------------------------------------------------------------------------
 
+bool send_all(tinyio::IO& fio, const tinyio::UniqueFd& fd, const void* data, size_t len) noexcept {
+    const auto* ptr = static_cast<const std::byte*>(data);
+    while (len > 0) {
+        const iovec iov{.iov_base = const_cast<std::byte*>(ptr), .iov_len = len};
+        auto res = fio.Send(fd, std::span{&iov, 1});
+        if (!res || *res == 0) {
+            return false;
+        }
+        ptr += *res;
+        len -= *res;
+    }
+    return true;
+}
+
 void handle_client(tinyio::IO& fio, int raw_fd) noexcept {
     tinyio::UniqueFd client_fd{raw_fd};
     std::byte buf[4096];
-    const auto response = std::as_bytes(std::span{kHttpResponse.data(), kHttpResponse.size()});
+    const iovec recv_iov{.iov_base = buf, .iov_len = sizeof(buf)};
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
-        auto read_res = fio.Recv(client_fd, std::span{buf});
+        auto read_res = fio.Recv(client_fd, std::span{&recv_iov, 1});
         if (!read_res || *read_res == 0) {
             return;
         }
 
-        if (!fio.SendAll(client_fd, response)) {
+        if (!send_all(fio, client_fd, kHttpResponse.data(), kHttpResponse.size())) {
             return;
         }
     }
