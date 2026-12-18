@@ -4,9 +4,9 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <print>
 
 #if TINYIO_HAVE_STD_STACKTRACE
-#    include <print>
 #    include <stacktrace>
 #else
 #    include <execinfo.h>
@@ -49,8 +49,10 @@ std::mutex g_stderr_mutex;
 void DefaultLogHandler(const LogLevel level, const char* file, const int line,
                        const std::string_view message) noexcept {
     std::lock_guard<std::mutex> lock(g_stderr_mutex);
-    std::println(stderr, "[{}] {}:{}: {:.{}}", LevelName(level), BaseName(file), line,
-                 message.data(), static_cast<int>(message.size()));
+    try {
+        std::println(stderr, "[{}] {}:{}: {}", LevelName(level), BaseName(file), line, message);
+    } catch (...) {
+    }
 }
 
 void PrintStacktraceToStderr() noexcept {
@@ -107,8 +109,10 @@ void EmitLog(const LogLevel level, const char* file, const int line,
     }
     {
         std::lock_guard<std::mutex> lock(g_stderr_mutex);
-        std::println(stderr, "[FATAL] {}:{}: {:.{}}", BaseName(file), line, message.data(),
-                     static_cast<int>(message.size()));
+        try {
+            std::println(stderr, "[FATAL] {}:{}: {}", BaseName(file), line, message);
+        } catch (...) {
+        }
         std::fflush(stderr);
         PrintStacktraceToStderr();
         std::fflush(stderr);
