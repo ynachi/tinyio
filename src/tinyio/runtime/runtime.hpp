@@ -197,8 +197,10 @@ public:
 
     /// Runs the cooperative scheduler until stop is requested.
     ///
-    /// This method is owner-thread-only. It blocks the owner thread only when no fiber is
-    /// ready and the runtime is waiting for io_uring completions.
+    /// This method is owner-thread-only and terminal (one-shot): once it exits,
+    /// the cross-thread post queue is closed and stopping_ stays set, so this
+    /// IO instance cannot be restarted. It blocks the owner thread only when no
+    /// fiber is ready and the runtime is waiting for io_uring completions.
     ///
     /// Run() can also return WITHOUT a stop request: after k_max_tick_errors
     /// consecutive failed ticks it stops the loop, cancels and drains like a
@@ -211,6 +213,9 @@ public:
     /// Run until all fibers have completed and the cross-thread post queue is empty.
     ///
     /// This includes tasks enqueued via Post() before or during the call.
+    /// Unlike Run(), RunUntilDone() does not close the post queue or mark the
+    /// runtime as stopping, so it may be called repeatedly on the owner thread
+    /// to drive work in phases.
     void RunUntilDone() noexcept;
 
     /// Post a callable to this IO's event loop from any thread.
@@ -581,9 +586,14 @@ private:
     /// Cancel every op whose wheel deadline has passed (rare path).
     void ProcessExpiredTimers() noexcept;
 
-    /// Lazily populated monotonic timestamp for the current tick's Phase 1,
-    /// avoiding repeated clock_gettime calls when many fibers arm timeouts.
+    /// Monotonic timestamp in nanoseconds. Cached across fibers resumed in a
+    /// single ResumeReadyFibers() batch to avoid repeated clock_gettime calls
+    /// when many fibers arm timeouts; queries the clock directly whenever
+    /// current_fiber_ == nullptr.
     [[nodiscard]] uint64_t NowNs() noexcept {
+        if (current_fiber_ == nullptr) {
+            return detail::MonotonicNowNs();
+        }
         if (cached_now_ns_ == 0) {
             cached_now_ns_ = detail::MonotonicNowNs();
         }
@@ -724,6 +734,9 @@ private:
 /// multiple I/O calls share one cumulative deadline. Disk-only operations
 /// (Read, Write, Fsync) are intentionally omitted because the kernel
 /// cannot cancel them once dispatched.
+///
+/// @note Owner-thread only: Timeout(), Expired(), and Remaining() read the
+///       owning IO's per-tick clock cache.
 class Timed final {
 public:
     /// Returns a copy whose deadline is tightened to at most @p d from now.

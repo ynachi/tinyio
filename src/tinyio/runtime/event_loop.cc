@@ -31,7 +31,6 @@ Result<void> IO::Tick() noexcept {
     // Phase 1: harvest tasks posted from remote threads, then resume the
     // ready fibers. Resuming is what arms the SQEs, so doing it first means
     // the submit below carries them into the kernel in this very iteration.
-    cached_now_ns_ = 0;
     DrainRemote();
     ResumeReadyFibers();
 
@@ -51,7 +50,6 @@ Result<void> IO::Tick() noexcept {
     }
 
     // Phase 2: submit, and sleep only when nothing is runnable.
-    cached_now_ns_ = 0;
     auto submitted = SubmitOrWait();
 
     // Phase 3: reap, even when the submit failed: completions already in the
@@ -129,6 +127,7 @@ bool IO::EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept 
 }
 
 void IO::ResumeReadyFibers() {
+    cached_now_ns_ = 0;
     for (size_t processed = 0; processed < opts_.batch_max_size; ++processed) {
         auto* fiber = PopReady();
         if (fiber == nullptr) {
@@ -198,7 +197,6 @@ Result<void> IO::SubmitOrWait() noexcept {
 
     io_uring_cqe* cqe = nullptr;
     const auto ret = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, tsp, nullptr);
-    cached_now_ns_ = 0;
 
     if ((post_state_.load(std::memory_order_relaxed) & k_sleeping_bit) != 0) {
         post_state_.fetch_and(~k_sleeping_bit, std::memory_order_relaxed);

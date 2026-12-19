@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <stop_token>
 #include <system_error>
+#include <thread>
 #include <vector>
 
 #include <gtest/gtest.h>
@@ -1092,4 +1093,68 @@ TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
         io.RunUntilDone();
         EXPECT_EQ(succeeded, k_ops);
     }
+}
+
+TEST(IOCorrectnessTest, TimeoutOutsideTickNeverLatchesStaleClock) {
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+    UniqueFd rfd{sv[0]};
+    UniqueFd wfd{sv[1]};
+
+    IO io{0, IoOptions{}};
+
+    // 1. Pre-run: creating a Timed handle before RunUntilDone() must not freeze
+    //    NowNs() across wall-clock time elapsed before the loop starts.
+    const auto early = io.Timeout(30ms);
+    EXPECT_FALSE(early.Expired());
+    std::this_thread::sleep_for(60ms);
+    EXPECT_TRUE(early.Expired());
+    EXPECT_EQ(early.Remaining(), std::chrono::nanoseconds::zero());
+
+    const auto fresh = io.Timeout(120ms);
+    EXPECT_FALSE(fresh.Expired());
+    Result<uint32_t> first_recv = 0u;
+    std::array<std::byte, 2> buf{};
+
+    (void)io.Spawn([&](IO&) noexcept {
+        const iovec riov = MakeIov(buf.data(), buf.size());
+        first_recv = fresh.Recv(rfd, std::span{&riov, 1});
+    });
+    (void)io.Spawn([&](IO& fio) noexcept {
+        (void)fio.SleepForNs(15ms);
+        const std::array<std::byte, 2> msg{std::byte{'o'}, std::byte{'k'}};
+        const iovec wiov = MakeIov(msg.data(), msg.size());
+        (void)fio.Send(wfd, std::span{&wiov, 1});
+    });
+
+    io.RunUntilDone();
+    ASSERT_TRUE(first_recv.has_value());
+    EXPECT_EQ(*first_recv, 2u);
+
+    // 2. Between RunUntilDone() calls: after a phase that expires a timer and
+    //    returns, sleeping on the thread must not poison the next phase's
+    //    io.Timeout() with a stale timestamp.
+    (void)io.Spawn([&](IO& fio) noexcept {
+        std::byte b{};
+        const iovec riov = MakeIov(&b, 1);
+        (void)fio.Timeout(15ms).Recv(rfd, std::span{&riov, 1});
+    });
+    io.RunUntilDone();
+
+    std::this_thread::sleep_for(60ms);
+    const auto next_phase = io.Timeout(45ms);
+    Result<uint32_t> timed_out_recv = 0u;
+    const auto t0 = std::chrono::steady_clock::now();
+    (void)io.Spawn([&](IO&) noexcept {
+        std::byte b{};
+        const iovec riov = MakeIov(&b, 1);
+        timed_out_recv = next_phase.Recv(rfd, std::span{&riov, 1});
+    });
+    io.RunUntilDone();
+    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::steady_clock::now() - t0);
+
+    ASSERT_FALSE(timed_out_recv.has_value());
+    EXPECT_EQ(timed_out_recv.error().Value(), ETIMEDOUT);
+    EXPECT_GE(elapsed.count(), 30);
 }
