@@ -67,20 +67,27 @@ floor. There is no fallback for an older kernel; `IoOptions::guard_size = 0` tur
 
 ## Quick start
 
-### Single-threaded, run until done
+### Single-threaded file I/O
+
+File reads and writes use registered buffers (`FixedBufferPool`), so the kernel DMAs directly without bounce-buffer copies. Declare the pool **before** `IO` so `~IO()` drains and unregisters buffers before the pool unmaps its memory.
 
 ```cpp
+#include <fcntl.h>
+
 #include <cstring>
+#include <string_view>
+#include <vector>
+
 #include "tinyio/tinyio.hpp"
 using namespace tinyio;
 
-static Result<void> hello_fiber(IO& fio) noexcept {
+static Result<void> hello_fiber(IO& fio, FixedBufferPool& pool) noexcept {
     TRY_LOG_ERR(fd, fio.Open("/tmp/hello.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644),
                 "open failed");
-    TRY_LOG_ERR(buf, fio.TakeFixedBuffer(4096), "take_fixed_buffer failed");
+    TRY_LOG_ERR(buf, pool.Take(), "pool exhausted");
 
-    const std::string_view msg = "hello from a fiber\n";
-    std::memcpy(buf.Ptr(), msg.data(), msg.size());
+    constexpr std::string_view msg = "hello from a fiber\n";
+    std::memcpy(buf.Span().data(), msg.data(), msg.size());
     TRY_LOG_ERR_VOID(fio.Write(fd, buf.Slice(0, msg.size()), 0), "write failed");
 
     TRY_VOID(fio.Close(std::move(fd)));
@@ -88,12 +95,18 @@ static Result<void> hello_fiber(IO& fio) noexcept {
 }
 
 int main() {
-    IoOptions opts;
-    opts.buffer_pools = {{.slot_size = 4096, .slots = 4}};
-    IO io(0, opts);
+    FixedBufferPool pool(4096, 4);
+    IO io(0, IoOptions{});
 
-    (void)io.Spawn([](IO& fio) noexcept {
-        if (auto res = hello_fiber(fio); !res) {
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    if (auto reg = io.RegisterBuffers(iovs); !reg) {
+        TINYIO_LOG(error, "register buffers failed: {}", reg.error().Message());
+        return 1;
+    }
+
+    (void)io.Spawn([&pool](IO& fio) noexcept {
+        if (auto res = hello_fiber(fio, pool); !res) {
             TINYIO_LOG(error, "hello failed: [{}] {}", res.error().Context(),
                        res.error().Message());
         }
@@ -108,6 +121,14 @@ int main() {
 Each thread owns one `IO` instance. All threads bind the same port with `TcpListener::BindShared()`, which sets `SO_REUSEPORT`.
 
 ```cpp
+#include <array>
+#include <cstddef>
+#include <span>
+#include <stop_token>
+#include <string_view>
+#include <thread>
+#include <vector>
+
 #include "tinyio/tinyio.hpp"
 using namespace tinyio;
 
@@ -122,17 +143,15 @@ constexpr std::string_view kResponse =
 
 // Handle a single client connection
 static Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
-    std::byte buf[1024];
+    std::array<std::byte, 1024> buf;
 
     while (true) {
-        TRY(r_n, fio.Recv(client_fd, std::span{buf}));
+        TRY(r_n, fio.Recv(client_fd, buf));
         if (r_n == 0) {
             break;  // peer closed
         }
 
-        const std::span response(reinterpret_cast<const std::byte*>(kResponse.data()),
-                                 kResponse.size());
-        if (auto res = fio.SendAll(client_fd, response); !res) {
+        if (auto res = fio.SendAll(client_fd, std::as_bytes(std::span{kResponse})); !res) {
             return res;
         }
     }
@@ -163,7 +182,7 @@ static Result<void> accept_loop(IO& fio, uint16_t port) {
 }
 
 int main() {
-    constexpr size_t num_threads = 4;
+    constexpr std::uint32_t num_threads = 4;
     std::vector<std::jthread> threads;
     std::vector<std::stop_source> stop_sources;
 
@@ -193,23 +212,26 @@ The full example is in `examples/tinyio/03_http_services.cc`.
 ### `IO` — the event loop
 
 ```cpp
-// Construction — takes a worker id, options, and optional fixed buffer configs.
+// Construction — takes a worker id and options.
 IO io(0, IoOptions{});
 
-// Spawn a fiber on the owner thread.
-Result<FiberId> io.Spawn([](IO& io) noexcept { ... });
-Result<FiberId> io.SpawnWithStack(size_t stack_size, [](IO& io) noexcept { ... });
+// Register fixed-buffer regions once at startup (before Run / RunUntilDone).
+Result<void> io.RegisterBuffers(std::span<const iovec> regions);
 
-// Run until all fibers finish. No stop token needed.
+// Spawn a fiber on the owner thread (callable is placed at the top of the fiber stack).
+Result<FiberId> io.Spawn([](IO& io) noexcept { ... });
+
+// Run until all fibers and posted tasks finish.
 void io.RunUntilDone();
 
-// Run until the stop token is fired, then drain.
+// Run until the stop token is fired, then cancel in-flight ops and drain (terminal).
 void io.Run(const std::stop_token& st);
 
 // Yield the current fiber back to the scheduler (cooperative multitasking).
 Result<void> io.Yield();
 
-// Post a task from any thread. Thread-safe. Returns false if the queue is full.
+// Post a task from any thread (spawned as a fiber on the next tick).
+// Returns false when full, on OOM, or stopping. All Post() calls must return before ~IO().
 bool io.Post([](IO& io) noexcept { ... });
 ```
 
@@ -218,44 +240,37 @@ bool io.Post([](IO& io) noexcept { ... });
 ### I/O operations
 
 All operations must be called from inside a running fiber on the owner thread. They suspend the calling fiber until the
-kernel completes the operation.
+kernel completes the operation. At most `IoOptions::max_inflight_ops` operations may be in flight concurrently per `IO`
+(submissions beyond that cap fail immediately with `EBUSY`).
 
 ```cpp
-// Files (all file reads/writes use registered FixedBuffers / FixedRegions)
-Result<UniqueFd>  io.Open(path, flags, mode = 0644)
-Result<void>      io.Close(UniqueFd)
-Result<uint32_t>  io.Read(const UniqueFd&, FixedRegion, off_t file_offset = -1)
-Result<uint32_t>  io.Read(const UniqueFd&, FixedBuffer&, off_t file_offset = -1)
-Result<uint32_t>  io.Write(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1, int rw_flags = 0)
-Result<uint32_t>  io.Write(const UniqueFd&, const FixedBuffer&, off_t file_offset = -1, int rw_flags = 0)
-Result<void>      io.Fsync(const UniqueFd&, bool datasync = false)
-Result<void>      io.Fallocate(const UniqueFd&, int mode, off_t offset, off_t len)
-Result<void>      io.Ftruncate(const UniqueFd&, off_t len)   // kernel 6.9+
-Result<void>      io.Remove(path)
-Result<void>      io.Rename(from, to)
+// Files (reads/writes use registered FixedRegions; FixedBuffer converts implicitly)
+Result<UniqueFd>     io.Open(const char* path, int flags, mode_t mode = 0644)
+Result<void>         io.Close(UniqueFd)
+Result<void>         io.Close(int fd)
+Result<uint32_t>     io.Read(const UniqueFd&, FixedRegion, off_t file_offset = -1, int rw_flags = 0)
+Result<uint32_t>     io.Write(const UniqueFd&, ConstFixedRegion, off_t file_offset = -1, int rw_flags = 0)
+Result<void>         io.Fsync(const UniqueFd&, bool datasync = false)
+Result<struct statx> io.Statx(const UniqueFd&, unsigned int mask)
+Result<struct statx> io.Statx(const char* path, unsigned int mask, int flags = 0)
+Result<void>         io.Fallocate(const UniqueFd&, int mode, off_t offset, off_t len)
+Result<void>         io.Ftruncate(const UniqueFd&, off_t len)   // kernel 6.9+
+Result<void>         io.Remove(const char* path)
+Result<void>         io.Rename(const char* from, const char* to, unsigned int flags = 0)
 
 // Network
-Result<UniqueFd>  io.Accept(const UniqueFd& server, int flags = SOCK_NONBLOCK | SOCK_CLOEXEC)
-Result<UniqueFd>  io.Accept(const UniqueFd& server, SocketAddress& client_addr, int flags = ...)
-Result<void>      io.Connect(const UniqueFd&, const SocketAddress&)
-Result<uint32_t>  io.Poll(const UniqueFd&, unsigned poll_mask)
-Result<uint32_t>  io.Recv(const UniqueFd&, std::span<std::byte>, int flags = 0)
-Result<void>      io.RecvExact(const UniqueFd&, std::span<std::byte>, int flags = 0)
-Result<uint32_t>  io.Send(const UniqueFd&, std::span<const std::byte>, int flags = 0)     // adds MSG_NOSIGNAL
-Result<void>      io.SendAll(const UniqueFd&, std::span<const std::byte>, int flags = 0)  // adds MSG_NOSIGNAL
+Result<UniqueFd>     io.Accept(const UniqueFd& server, int flags = SOCK_NONBLOCK | SOCK_CLOEXEC)
+Result<UniqueFd>     io.Accept(const UniqueFd& server, SocketAddress& client_addr, int flags = ...)
+Result<void>         io.Connect(const UniqueFd&, const SocketAddress&)
+Result<uint32_t>     io.Poll(const UniqueFd&, unsigned poll_mask)
+Result<uint32_t>     io.Recv(const UniqueFd&, std::span<std::byte>, int flags = 0)
+Result<void>         io.RecvExact(const UniqueFd&, std::span<std::byte>, int flags = 0)   // EIO on early EOF; rejects MSG_PEEK
+Result<uint32_t>     io.Send(const UniqueFd&, std::span<const std::byte>, int flags = 0)  // adds MSG_NOSIGNAL
+Result<void>         io.SendAll(const UniqueFd&, std::span<const std::byte>, int flags = 0)  // adds MSG_NOSIGNAL
 
-// Deadlines & Timers
-Timed             io.Timeout(std::chrono::nanoseconds)               // relative deadline handle
-Timed             io.Deadline(std::chrono::steady_clock::time_point) // absolute deadline handle
-Result<void>      io.SleepForNs(std::chrono::nanoseconds)
+// Sleep
+Result<void>         io.SleepForNs(std::chrono::nanoseconds)
 ```
-
-`IO` methods themselves are untimed. Use `io.Timeout(d)` or `io.Deadline(tp)` to obtain a copyable `Timed` handle
-that shares one cumulative deadline across any sequence of cancellable calls (`t.RecvExact(...)`, `t.SendAll(...)`,
-`t.Timeout(50ms)` to tighten). Deadlines use the runtime's 1 ms 4-level intrusive `TimerWheel` with zero heap
-allocations, no SQE, and no kernel timer; only an expired deadline submits a fire-and-forget `IORING_OP_ASYNC_CANCEL`
-(with `IOSQE_CQE_SKIP_SUCCESS`). Disk-only operations (`Read`, `Write`, `Fsync`) are omitted from `Timed`.
-`SleepForNs()` submits an exact `io_uring` timeout.
 
 ### `TcpListener` — convenience socket setup
 
@@ -277,17 +292,17 @@ of its connections.
 
 ```cpp
 IoOptions opts;
-opts.sq_entries         = 4096;     // SQ ring size (kernel sizes CQ to 2x SQ)
-opts.max_inflight_ops   = 65536;    // fixed in-flight op registry cap (~20 B/slot; EBUSY past it)
-opts.stack_size         = 256*1024; // fiber stack size
-opts.guard_size         = 4096;     // guard page below each stack
-opts.max_idle_fibers    = 1024;     // fiber pool high-water mark
-opts.batch_max_size     = 128;      // max fibers resumed per tick
-opts.post_queue_capacity = 4096;    // cross-thread Post() queue size
-opts.sq_thread_cpu      = -1;       // -1 = no SQ poll thread
-opts.sq_thread_idle_ms  = 2000;
-opts.worker_cpu_affinity = {0};     // pin to CPU (empty = no pinning)
-opts.buffer_pools = {{.slot_size = 4096, .slots = 256}};  // fixed buffer size classes
+opts.sq_entries             = 4096;     // SQ ring size (kernel sizes CQ to 2x SQ)
+opts.max_inflight_ops       = 65536;    // fixed in-flight op registry cap (~20 B/slot; EBUSY past it)
+opts.stack_size             = 256*1024; // usable fiber stack size
+opts.guard_size             = 4096;     // MADV_GUARD_INSTALL guard bytes below each stack (0 = off)
+opts.max_idle_fibers        = 1024;     // recycled fiber pool high-water mark
+opts.batch_max_size         = 128;      // max fibers resumed / remote posts drained per tick
+opts.post_queue_capacity    = 4096;     // cross-thread Post() MPSC ring size (rounded to power of 2)
+opts.additional_uring_flags = k_uring_default_additional_flag;
+opts.sq_thread_cpu          = -1;       // -1 = no SQPOLL CPU pinning
+opts.sq_thread_idle_ms      = 2000;
+opts.worker_cpu_affinity    = {0};      // pin owner thread to CPU (empty = no pinning)
 ```
 
 ### Error handling
@@ -313,61 +328,69 @@ TRY_VOID(io.Fsync(fd));    // Result<void>: just propagate
 
 ### Fixed buffer pools
 
-Registered buffers bypass the kernel's bounce-buffer copy on every I/O call. Each entry in
-`IoOptions::buffer_pools` is one **size class** with its own pool of slots; a read or write names the slot
-and the kernel DMAs directly into it.
+`FixedBufferPool` maps a 2 MiB-aligned (`MADV_HUGEPAGE`) region split into fixed-size slots (power of two >= 4096 that
+divides 1 GiB) and exports 1 GiB `iovec` chunks for one-time registration with `IO::RegisterBuffers()`. File `Read` and
+`Write` execute `IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED` so the kernel DMAs directly without bounce buffers.
+
+Declare owning `FixedBufferPool`(s) **before** `IO` so `~IO()` cancels/drains any in-flight DMA and unregisters buffers
+before `~FixedBufferPool()` unmaps the backing pages. Pools and `FixedBuffer` leases are single-threaded (owner-thread
+only).
 
 ```cpp
-IoOptions opts;
-opts.buffer_pools = {
-    {.slot_size = 4096,  .slots = 512},
-    {.slot_size = 65536, .slots = 64},
-};
-IO io(0, opts);
+FixedBufferPool small_pool(4096, 512);
+FixedBufferPool large_pool(65536, 64);
+IO io(0, IoOptions{});
 
-// Inside a fiber
-TRY(buf, io.TakeFixedBuffer(4096));        // non-blocking; EAGAIN when that class is empty
-TRY_VOID(io.AcquireFixedBuffer(4096));     // parks the fiber instead
-TRY_VOID(io.Read(fd, buf, 0));             // count discarded here
-// buf returns to its pool automatically on destruction
+std::vector<iovec> iovs;
+small_pool.AppendRegions(iovs);
+large_pool.AppendRegions(iovs);
+TRY_VOID(io.RegisterBuffers(iovs));
+
+// Inside a fiber on io's owner thread:
+TRY(buf, small_pool.Take());               // LIFO lease; EAGAIN when exhausted
+TRY(n, io.Read(fd, buf, 0));               // whole slot (implicit FixedRegion)
+TRY_VOID(io.Write(fd, buf.Slice(0, n), 0));
+// buf returns its slot to small_pool on destruction (or explicit buf.Release())
 ```
 
-### Synchronization (`Baton`, `Latch`, `Semaphore`, `Mutex`, `TaskGroup`)
+### Synchronization (`Baton`, `Latch`, `Semaphore`, `Mutex`)
 
-tinyio provides fiber-aware synchronization primitives that correctly suspend the fiber without blocking the
-underlying OS thread.
+tinyio provides zero-allocation, fiber-aware synchronization primitives (`src/tinyio/runtime/fiber_sync.hpp`) that park
+the calling fiber on stack-resident intrusive wait nodes without blocking the OS thread. All primitives belong to a
+single `IO` instance (owner-thread only).
 
-#### `TaskGroup<T>`
-Use `TaskGroup` to run multiple fibers concurrently and wait for them to finish (structured concurrency). The
-destructor asserts that no tasks are still active, so children cannot outlive the group's scope.
+- **`Baton`** — one-shot notification (`Wait()`, `TryWait()`, idempotent `Post()`).
+- **`Latch`** — countdown barrier (`CountDown(n = 1)`, `Wait()`) for fan-out / fan-in concurrency.
+- **`Semaphore`** — counting concurrency gate (`Acquire()`, `TryAcquire()`, `Release()`).
+- **`Mutex`** — fiber mutual exclusion (`Lock()`, `TryLock()`, `Unlock()`, RAII `ScopedLock()`).
 
 ```cpp
-// 1. Fire-and-forget (TaskGroup<void> deduced)
-tinyio::TaskGroup group(io);
-(void)group.Spawn([](IO& fio) noexcept { (void)fio; /* Task 1 */ });
-(void)group.Spawn([](IO& fio) noexcept { (void)fio; /* Task 2 */ });
-group.Wait();   // suspends until all tasks finish
+tinyio::Mutex mu(io);
+tinyio::Latch done(io, 2);
+int total = 0;
 
-// 2. Collecting results — capacity is fixed at construction
-tinyio::TaskGroup<int> results(io, 2);
-(void)results.Spawn([](IO& fio) noexcept -> Result<int> { (void)fio; return 42; });
-(void)results.Spawn([](IO& fio) noexcept -> Result<int> { (void)fio; return 100; });
-results.Wait();
-// results.Results() -> std::vector<std::optional<Result<int>>>
-//   nullopt = slot never spawned
-//   engaged = check the inner Result<T>: the task's value, its error,
-//             or the spawn error pre-filled into the slot
+for (int i = 0; i < 2; ++i) {
+    (void)io.Spawn([&](IO&) noexcept {
+        {
+            auto lock = mu.ScopedLock();
+            ++total;
+        }
+        done.CountDown();
+    });
+}
+done.Wait();  // suspends this fiber until both workers call CountDown()
 ```
 
 ### Cross-thread dispatch
 
 ```cpp
-// From any thread — enqueues a task into a bounded MPSC ring
-// (src/tinyio/detail/mpsc_queue.hpp) and wakes the owner thread via eventfd.
-bool ok = io.Post([&](IO& fio) noexcept {
-    (void)fio.Spawn(some_task);
+// From any thread — enqueues a callable into a bounded MPSC ring and wakes the
+// owner thread via eventfd only if it is currently sleeping. The callable runs
+// inside its own newly spawned fiber on the target IO's next tick.
+bool ok = io.Post([client_fd = std::move(fd)](IO& fio) mutable noexcept {
+    (void)handle_client(fio, std::move(client_fd));
 });
-// ok == false if the queue is full
+// ok == false when full, on OOM, or stopping. All Post() calls must return before ~IO().
 ```
 
 ---
@@ -517,15 +540,20 @@ their spawns to fail there.
 - **No migration**: a fiber never moves to another `IO` instance. The `IO*` in each fiber is stable for its lifetime.
 - **Single issuer**: `IORING_SETUP_SINGLE_ISSUER` is always set. Only the owner thread may submit SQEs. The destructor
   calls `std::abort()` if destroyed from the wrong thread with live work.
-- **Deferred task run**: `IORING_SETUP_DEFER_TASKRUN` is on by default. Kernel task callbacks run only inside
-  `io_uring_submit_and_wait`, keeping the hot path free of unexpected kernel re-entry.
+- **Deferred task run**: `IORING_SETUP_DEFER_TASKRUN` is on by default. Kernel `task_work` completions run only when the
+  loop enters the kernel (`io_uring_submit_and_wait` / `io_uring_submit_and_get_events`), keeping fiber execution free
+  of unexpected kernel re-entry.
+- **Generation-tagged `OpRegistry`**: in-flight `io_uring` operations are tracked in a pre-allocated fixed-capacity
+  `OpRegistry` (`IoOptions::max_inflight_ops`, 16 bytes per `Op` slot) indexed by 64-bit `(generation << 32) | slot_id`
+  `OpToken`s in `sqe->user_data` rather than raw `Fiber*` pointers.
 - **Slab stack arena & fiber recycling**: fiber stacks are carved from `StackArena` slabs (`MAP_NORESERVE` +
   `MADV_NOHUGEPAGE`, one VMA per slab) with guard pages installed lazily in batches via
-  `process_madvise(..., MADV_GUARD_INSTALL)` and `Fiber` control blocks embedded above `stack.high`. Default-sized
-  finished fibers are pooled in `idle_fibers_` up to `max_idle_fibers`; returned arena slots receive `MADV_FREE` and
-  extra empty slabs are unmapped (keeping at most one warm empty slab).
-- **Cancellation**: when a stop token fires, all waiting fibers receive `ECANCELED` via `IORING_OP_ASYNC_CANCEL`. New
-  `Syscall()` calls return `ECANCELED` immediately without touching the ring.
+  `process_madvise(..., MADV_GUARD_INSTALL)` and `Fiber` control blocks embedded above `stack.high`. Finished fibers are
+  pooled in `idle_fibers_` up to `max_idle_fibers`; returned arena slots receive `MADV_FREE` and extra empty slabs are
+  unmapped (keeping at most one warm empty slab).
+- **Cancellation**: when a stop token fires, all in-flight operations are cancelled with a single
+  `IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY` SQE and waiting fibers resume with `ECANCELED`. New I/O submissions
+  return `ECANCELED` immediately without touching the ring.
 
 ---
 
