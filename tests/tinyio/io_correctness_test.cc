@@ -3,20 +3,25 @@
 #include <sched.h>
 #include <sys/resource.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
+#include <array>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <format>
 #include <iterator>
 #include <sstream>
+#include <stdexcept>
 #include <stop_token>
 #include <system_error>
 #include <thread>
+#include <vector>
 
 #include <gtest/gtest.h>
 
@@ -32,22 +37,25 @@ using namespace tinyio;
 using namespace std::chrono_literals;
 
 TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
-    IO io{0, opts};
-    (void)io.Spawn([](IO& fio) noexcept {
+    FixedBufferPool pool(4096, 1);
+    IO io{0, IoOptions{}};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
+
+    (void)io.Spawn([&pool](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_file.txt";
 
-        auto fd_res = fio.Open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        auto fd_res = fio.Open(file_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
-        auto buf_res = fio.TakeFixedBuffer(4096);
+        auto buf_res = pool.Take();
         ASSERT_TRUE(buf_res.has_value());
         auto& fixed_buf = *buf_res;
 
         std::string_view test_data = "Hello, tinyio!";
-        std::memcpy(fixed_buf.Ptr(), test_data.data(), test_data.size());
+        std::memcpy(fixed_buf.Span().data(), test_data.data(), test_data.size());
 
         auto write_res = fio.Write(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(write_res.has_value());
@@ -56,28 +64,29 @@ TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
         auto fsync_res = fio.Fsync(fd);
         EXPECT_TRUE(fsync_res.has_value());
 
-        std::memset(fixed_buf.Ptr(), 0, test_data.size());
+        std::memset(fixed_buf.Span().data(), 0, test_data.size());
         auto read_res = fio.Read(fd, fixed_buf.Slice(0, test_data.size()), 0);
         ASSERT_TRUE(read_res.has_value());
         EXPECT_EQ(*read_res, test_data.size());
-        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(fixed_buf.Ptr()), *read_res),
-                  test_data);
+        EXPECT_EQ(
+            std::string_view(reinterpret_cast<const char*>(fixed_buf.Span().data()), *read_res),
+            test_data);
 
-        // Whole-slot overloads read/write the full buffer.
-        std::memset(fixed_buf.Ptr(), 'W', fixed_buf.Size());
+        // Implicit conversion reads/writes the full buffer.
+        std::memset(fixed_buf.Span().data(), 'W', fixed_buf.Span().size());
         auto full_w = fio.Write(fd, fixed_buf, 0);
         ASSERT_TRUE(full_w.has_value());
-        EXPECT_EQ(*full_w, fixed_buf.Size());
+        EXPECT_EQ(*full_w, fixed_buf.Span().size());
 
-        std::memset(fixed_buf.Ptr(), 0, fixed_buf.Size());
+        std::memset(fixed_buf.Span().data(), 0, fixed_buf.Span().size());
         auto full_r = fio.Read(fd, fixed_buf, 0);
         ASSERT_TRUE(full_r.has_value());
-        EXPECT_EQ(*full_r, fixed_buf.Size());
-        EXPECT_EQ(fixed_buf.Ptr()[0], std::byte{'W'});
-        EXPECT_EQ(fixed_buf.Ptr()[fixed_buf.Size() - 1], std::byte{'W'});
+        EXPECT_EQ(*full_r, fixed_buf.Span().size());
+        EXPECT_EQ(fixed_buf.Span()[0], std::byte{'W'});
+        EXPECT_EQ(fixed_buf.Span().back(), std::byte{'W'});
 
         (void)fio.Close(std::move(fd));
-        (void)fio.Remove(file_path);
+        (void)fio.Remove(file_path.c_str());
     });
     io.RunUntilDone();
 }
@@ -99,26 +108,27 @@ TEST(IOCorrectnessTest, SleepForAccuracy) {
 
 // Invalid offsets and zero-sized regions are rejected with EINVAL.
 TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
-    IoOptions opts;
-    opts.buffer_pools = {BufferPoolConfig{.slot_size = 4096, .slots = 1}};
-    IO io{0, opts};
+    FixedBufferPool pool(4096, 1);
+    IO io{0, IoOptions{}};
+    std::vector<iovec> iovs;
+    pool.AppendRegions(iovs);
+    ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([](IO& fio) noexcept {
+    (void)io.Spawn([&pool](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_fixed_range.txt";
-        auto fd_res = fio.Open(file_path, O_CREAT | O_RDWR | O_TRUNC, 0644);
+        auto fd_res = fio.Open(file_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
         UniqueFd fd = std::move(*fd_res);
 
-        auto buf_res = fio.TakeFixedBuffer(4096);
+        auto buf_res = pool.Take();
         ASSERT_TRUE(buf_res.has_value());
         auto& fixed_buf = *buf_res;
 
-        // A zero-length region targeting a registered pool is rejected with EINVAL.
+        // A zero-length region is rejected with EINVAL.
         FixedRegion empty_region{
-            .pool = fixed_buf.Pool(),
-            .data = fixed_buf.Ptr(),
+            .data = fixed_buf.Span().data(),
             .size = 0,
-            .buf_index = fixed_buf.Index(),
+            .buf_index = 0,
         };
         auto zero_write = fio.Write(fd, empty_region, 0);
         ASSERT_FALSE(zero_write.has_value());
@@ -146,7 +156,7 @@ TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
         EXPECT_EQ(neg_reg_write.error().Value(), EINVAL);
 
         (void)fio.Close(std::move(fd));
-        (void)fio.Remove(file_path);
+        (void)fio.Remove(file_path.c_str());
     });
     io.RunUntilDone();
 }
@@ -223,11 +233,10 @@ TEST(IOCorrectnessTest, TcpAcceptEcho) {
         auto client_fd_res = fio.Accept(server_fd);
         ASSERT_TRUE(client_fd_res.has_value());
         (void)fio.Spawn([client_fd = std::move(*client_fd_res)](IO& client_fio) mutable noexcept {
-            std::array<char, 128> buf{};
-            auto read_res = client_fio.Recv(client_fd, std::as_writable_bytes(std::span(buf)));
+            std::array<std::byte, 128> buf{};
+            auto read_res = client_fio.Recv(client_fd, buf);
             if (read_res.has_value() && *read_res > 0) {
-                (void)client_fio.SendAll(client_fd,
-                                         std::as_bytes(std::span(buf).subspan(0, *read_res)));
+                (void)client_fio.SendAll(client_fd, std::span{buf}.first(*read_res));
             }
             (void)client_fio.Close(std::move(client_fd));
         });
@@ -242,13 +251,14 @@ TEST(IOCorrectnessTest, TcpAcceptEcho) {
         ASSERT_TRUE(conn_res.has_value());
 
         std::string_view test_data = "Echo this!";
-        auto write_res = fio.SendAll(client_fd, std::as_bytes(std::span(test_data)));
+        auto write_res = fio.SendAll(client_fd, std::as_bytes(std::span{test_data}));
         ASSERT_TRUE(write_res.has_value());
 
-        std::array<char, 128> buf{};
-        auto read_res = fio.Recv(client_fd, std::as_writable_bytes(std::span(buf)));
+        std::array<std::byte, 128> buf{};
+        auto read_res = fio.Recv(client_fd, buf);
         ASSERT_TRUE(read_res.has_value());
-        EXPECT_EQ(std::string_view(buf.data(), *read_res), test_data);
+        EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(buf.data()), *read_res),
+                  test_data);
         (void)fio.Close(std::move(client_fd));
 
         (void)stop_source.request_stop();
@@ -311,31 +321,6 @@ TEST(IOCorrectnessTest, BindSharedSharesPort) {
     EXPECT_EQ(plain.error(), std::errc::address_in_use);
 }
 
-TEST(IOCorrectnessTest, MaxTimeoutDoesNotOverflowAndExpireImmediately) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-    UniqueFd rfd(sv[0]);
-    UniqueFd wfd(sv[1]);
-
-    IO io{0, IoOptions{}};
-    Result<uint32_t> recv_res = Error::FailErrno(EINVAL, "uninitialized");
-    std::array<std::byte, 8> buf{};
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        recv_res = fio.Timeout(std::chrono::nanoseconds::max()).Recv(rfd, buf);
-    });
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        (void)fio.SleepForNs(30ms);
-        const std::array<std::byte, 2> msg{std::byte{'o'}, std::byte{'k'}};
-        (void)fio.Send(wfd, msg);
-    });
-
-    io.RunUntilDone();
-    ASSERT_TRUE(recv_res.has_value());
-    EXPECT_EQ(*recv_res, 2u);
-}
-
 TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
     IoOptions opts;
     opts.worker_cpu_affinity = {CPU_SETSIZE + 5};
@@ -370,6 +355,17 @@ TEST(IOCorrectnessTest, ErrorCompactAndInterop) {
     const std::string formatted = std::format("{}", e1);
     EXPECT_EQ(oss.str(), formatted);
     EXPECT_NE(formatted.find("[open]"), std::string::npos);
+
+    EXPECT_EQ(e1, EINVAL);
+    EXPECT_EQ(EINVAL, e1);
+    EXPECT_NE(e1, EBUSY);
+
+    constexpr Error ce = Error::FromErrno(EINVAL, "open");
+    static_assert(static_cast<bool>(ce));
+    static_assert(ce.Value() == EINVAL);
+    static_assert(ce.Context() == "open");
+    static_assert(ce == EINVAL);
+    static_assert(ce == std::errc::invalid_argument);
 }
 
 TEST(IOCorrectnessTest, SetSocketOptionAndOptions) {
@@ -389,17 +385,16 @@ TEST(IOCorrectnessTest, SetSocketOptionAndOptions) {
     EXPECT_EQ(r3.error().Value(), EBADF);
 }
 
-TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+TEST(IOCorrectnessTest, RecvSendRoundtripAndEpipe) {
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd a{sv[0]};
     UniqueFd b{sv[1]};
 
     IO io{0, IoOptions{}};
     Result<void> send_res;
     Result<void> recv_res;
-    Result<void> peek_res;
-    Result<void> eof_res;
+    Result<uint32_t> eof_res = 1u;
     Result<uint32_t> epipe_res = 0u;
     Result<uint32_t> epipe_flags_res = 0u;
     std::string received(128 * 1024, '\0');
@@ -409,17 +404,15 @@ TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
         for (size_t i = 0; i < payload.size(); ++i) {
             payload[i] = static_cast<char>('A' + (i % 26));
         }
-        send_res = fio.SendAll(a, std::as_bytes(std::span(payload)));
+        send_res = fio.SendAll(a, std::as_bytes(std::span{payload}));
         (void)fio.Close(std::move(a));
     });
 
     (void)io.Spawn([&](IO& fio) noexcept {
+        recv_res = fio.RecvExact(b, std::as_writable_bytes(std::span{received}));
+        // Peer closed after payload, so the next Recv must return 0 (EOF).
         std::array<std::byte, 4> tmp{};
-        peek_res = fio.RecvExact(b, tmp, MSG_PEEK);
-
-        recv_res = fio.RecvExact(b, std::as_writable_bytes(std::span(received)));
-        // Peer closed after payload, so expecting another byte must return EIO.
-        eof_res = fio.RecvExact(b, tmp);
+        eof_res = fio.Recv(b, tmp);
     });
 
     io.RunUntilDone();
@@ -427,16 +420,14 @@ TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
     ASSERT_TRUE(recv_res.has_value());
     EXPECT_EQ(received.front(), 'A');
     EXPECT_EQ(received.back(), static_cast<char>('A' + ((128 * 1024 - 1) % 26)));
-    ASSERT_FALSE(peek_res.has_value());
-    EXPECT_EQ(peek_res.error().Value(), EINVAL);
-    ASSERT_FALSE(eof_res.has_value());
-    EXPECT_EQ(eof_res.error().Value(), EIO);
+    ASSERT_TRUE(eof_res.has_value());
+    EXPECT_EQ(*eof_res, 0u);
 
     // Send on a socket whose peer closed fails cleanly with EPIPE (MSG_NOSIGNAL
     // prevents SIGPIPE process termination). Passing other flags must not drop
     // MSG_NOSIGNAL: without it the second Send would kill the test process.
-    int sv2[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2), 0);
+    std::array<int, 2> sv2{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv2.data()), 0);
     UniqueFd writer{sv2[0]};
     UniqueFd closed_reader{sv2[1]};
     closed_reader.Reset();
@@ -453,295 +444,312 @@ TEST(IOCorrectnessTest, RecvSendAndRecvExactSendAllRoundtrip) {
     EXPECT_EQ(epipe_flags_res.error().Value(), EPIPE);
 }
 
-TEST(IOCorrectnessTest, RecvExactAndSendAllEnforceCumulativeTimeout) {
-    // 1. RecvExact cumulative timeout
+TEST(IOCorrectnessTest, SocketRecvSendValidation) {
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+    UniqueFd rfd{sv[0]};
+    UniqueFd wfd{sv[1]};
+
+    IO io{0, IoOptions{}};
+    Result<uint32_t> empty_send = 1u;
+    Result<uint32_t> empty_recv = 1u;
+    Result<uint32_t> one_recv = 0u;
+    Result<uint32_t> neg_flag_recv = 0u;
+    Result<uint32_t> neg_flag_send = 0u;
+    std::array<std::byte, 1> got{};
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        neg_flag_recv = fio.Recv(rfd, {}, -1);
+        neg_flag_send = fio.Send(wfd, {}, -1);
+        empty_send = fio.Send(wfd, {});
+
+        const std::array<std::byte, 1> marker{std::byte{'z'}};
+        ASSERT_TRUE(fio.Send(wfd, marker).has_value());
+        empty_recv = fio.Recv(rfd, {});
+        one_recv = fio.Recv(rfd, got);
+    });
+
+    io.RunUntilDone();
+    ASSERT_TRUE(empty_send.has_value());
+    EXPECT_EQ(*empty_send, 0u);
+    ASSERT_TRUE(empty_recv.has_value());
+    EXPECT_EQ(*empty_recv, 0u);
+    ASSERT_TRUE(one_recv.has_value());
+    EXPECT_EQ(*one_recv, 1u);
+    EXPECT_EQ(got[0], std::byte{'z'});
+    ASSERT_FALSE(neg_flag_recv.has_value());
+    EXPECT_EQ(neg_flag_recv.error().Value(), EINVAL);
+    ASSERT_FALSE(neg_flag_send.has_value());
+    EXPECT_EQ(neg_flag_send.error().Value(), EINVAL);
+}
+
+TEST(IOCorrectnessTest, MetadataOpsNullPathAndRenameNoReplace) {
+    IO io{0, IoOptions{}};
+    const auto dir = std::filesystem::temp_directory_path();
+    const auto path_a = dir / "tinyio_meta_a.txt";
+    const auto path_b = dir / "tinyio_meta_b.txt";
+
+    Result<UniqueFd> null_open = UniqueFd{};
+    Result<struct statx> null_statx;
+    Result<void> null_remove;
+    Result<void> null_rename_from;
+    Result<void> null_rename_to;
+    Result<void> null_rename_both;
+
+    Result<struct statx> stat_a;
+    Result<void> noreplace_res;
+    Result<void> rename_res;
+    Result<struct statx> stat_a_after;
+    Result<void> remove_res;
+
+    (void)io.Spawn([&](IO& fio) noexcept {
+        null_open = fio.Open(nullptr, O_RDONLY);
+        null_statx = fio.Statx(nullptr, STATX_SIZE);
+        null_remove = fio.Remove(nullptr);
+        null_rename_from = fio.Rename(nullptr, path_b.c_str());
+        null_rename_to = fio.Rename(path_a.c_str(), nullptr);
+        null_rename_both = fio.Rename(nullptr, nullptr);
+
+        auto fa = fio.Open(path_a.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+        ASSERT_TRUE(fa.has_value());
+        auto fb = fio.Open(path_b.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
+        ASSERT_TRUE(fb.has_value());
+        (void)fio.Close(std::move(*fa));
+        (void)fio.Close(std::move(*fb));
+
+        stat_a = fio.Statx(path_a.c_str(), STATX_SIZE);
+        noreplace_res = fio.Rename(path_a.c_str(), path_b.c_str(), RENAME_NOREPLACE);
+        rename_res = fio.Rename(path_a.c_str(), path_b.c_str());
+        stat_a_after = fio.Statx(path_a.c_str(), STATX_SIZE);
+        remove_res = fio.Remove(path_b.c_str());
+    });
+
+    io.RunUntilDone();
+    ASSERT_FALSE(null_open.has_value());
+    EXPECT_EQ(null_open.error().Value(), EINVAL);
+    ASSERT_FALSE(null_statx.has_value());
+    EXPECT_EQ(null_statx.error().Value(), EINVAL);
+    ASSERT_FALSE(null_remove.has_value());
+    EXPECT_EQ(null_remove.error().Value(), EINVAL);
+    ASSERT_FALSE(null_rename_from.has_value());
+    EXPECT_EQ(null_rename_from.error().Value(), EINVAL);
+    ASSERT_FALSE(null_rename_to.has_value());
+    EXPECT_EQ(null_rename_to.error().Value(), EINVAL);
+    ASSERT_FALSE(null_rename_both.has_value());
+    EXPECT_EQ(null_rename_both.error().Value(), EINVAL);
+
+    ASSERT_TRUE(stat_a.has_value());
+    EXPECT_NE(stat_a->stx_mask & STATX_SIZE, 0u);
+    EXPECT_EQ(stat_a->stx_size, 0u);
+    ASSERT_FALSE(noreplace_res.has_value());
+    EXPECT_EQ(noreplace_res.error().Value(), EEXIST);
+    EXPECT_TRUE(rename_res.has_value());
+    ASSERT_FALSE(stat_a_after.has_value());
+    EXPECT_EQ(stat_a_after.error().Value(), ENOENT);
+    EXPECT_TRUE(remove_res.has_value());
+}
+
+TEST(IOCorrectnessTest, ZeroMaxInflightOpsThrowsInvalidArgument) {
+    IoOptions opts;
+    opts.max_inflight_ops = 0;
+    EXPECT_THROW({ IO io(0, opts); }, std::invalid_argument);
+}
+
+TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
+    // 1. max_inflight_ops < sq_entries: 3rd concurrent op returns EBUSY, then recovers.
     {
-        int sv[2]{-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-        UniqueFd rfd{sv[0]};
-        UniqueFd wfd{sv[1]};
+        std::array<UniqueFd, 3> rfds;
+        std::array<UniqueFd, 3> wfds;
+        for (size_t i = 0; i < 3; ++i) {
+            std::array<int, 2> sv{-1, -1};
+            ASSERT_EQ(
+                ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+            rfds[i] = UniqueFd{sv[0]};
+            wfds[i] = UniqueFd{sv[1]};
+        }
 
-        IO io{0, IoOptions{}};
-        bool reader_done = false;
-        Result<void> recv_res;
+        IoOptions opts;
+        opts.sq_entries = 64;
+        opts.max_inflight_ops = 2;
+        IO io{0, opts};
+
+        size_t completed = 0;
+        Result<uint32_t> third_while_full = 0u;
+        Result<uint32_t> third_after_release = 0u;
+
+        for (size_t i = 0; i < 2; ++i) {
+            (void)io.Spawn([&, i](IO& fio) noexcept {
+                std::array<std::byte, 1> b{};
+                auto r = fio.Recv(rfds[i], b);
+                EXPECT_TRUE(r.has_value());
+                ++completed;
+            });
+        }
 
         (void)io.Spawn([&](IO& fio) noexcept {
-            std::array<std::byte, 6> buf{};
-            recv_res = fio.Timeout(150ms).RecvExact(rfd, buf);
-            reader_done = true;
-        });
+            std::array<std::byte, 1> b{};
+            // Both OpRegistry slots are held by the two parked Recv fibers.
+            third_while_full = fio.Recv(rfds[2], b);
 
-        (void)io.Spawn([&](IO& fio) noexcept {
-            const std::byte b{0x24};
-            for (int i = 0; i < 6 && !reader_done; ++i) {
-                (void)fio.SleepForNs(80ms);
-                if (reader_done) {
-                    break;
-                }
-                if (!fio.Send(wfd, std::span{&b, 1})) {
-                    break;
-                }
+            const char wake = 'x';
+            ASSERT_EQ(::send(wfds[0].Get(), &wake, 1, 0), 1);
+            ASSERT_EQ(::send(wfds[1].Get(), &wake, 1, 0), 1);
+            while (completed < 2) {
+                (void)fio.Yield();
             }
+
+            ASSERT_EQ(::send(wfds[2].Get(), &wake, 1, 0), 1);
+            third_after_release = fio.Recv(rfds[2], b);
         });
 
         io.RunUntilDone();
-        ASSERT_FALSE(recv_res.has_value());
-        EXPECT_EQ(recv_res.error().Value(), ETIMEDOUT);
+        EXPECT_EQ(completed, 2u);
+        ASSERT_FALSE(third_while_full.has_value());
+        EXPECT_EQ(third_while_full.error().Value(), EBUSY);
+        ASSERT_TRUE(third_after_release.has_value());
+        EXPECT_EQ(*third_after_release, 1u);
     }
 
-    // 2. SendAll cumulative timeout
+    // 2. max_inflight_ops > sq_entries: more ops stay in flight across ticks than fit in SQ.
     {
-        int sv[2]{-1, -1};
-        ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-        UniqueFd rfd{sv[0]};
-        UniqueFd wfd{sv[1]};
+        constexpr size_t k_ops = 20;
+        std::array<UniqueFd, k_ops> rfds;
+        std::array<UniqueFd, k_ops> wfds;
+        for (size_t i = 0; i < k_ops; ++i) {
+            std::array<int, 2> sv{-1, -1};
+            ASSERT_EQ(
+                ::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
+            rfds[i] = UniqueFd{sv[0]};
+            wfds[i] = UniqueFd{sv[1]};
+        }
 
-        ASSERT_TRUE(SetSocketOption(wfd, sock_opt::SendBuffer{4096}).has_value());
-        ASSERT_TRUE(SetSocketOption(rfd, sock_opt::RecvBuffer{4096}).has_value());
-        int sndbuf = 0;
-        socklen_t optlen = sizeof(sndbuf);
-        ASSERT_EQ(::getsockopt(wfd.Get(), SOL_SOCKET, SO_SNDBUF, &sndbuf, &optlen), 0);
-        const size_t chunk = std::max<size_t>(4096, static_cast<size_t>(sndbuf));
+        IoOptions opts;
+        opts.sq_entries = 8;
+        opts.batch_max_size = 4;
+        opts.max_inflight_ops = 32;
+        IO io{0, opts};
 
-        IO io{0, IoOptions{}};
-        bool writer_done = false;
-        Result<void> send_res;
-        std::vector<std::byte> payload(16 * chunk, std::byte{0x5a});
-
-        (void)io.Spawn([&](IO& fio) noexcept {
-            send_res = fio.Timeout(150ms).SendAll(wfd, payload);
-            writer_done = true;
-        });
-
-        (void)io.Spawn([&](IO& fio) noexcept {
-            std::vector<std::byte> sink(chunk);
-            while (!writer_done) {
-                (void)fio.SleepForNs(40ms);
-                if (writer_done) {
-                    break;
+        size_t entering_recv = 0;
+        size_t succeeded = 0;
+        for (size_t i = 0; i < k_ops; ++i) {
+            (void)io.Spawn([&, i](IO& fio) noexcept {
+                ++entering_recv;
+                std::array<std::byte, 1> b{};
+                if (auto r = fio.Recv(rfds[i], b); r && *r == 1u) {
+                    ++succeeded;
                 }
-                (void)fio.Timeout(100ms).Recv(rfd, sink);
+            });
+        }
+
+        (void)io.Spawn([&](IO& fio) noexcept {
+            while (entering_recv < k_ops) {
+                (void)fio.Yield();
+            }
+            const char wake = 'y';
+            for (size_t i = 0; i < k_ops; ++i) {
+                ASSERT_EQ(::send(wfds[i].Get(), &wake, 1, 0), 1);
             }
         });
 
         io.RunUntilDone();
-        ASSERT_FALSE(send_res.has_value());
-        EXPECT_EQ(send_res.error().Value(), ETIMEDOUT);
+        EXPECT_EQ(succeeded, k_ops);
     }
 }
 
 namespace {
 
-template <typename T>
-concept HasRead = requires(T t, const UniqueFd& fd, FixedBuffer& b) { t.Read(fd, b); };
-template <typename T>
-concept HasWrite = requires(T t, const UniqueFd& fd, const FixedBuffer& b) { t.Write(fd, b); };
-template <typename T>
-concept HasFsync = requires(T t, const UniqueFd& fd) { t.Fsync(fd); };
+template <typename Buf>
+concept CanIoRecv =
+    requires(IO& io, const UniqueFd& fd, Buf&& b) { io.Recv(fd, std::forward<Buf>(b)); };
 
-static_assert(!HasRead<Timed>);
-static_assert(!HasWrite<Timed>);
-static_assert(!HasFsync<Timed>);
+template <typename Buf>
+concept CanIoSend =
+    requires(IO& io, const UniqueFd& fd, Buf&& b) { io.Send(fd, std::forward<Buf>(b)); };
+
+static_assert(CanIoRecv<std::span<std::byte>>);
+static_assert(CanIoRecv<std::array<std::byte, 8>&>);
+static_assert(CanIoRecv<std::byte (&)[8]>);
+static_assert(CanIoRecv<std::vector<std::byte>&>);
+static_assert(!CanIoRecv<std::span<const std::byte>>);
+static_assert(!CanIoRecv<const std::array<std::byte, 8>&>);
+static_assert(!CanIoRecv<const std::byte (&)[8]>);
+
+static_assert(CanIoSend<std::span<std::byte>>);
+static_assert(CanIoSend<std::span<const std::byte>>);
+static_assert(CanIoSend<std::array<std::byte, 8>&>);
+static_assert(CanIoSend<const std::array<std::byte, 8>&>);
+static_assert(CanIoSend<std::byte (&)[8]>);
+static_assert(CanIoSend<const std::byte (&)[8]>);
+static_assert(CanIoSend<const std::vector<std::byte>&>);
 
 }  // namespace
 
-TEST(IOCorrectnessTest, TimedHandleSharedDeadlineAcrossCalls) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
+TEST(IOCorrectnessTest, SingleBufferSendAllAndRecvExactEdgeCases) {
+    std::array<int, 2> sv{-1, -1};
+    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv.data()), 0);
     UniqueFd rfd{sv[0]};
     UniqueFd wfd{sv[1]};
 
     IO io{0, IoOptions{}};
-    Result<void> first_res;
-    Result<void> second_res;
-    bool expired_after = false;
-    std::chrono::nanoseconds rem_after{1};
-    std::chrono::milliseconds elapsed{0};
+    Result<void> empty_recv;
+    Result<void> empty_send;
+    Result<uint32_t> neg_recv = 0u;
+    Result<uint32_t> neg_send = 0u;
+    Result<void> neg_recv_exact;
+    Result<void> neg_send_all;
+    Result<void> peek_recv_exact;
+    Result<void> exact_ok;
+    Result<void> premature_eof;
+    std::array<std::byte, 6> assembled{};
 
     (void)io.Spawn([&](IO& fio) noexcept {
-        const auto t0 = std::chrono::steady_clock::now();
-        auto t = fio.Timeout(150ms);
-        std::array<std::byte, 4> hdr{};
-        std::array<std::byte, 4> body{};
-        first_res = t.RecvExact(rfd, hdr);
-        second_res = t.RecvExact(rfd, body);
-        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0);
-        expired_after = t.Expired();
-        rem_after = t.Remaining();
+        std::array<std::byte, 4> scratch{};
+        empty_recv = fio.RecvExact(rfd, {});
+        neg_recv = fio.Recv(rfd, scratch, -1);
+        neg_recv_exact = fio.RecvExact(rfd, {}, -1);
+        peek_recv_exact = fio.RecvExact(rfd, scratch, MSG_PEEK);
+
+        exact_ok = fio.RecvExact(rfd, assembled);
+
+        std::array<std::byte, 8> tail{};
+        premature_eof = fio.RecvExact(rfd, tail);
     });
 
     (void)io.Spawn([&](IO& fio) noexcept {
-        const std::array<std::byte, 4> hdr{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
-        (void)fio.SleepForNs(50ms);
-        (void)fio.SendAll(wfd, hdr);
-        // Stall: never send the body.
-        (void)fio.SleepForNs(250ms);
-    });
+        const std::array<std::byte, 2> c1{std::byte{'a'}, std::byte{'b'}};
+        const std::array<std::byte, 4> c2{std::byte{'c'}, std::byte{'d'}, std::byte{'e'},
+                                          std::byte{'f'}};
+        const std::array<std::byte, 3> partial{std::byte{'1'}, std::byte{'2'}, std::byte{'3'}};
 
-    io.RunUntilDone();
-    EXPECT_TRUE(first_res.has_value());
-    ASSERT_FALSE(second_res.has_value());
-    EXPECT_EQ(second_res.error().Value(), ETIMEDOUT);
-    EXPECT_TRUE(expired_after);
-    EXPECT_EQ(rem_after, std::chrono::nanoseconds::zero());
-    EXPECT_GE(elapsed.count(), 120);
-    EXPECT_LT(elapsed.count(), 260);
-}
+        empty_send = fio.SendAll(wfd, {});
+        neg_send = fio.Send(wfd, c1, -1);
+        neg_send_all = fio.SendAll(wfd, {}, -1);
 
-TEST(IOCorrectnessTest, ExpiredHandleFailsFastWithoutSubmitting) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-    UniqueFd rfd{sv[0]};
-    UniqueFd wfd{sv[1]};
-
-    const std::array<std::byte, 4> payload{std::byte{'a'}, std::byte{'b'}, std::byte{'c'},
-                                           std::byte{'d'}};
-    ASSERT_EQ(::send(wfd.Get(), payload.data(), payload.size(), 0), 4);
-
-    IO io{0, IoOptions{}};
-    Result<uint32_t> zero_res = 0u;
-    Result<uint32_t> neg_res = 0u;
-    Result<uint32_t> epoch_res = 0u;
-    Result<void> empty_exact_res;
-    Result<uint32_t> untimed_res = 0u;
-    std::array<std::byte, 4> buf{};
-    std::chrono::microseconds fast_elapsed{0};
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        const auto t0 = std::chrono::steady_clock::now();
-        zero_res = fio.Timeout(0ns).Recv(rfd, buf);
-        neg_res = fio.Timeout(-5ms).Recv(rfd, buf);
-        epoch_res = fio.Deadline(std::chrono::steady_clock::time_point{}).Recv(rfd, buf);
-        empty_exact_res = fio.Timeout(0ns).RecvExact(rfd, {});
-        fast_elapsed = std::chrono::duration_cast<std::chrono::microseconds>(
-            std::chrono::steady_clock::now() - t0);
-
-        // Data must still be intact in the socket because nothing was submitted.
-        untimed_res = fio.Recv(rfd, buf);
+        (void)fio.SendAll(wfd, c1);
+        (void)fio.SleepForNs(10ms);
+        (void)fio.SendAll(wfd, c2);
+        (void)fio.SendAll(wfd, partial);
+        (void)fio.Close(std::move(wfd));
     });
 
     io.RunUntilDone();
-    ASSERT_FALSE(zero_res.has_value());
-    EXPECT_EQ(zero_res.error().Value(), ETIMEDOUT);
-    ASSERT_FALSE(neg_res.has_value());
-    EXPECT_EQ(neg_res.error().Value(), ETIMEDOUT);
-    ASSERT_FALSE(epoch_res.has_value());
-    EXPECT_EQ(epoch_res.error().Value(), ETIMEDOUT);
-    ASSERT_FALSE(empty_exact_res.has_value());
-    EXPECT_EQ(empty_exact_res.error().Value(), ETIMEDOUT);
-    EXPECT_LT(fast_elapsed.count(), 5000);
 
-    ASSERT_TRUE(untimed_res.has_value());
-    EXPECT_EQ(*untimed_res, 4u);
-    EXPECT_EQ(buf, payload);
-}
+    EXPECT_TRUE(empty_recv.has_value());
+    EXPECT_TRUE(empty_send.has_value());
+    ASSERT_FALSE(neg_recv.has_value());
+    EXPECT_EQ(neg_recv.error().Value(), EINVAL);
+    ASSERT_FALSE(neg_send.has_value());
+    EXPECT_EQ(neg_send.error().Value(), EINVAL);
+    ASSERT_FALSE(neg_recv_exact.has_value());
+    EXPECT_EQ(neg_recv_exact.error().Value(), EINVAL);
+    ASSERT_FALSE(neg_send_all.has_value());
+    EXPECT_EQ(neg_send_all.error().Value(), EINVAL);
+    ASSERT_FALSE(peek_recv_exact.has_value());
+    EXPECT_EQ(peek_recv_exact.error().Value(), EINVAL);
 
-TEST(IOCorrectnessTest, OneMsTimerPrecision) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-    UniqueFd rfd{sv[0]};
-    UniqueFd wfd{sv[1]};
-
-    IO io{0, IoOptions{}};
-    Result<uint32_t> recv_res = 0u;
-    std::chrono::milliseconds elapsed{0};
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        std::array<std::byte, 8> buf{};
-        const auto t0 = std::chrono::steady_clock::now();
-        recv_res = fio.Timeout(20ms).Recv(rfd, buf);
-        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0);
-    });
-
-    io.RunUntilDone();
-    ASSERT_FALSE(recv_res.has_value());
-    EXPECT_EQ(recv_res.error().Value(), ETIMEDOUT);
-    EXPECT_GE(elapsed.count(), 15);
-    EXPECT_LT(elapsed.count(), 55);
-}
-
-TEST(IOCorrectnessTest, TimedHandleTightening) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-    UniqueFd rfd{sv[0]};
-    UniqueFd wfd{sv[1]};
-
-    IO io{0, IoOptions{}};
-    Result<uint32_t> tight_res = 0u;
-    Result<uint32_t> loose_res = 0u;
-    std::chrono::milliseconds tight_ms{0};
-    std::chrono::milliseconds loose_ms{0};
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        std::array<std::byte, 8> buf{};
-        const auto t0 = std::chrono::steady_clock::now();
-        tight_res = fio.Timeout(5s).Timeout(50ms).Recv(rfd, buf);
-        const auto t1 = std::chrono::steady_clock::now();
-        loose_res = fio.Timeout(100ms).Timeout(10s).Recv(rfd, buf);
-        const auto t2 = std::chrono::steady_clock::now();
-        tight_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t1 - t0);
-        loose_ms = std::chrono::duration_cast<std::chrono::milliseconds>(t2 - t1);
-    });
-
-    io.RunUntilDone();
-    ASSERT_FALSE(tight_res.has_value());
-    EXPECT_EQ(tight_res.error().Value(), ETIMEDOUT);
-    EXPECT_GE(tight_ms.count(), 35);
-    EXPECT_LT(tight_ms.count(), 150);
-
-    ASSERT_FALSE(loose_res.has_value());
-    EXPECT_EQ(loose_res.error().Value(), ETIMEDOUT);
-    EXPECT_GE(loose_ms.count(), 80);
-    EXPECT_LT(loose_ms.count(), 250);
-}
-
-TEST(IOCorrectnessTest, DeadlineWithSteadyClock) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-    UniqueFd rfd{sv[0]};
-    UniqueFd wfd{sv[1]};
-
-    IO io{0, IoOptions{}};
-    Result<uint32_t> recv_res = 0u;
-    std::chrono::milliseconds elapsed{0};
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        std::array<std::byte, 8> buf{};
-        const auto t0 = std::chrono::steady_clock::now();
-        recv_res = fio.Deadline(t0 + 30ms).Recv(rfd, buf);
-        elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-            std::chrono::steady_clock::now() - t0);
-    });
-
-    io.RunUntilDone();
-    ASSERT_FALSE(recv_res.has_value());
-    EXPECT_EQ(recv_res.error().Value(), ETIMEDOUT);
-    EXPECT_GE(elapsed.count(), 20);
-    EXPECT_LT(elapsed.count(), 120);
-}
-
-TEST(IOCorrectnessTest, TimedOutRecvDoesNotHoldUpRunUntilDone) {
-    int sv[2]{-1, -1};
-    ASSERT_EQ(::socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0, sv), 0);
-    UniqueFd rfd{sv[0]};
-    UniqueFd wfd{sv[1]};
-
-    IO io{0, IoOptions{}};
-    Result<uint32_t> recv_res = 0u;
-
-    (void)io.Spawn([&](IO& fio) noexcept {
-        std::array<std::byte, 8> buf{};
-        recv_res = fio.Timeout(20ms).Recv(rfd, buf);
-    });
-
-    const auto t0 = std::chrono::steady_clock::now();
-    io.RunUntilDone();
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - t0);
-
-    ASSERT_FALSE(recv_res.has_value());
-    EXPECT_EQ(recv_res.error().Value(), ETIMEDOUT);
-    EXPECT_LT(elapsed.count(), 120);
+    EXPECT_TRUE(exact_ok.has_value());
+    EXPECT_EQ(std::string_view(reinterpret_cast<const char*>(assembled.data()), assembled.size()),
+              "abcdef");
+    ASSERT_FALSE(premature_eof.has_value());
+    EXPECT_EQ(premature_eof.error().Value(), EIO);
 }

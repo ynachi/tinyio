@@ -1,6 +1,7 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -25,7 +26,7 @@ class MpscQueue {
 
     struct alignas(64) Slot {
         std::atomic<std::size_t> sequence{0};
-        alignas(T) std::byte storage[sizeof(T)]{};
+        alignas(T) std::array<std::byte, sizeof(T)> storage{};
     };
 
 public:
@@ -48,7 +49,7 @@ public:
             if (static_cast<std::ptrdiff_t>(seq - (dequeue_pos_ + 1U)) != 0) {
                 break;
             }
-            std::destroy_at(std::launder(reinterpret_cast<T*>(slot.storage)));
+            std::destroy_at(std::launder(reinterpret_cast<T*>(slot.storage.data())));
             ++dequeue_pos_;
         }
     }
@@ -66,16 +67,21 @@ public:
             Slot& slot = slots_[pos & mask_];
             const std::size_t seq = slot.sequence.load(std::memory_order_acquire);
             const auto diff = static_cast<std::ptrdiff_t>(seq - pos);
-            if (diff == 0) {
+
+            if (diff < 0) {
+                return false;
+            }
+
+            if (diff > 0) {
+                pos = enqueue_pos_.load(std::memory_order_relaxed);
+            }
+
+            else {
                 if (enqueue_pos_.compare_exchange_weak(pos, pos + 1U, std::memory_order_relaxed)) {
-                    std::construct_at(reinterpret_cast<T*>(slot.storage), std::move(data));
+                    std::construct_at(reinterpret_cast<T*>(slot.storage.data()), std::move(data));
                     slot.sequence.store(pos + 1U, std::memory_order_release);
                     return true;
                 }
-            } else if (diff < 0) {
-                return false;
-            } else {
-                pos = enqueue_pos_.load(std::memory_order_relaxed);
             }
         }
     }
@@ -88,7 +94,7 @@ public:
         if (diff != 0) {
             return false;
         }
-        T* ptr = std::launder(reinterpret_cast<T*>(slot.storage));
+        T* ptr = std::launder(reinterpret_cast<T*>(slot.storage.data()));
         out_data = std::move(*ptr);
         std::destroy_at(ptr);
         slot.sequence.store(dequeue_pos_ + capacity_, std::memory_order_release);

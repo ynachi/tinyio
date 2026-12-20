@@ -7,10 +7,12 @@
 
 #include <array>
 #include <cerrno>
+#include <climits>
 #include <cstdlib>
 #include <cstring>
 #include <format>
 #include <memory>
+#include <new>
 #include <stdexcept>
 #include <stop_token>
 #include <system_error>
@@ -25,6 +27,9 @@ namespace {
 // Builds the default arena, rejecting option sizes the arena cannot represent
 // (its constructor would abort on them instead).
 std::unique_ptr<detail::stack::StackArena> MakeDefaultStackArena(const IoOptions& opts) {
+    if (opts.max_inflight_ops == 0) {
+        throw std::invalid_argument("IoOptions::max_inflight_ops must be > 0");
+    }
     if (!detail::stack::StackArena::SizesValid(opts.stack_size, opts.guard_size,
                                                sizeof(detail::fiber::Fiber))) {
         throw std::invalid_argument("IoOptions::stack_size or guard_size is too large");
@@ -36,29 +41,11 @@ std::unique_ptr<detail::stack::StackArena> MakeDefaultStackArena(const IoOptions
 }  // namespace
 
 IO::IO(const uint32_t id, const IoOptions& opts)
-    : timer_wheel_(std::make_unique<detail::TimerWheel>()),
-      post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
+    : post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
           opts.post_queue_capacity)),
       id_(id),
       opts_(opts),
       default_stack_arena_(MakeDefaultStackArena(opts)) {
-    if (!opts.buffer_pools.empty()) {
-        buffer_pools_.reserve(opts.buffer_pools.size());
-        for (const auto& cfg : opts.buffer_pools) {
-            // Two classes of the same size would make "take a slot of N bytes"
-            // ambiguous, so they are rejected here rather than silently
-            // shadowing each other.
-            for (const auto& pool : buffer_pools_) {
-                if (pool->SlotSize() == cfg.slot_size) {
-                    throw std::invalid_argument(
-                        "two buffer pools with the same slot size are ambiguous");
-                }
-            }
-            buffer_pools_.push_back(std::make_unique<FixedBufferPool>(cfg.slot_size, cfg.slots));
-            buffer_pools_.back()->SetOwner(this);
-        }
-    }
-
     if (auto res = Initialize(); !res) {
         // The destructor does not run when a constructor throws: release what
         // Initialize() created before it failed.
@@ -94,25 +81,29 @@ IO::~IO() noexcept {
     // Quiesce in-flight work before releasing kernel resources.
     //
     // If the ring was activated and there is still live work (fibers waiting
-    // on io_uring CQEs, ready fibers not yet resumed), we must cancel and drain
-    // here so the kernel does not reference freed Operation* pointers after
-    // io_uring_queue_exit().
+    // on io_uring CQEs, ready fibers not yet resumed, or the internal eventfd
+    // wake-read pointing at &this->wake_value_), we must cancel and drain here
+    // so the kernel does not reference freed fiber stack buffers, Op slots, or
+    // this->wake_value_ after io_uring_queue_exit().
     //
     // This MUST run on the owner thread: IORING_SETUP_SINGLE_ISSUER forbids
     // cross-thread submission.  Destroying the IO from another thread while
     // the ring has live work is a kernel UAF and causes abort.
-    const bool has_live_work = live_fibers_ > 0 || inflight_ops_ > 0 || !ready_queue_.Empty();
+    const bool has_live_user_work = live_fibers_ > 0 || inflight_ops_ > 0 || !ready_queue_.Empty();
+    const bool needs_drain = has_live_user_work || wake_armed_;
 
-    if (is_activated_ && !was_stopping && has_live_work) {
+    if (is_activated_ && !was_stopping && needs_drain) {
         if (!IsOwnerThread()) {
             TINYIO_FATAL(
-                "IO #{} destroyed from a non-owner thread with {} live fiber(s) "
-                "and {} op(s) in-flight — aborting to prevent kernel UAF",
-                id_, live_fibers_, inflight_ops_);
+                "IO #{} destroyed from a non-owner thread with {} live fiber(s), "
+                "{} op(s) in-flight (wake_armed={}) — aborting to prevent kernel UAF",
+                id_, live_fibers_, inflight_ops_, wake_armed_);
         }
 
-        TINYIO_LOG(warn, "IO #{} destroyed with {} live fiber(s); issuing cancels and draining",
-                   id_, live_fibers_);
+        if (has_live_user_work) {
+            TINYIO_LOG(warn, "IO #{} destroyed with {} live fiber(s); issuing cancels and draining",
+                       id_, live_fibers_);
+        }
         CancelAndDrain();
     }
 
@@ -120,6 +111,11 @@ IO::~IO() noexcept {
     // started): a drain aborts on fibers that are still parked.
     if (live_fibers_ > 0) {
         TINYIO_LOG(warn, "IO #{} teardown: {} fiber(s) never ran", id_, live_fibers_);
+    }
+
+    if (buffers_registered_) {
+        (void)io_uring_unregister_buffers(&ring_);
+        buffers_registered_ = false;
     }
 
     if (ring_initialized_) {
@@ -130,13 +126,6 @@ IO::~IO() noexcept {
     if (wake_fd_ >= 0) {
         ::close(wake_fd_);
         wake_fd_ = -1;
-    }
-
-    // Detach the pools before the fibers go away: a fiber parked on a slot
-    // points at memory that is about to be freed, so the pool must not try to
-    // unpark it afterwards.
-    for (auto& pool : buffer_pools_) {
-        pool->Detach();
     }
 
     // Release all fiber stacks and Fiber objects (both live and idle).
@@ -150,8 +139,6 @@ Result<void> IO::Initialize() noexcept {
 
     // disable the ring first (kUringBaseFlags already includes IORING_SETUP_R_DISABLED)
     params.flags |= k_uring_base_flags | opts_.additional_uring_flags;
-
-    params.cq_entries = opts_.sq_entries * 2;
 
     // Safely configure SQPOLL if requested
     if (params.flags & IORING_SETUP_SQPOLL) {
@@ -174,47 +161,52 @@ Result<void> IO::Initialize() noexcept {
     }
     ring_initialized_ = true;
 
+    try {
+        op_registry_.Init(opts_.max_inflight_ops);
+    } catch (const std::bad_alloc&) {
+        return Error::FailErrno(ENOMEM, "op_registry");
+    }
+
     wake_fd_ = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
     if (wake_fd_ < 0) {
         return Error::FailErrno(errno, "eventfd");
     }
 
-    // One iovec per <= 1 GiB chunk, not per slot: the kernel's registered
-    // buffer table is far smaller than the number of slots a pool holds. The
-    // kernel pins the pages, which counts against RLIMIT_MEMLOCK unless the
-    // process has CAP_IPC_LOCK.
-    //
-    // Every pool contributes its chunks to the one table of the ring, and
-    // each pool keeps the index its own chunks start at.
-    if (!buffer_pools_.empty()) {
-        std::vector<iovec> table;
-        size_t pinned_bytes = 0;
-        for (auto& pool : buffer_pools_) {
-            pool->AppendRegions(table);
-            pinned_bytes += pool->AllocatedBytes();
-            TINYIO_LOG(info, "registered a buffer pool of {} x {} bytes", pool->Capacity(),
-                       pool->SlotSize());
-        }
-        if (const int ret = io_uring_register_buffers(&ring_, table.data(),
-                                                      static_cast<unsigned int>(table.size()));
-            ret < 0) {
-            TINYIO_LOG(error,
-                       "io_uring_register_buffers failed: {} ({} regions, {} bytes pinned){}",
-                       std::strerror(-ret), table.size(), pinned_bytes,
-                       ret == -ENOMEM ? "; check `ulimit -l` (RLIMIT_MEMLOCK) or LimitMEMLOCK= "
-                                        "in the unit file"
-                                      : "");
-            return Error::FailErrno(-ret, "io_uring_register_buffers");
-        }
-        for (auto& pool : buffer_pools_) {
-            pool->MarkRegistered();
-        }
-    }
-
-    TINYIO_LOG(info, "Initialized IO context with {} submission entries (SQPOLL: {})",
-               opts_.sq_entries,
+    TINYIO_LOG(info,
+               "Initialized IO context (sq_entries={}, cq_entries={}, max_inflight_ops={}, "
+               "SQPOLL: {})",
+               ring_.sq.ring_entries, ring_.cq.ring_entries, opts_.max_inflight_ops,
                (opts_.additional_uring_flags & IORING_SETUP_SQPOLL) ? "enabled" : "disabled");
 
+    return {};
+}
+
+Result<void> IO::RegisterBuffers(const std::span<const iovec> regions) noexcept {
+    if (is_activated_ || buffers_registered_) {
+        return Error::FailErrno(EBUSY, "register_buffers");
+    }
+    if (regions.empty() || regions.size() > static_cast<size_t>(IOV_MAX)) {
+        return Error::FailErrno(EINVAL, "register_buffers");
+    }
+
+    size_t pinned_bytes = 0;
+    for (const auto& iov : regions) {
+        pinned_bytes += iov.iov_len;
+    }
+
+    if (const int ret = io_uring_register_buffers(&ring_, regions.data(),
+                                                  static_cast<unsigned int>(regions.size()));
+        ret < 0) {
+        TINYIO_LOG(error, "io_uring_register_buffers failed: {} ({} regions, {} bytes pinned){}",
+                   std::strerror(-ret), regions.size(), pinned_bytes,
+                   ret == -ENOMEM ? "; check `ulimit -l` (RLIMIT_MEMLOCK) or LimitMEMLOCK= "
+                                    "in the unit file"
+                                  : "");
+        return Error::FailErrno(-ret, "register_buffers");
+    }
+
+    buffers_registered_ = true;
+    TINYIO_LOG(info, "registered {} buffer region(s) ({} bytes)", regions.size(), pinned_bytes);
     return {};
 }
 
@@ -227,15 +219,15 @@ void IO::CancelAndDrain() noexcept {
     //
     // IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY matches every request
     // in the ring, whatever its user_data: at this point every request in the
-    // ring belongs to the runtime, and every one of them has to die. The
-    // wake-read is in the ring too; DrainCompletions() re-arms it, so
-    // cancelling it costs one extra completion and nothing else.
+    // ring belongs to the runtime, and every one of them has to die — including
+    // the internal eventfd wake-read into &this->wake_value_ (which
+    // DrainCompletions() will not re-arm once stopping_ is set).
     //
     // Sync-parked fibers are never woken by the runtime. They might be waiting
-    // for the IO fibers to finish (e.g., TaskGroup::Wait, Latch::Wait), and
+    // for the IO fibers to finish (e.g., Latch::Wait, Baton::Wait), and
     // waking them early would let them destroy synchronization primitives
     // while the IO fibers are still unwinding, causing Use-After-Free.
-    if (inflight_ops_ > 0) {
+    if (inflight_ops_ > 0 || wake_armed_) {
         auto sqe = GetSqe();
         if (!sqe) {
             ReapOverflow();
@@ -249,6 +241,9 @@ void IO::CancelAndDrain() noexcept {
         } else {
             TINYIO_LOG(error, "cancel SQE alloc failed: [{}] {}", sqe.error().Context(),
                        sqe.error().Message());
+            if (wake_armed_) {
+                Wake();
+            }
         }
     }
 
@@ -263,15 +258,15 @@ void IO::DriveToQuiescence(const char* who) noexcept {
     // runtime is quiesced: it would wait for a completion that can never come.
     drain_to_completion_ = true;
     int consecutive_errors = 0;
-    while (inflight_ops_ > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
+    while (!IsQuiesced()) {
         // Giving up must not return: operations would still be in flight when
-        // the ring is torn down, and the kernel would then reference Operation
-        // objects that live inside the fibers about to be freed.
+        // the ring is torn down, and the kernel would then reference stack buffers,
+        // Op slots, or wake_value_ about to be freed.
         if (!TickCounted(consecutive_errors, who)) {
             TINYIO_FATAL(
-                "IO #{} {}: {} operation(s) still in flight after {} failed ticks; "
-                "tearing the ring down now would be a kernel use-after-free",
-                id_, who, inflight_ops_, consecutive_errors);
+                "IO #{} {}: {} operation(s) still in flight (wake_armed={}) after {} failed "
+                "ticks; tearing the ring down now would be a kernel use-after-free",
+                id_, who, inflight_ops_, wake_armed_, consecutive_errors);
         }
     }
     drain_to_completion_ = false;
@@ -279,8 +274,7 @@ void IO::DriveToQuiescence(const char* who) noexcept {
 
 void IO::AbortIfParkedFibers() const noexcept {
     // Called once quiesced: nothing ready, nothing in flight. A fiber still
-    // live is parked on a sync primitive or on the buffer pool, and nothing
-    // can ever wake it.
+    // live is parked on a sync primitive, and nothing can ever wake it.
     if (live_fibers_ == 0) {
         return;
     }
@@ -288,7 +282,7 @@ void IO::AbortIfParkedFibers() const noexcept {
     // Name the culprit: every parked fiber records what it is waiting on, so
     // the report says "1 on Mutex (fiber 4)" instead of a count plus guesses.
     // Grouped by WaitKind, in enum order.
-    constexpr auto k_kinds = static_cast<size_t>(detail::fiber::WaitKind::buffer_pool) + 1;
+    constexpr auto k_kinds = detail::fiber::k_wait_kind_count;
     std::array<std::string, k_kinds> ids;
     std::array<size_t, k_kinds> counts{};
     for (const detail::fiber::Fiber* fiber : all_fibers_) {

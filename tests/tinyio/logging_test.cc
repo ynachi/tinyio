@@ -7,7 +7,9 @@
 
 #include <csignal>
 #include <cstdio>
+#include <cstring>
 #include <format>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -85,6 +87,26 @@ TEST_F(LoggingTest, CustomHandlerCapturesAndFiltersRecords) {
     EXPECT_EQ(g_records[1].message, "error boom");
 }
 
+TEST_F(LoggingTest, DefaultHandlerFormatsNonNullTerminatedStringViewSafely) {
+    // Heap allocation with exact size (no trailing NUL byte): under ASan,
+    // reading past raw[3] via strlen() immediately triggers heap-buffer-overflow.
+    auto raw = std::make_unique<char[]>(4);  // NOLINT(modernize-avoid-c-arrays)
+    std::memcpy(raw.get(), "SAFE", 4);
+
+    constexpr std::string_view k_full = "prefix_SLICE_suffix";
+    const std::string_view mid = k_full.substr(7, 5);
+
+    testing::internal::CaptureStderr();
+    tinyio::detail::EmitLog(tinyio::LogLevel::error, "/path/to/logging_test.cc", 77,
+                            std::string_view(raw.get(), 4));
+    tinyio::detail::EmitLog(tinyio::LogLevel::warn, "logging_test.cc", 88, mid);
+    const std::string out = testing::internal::GetCapturedStderr();
+
+    EXPECT_EQ(out,
+              "[ERROR] logging_test.cc:77: SAFE\n"
+              "[WARN] logging_test.cc:88: SLICE\n");
+}
+
 TEST(LoggingDeathTest, TinyioCheckAbortsWithMessage) {
     EXPECT_EXIT(
         {
@@ -121,4 +143,14 @@ TEST(LoggingDeathTest, TinyioFatalInvokesCustomHandlerAndWritesStderr) {
         ::testing::KilledBySignal(SIGABRT),
         "CUSTOM_HANDLER_FATAL\\[4\\] .*logging_test\\.cc:[0-9]+ disk full 99\n"
         "\\[FATAL\\] logging_test\\.cc:[0-9]+: disk full 99");
+}
+
+TEST(LoggingDeathTest, FatalFormatsNonNullTerminatedStringViewSafely) {
+    EXPECT_EXIT(
+        {
+            auto raw = std::make_unique<char[]>(5);  // NOLINT(modernize-avoid-c-arrays)
+            std::memcpy(raw.get(), "ABORT", 5);
+            tinyio::detail::Fatal("/dir/logging_test.cc", 123, std::string_view(raw.get(), 5));
+        },
+        ::testing::KilledBySignal(SIGABRT), "\\[FATAL\\] logging_test\\.cc:123: ABORT");
 }

@@ -2,10 +2,10 @@
 // Simple echo server to demonstrate a concurrent, single threaded network server
 // The code looks blocking but is in fact, non-blocking
 // Demonstrate
-//  - timeout
 //  - error management
-#include <chrono>
+#include <cstddef>
 #include <cstdlib>
+#include <span>
 #include <string>
 
 #include "tinyio/tinyio.hpp"
@@ -15,8 +15,6 @@
 using tinyio::IO;
 using tinyio::Result;
 using tinyio::UniqueFd;
-
-using namespace std::chrono_literals;
 
 namespace {
 struct Options {
@@ -44,8 +42,7 @@ Result<void> HandleClient(IO& io, UniqueFd client) {
         }
 
         // another way to manage error
-        if (auto err = io.SendAll(client, std::span<const std::byte>(buf).first(n));
-            !err.has_value()) {
+        if (auto err = io.SendAll(client, std::span{buf}.first(n)); !err.has_value()) {
             TINYIO_LOG(error, "failed to write to client, err = [{}] {}", err.error().Context(),
                        err.error().Message());
             break;
@@ -66,8 +63,7 @@ void ServerLoop(IO& io) noexcept {
     }
 
     while (true) {
-        // Timeout in action, if no client after 30s, we just kill the server
-        auto client = io.Timeout(30s).Accept(*listener);
+        auto client = io.Accept(*listener);
         if (!client) {
             TINYIO_LOG(error, "failed to accept connexion: {}", g_opts.port);
             TINYIO_LOG(error, "[{}] {}", client.error().Context(), client.error().Message());

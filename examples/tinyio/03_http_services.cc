@@ -3,9 +3,12 @@
 //  printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' | nc 127.0.0.1
 //  8080
 
+#include <array>
 #include <chrono>
 #include <csignal>
+#include <cstddef>
 #include <iostream>
+#include <span>
 #include <string_view>
 #include <thread>
 
@@ -35,16 +38,13 @@ static Result<void> HandleClient(IO& fio, UniqueFd client_fd) noexcept {
     std::array<byte, 1024> buf;
 
     while (true) {
-        TRY_LOG_ERR(r_n, fio.Recv(client_fd, std::span{buf}), "failed to read from client");
+        TRY_LOG_ERR(r_n, fio.Recv(client_fd, buf), "failed to read from client");
 
         if (r_n == 0) {
             break;
         }
 
-        const std::span out_buf(reinterpret_cast<const std::byte*>(k_http_response.data()),
-                                k_http_response.size());
-
-        if (auto res = fio.SendAll(client_fd, out_buf); !res) {
+        if (auto res = fio.SendAll(client_fd, std::as_bytes(std::span{k_http_response})); !res) {
             TINYIO_LOG(error, "failed to write response: [{}] {}", res.error().Context(),
                        res.error().Message());
             break;

@@ -54,16 +54,14 @@ std::optional<int> parse_args(int argc, char** argv, Options& opts) {
 void handle_client(tinyio::IO& fio, int raw_fd) {
     tinyio::UniqueFd client_fd{raw_fd};
     std::byte buf[4096];
-    const auto response = std::as_bytes(std::span{kHttpResponse.data(), kHttpResponse.size()});
 
     while (!g_stop_requested.load(std::memory_order_relaxed)) {
-        auto read_res = fio.Recv(client_fd, std::span{buf});
+        auto read_res = fio.Recv(client_fd, buf);
         if (!read_res || *read_res == 0) {
             return;
         }
 
-        auto write_res = fio.SendAll(client_fd, response);
-        if (!write_res) {
+        if (!fio.SendAll(client_fd, std::as_bytes(std::span{kHttpResponse}))) {
             return;
         }
     }

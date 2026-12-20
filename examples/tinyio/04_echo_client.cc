@@ -4,7 +4,10 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 
+#include <array>
 #include <atomic>
+#include <cstddef>
+#include <span>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -49,13 +52,11 @@ Result<void> RunClient(IO& io, const uint64_t thread_id, const uint64_t client_i
     std::array<std::byte, 4096> buf;
 
     for (uint64_t i = 0; i < g_opts.messages; ++i) {
-        const std::span to_write(reinterpret_cast<const std::byte*>(msg.data()), msg.size());
-        TRY_LOG_ERR_VOID(io.SendAll(sock, to_write), "send to server");
+        TRY_LOG_ERR_VOID(io.SendAll(sock, std::as_bytes(std::span{msg})), "send to server");
 
-        const auto reply = std::span{buf}.first(msg.size());
-        TRY_LOG_ERR_VOID(io.RecvExact(sock, reply), "recv from server");
+        TRY_LOG_ERR_VOID(io.RecvExact(sock, std::span{buf}.first(msg.size())), "recv from server");
 
-        const std::string_view rec_msg(reinterpret_cast<const char*>(buf), msg.size());
+        const std::string_view rec_msg(reinterpret_cast<const char*>(buf.data()), msg.size());
         if (rec_msg != msg) {
             return tinyio::Error::FailErrno(EBADMSG, "corrupted message");
         }

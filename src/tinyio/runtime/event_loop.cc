@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <array>
+#include <cassert>
 #include <cerrno>
 #include <cstring>
 #include <utility>
@@ -30,7 +31,6 @@ Result<void> IO::Tick() noexcept {
     // Phase 1: harvest tasks posted from remote threads, then resume the
     // ready fibers. Resuming is what arms the SQEs, so doing it first means
     // the submit below carries them into the kernel in this very iteration.
-    cached_now_ns_ = 0;
     DrainRemote();
     ResumeReadyFibers();
 
@@ -38,7 +38,7 @@ Result<void> IO::Tick() noexcept {
     // blocking in submit_and_wait now would wait for a completion that can
     // never arrive. Live fibers do not count: one parked on a sync primitive
     // waits for no completion either.
-    if (drain_to_completion_ && inflight_ops_ == 0 && ready_queue_.Empty() && !HasPendingPosts()) {
+    if (drain_to_completion_ && IsQuiesced()) {
         return {};
     }
 
@@ -50,18 +50,12 @@ Result<void> IO::Tick() noexcept {
     }
 
     // Phase 2: submit, and sleep only when nothing is runnable.
-    cached_now_ns_ = 0;
     auto submitted = SubmitOrWait();
 
     // Phase 3: reap, even when the submit failed: completions already in the
     // CQ still have to wake their fibers. They only mark fibers ready; the
     // next iteration's phase 1 resumes them.
     (void)DrainCompletions();
-
-    // Cancel overdue timed ops. Runs after DrainCompletions() on purpose:
-    // ops that completed in this batch have already been disarmed, so we
-    // never cancel an op whose result the fiber is about to consume.
-    ProcessExpiredTimers();
 
     return submitted;
 }
@@ -182,28 +176,14 @@ Result<void> IO::SubmitOrWait() noexcept {
         return {};
     }
 
-    // Sleep until a CQE arrives, the eventfd is written, or the nearest
-    // armed wheel deadline passes. The bound is a syscall argument
-    // (IORING_ENTER_EXT_ARG) - no timeout SQE exists anywhere.
-    __kernel_timespec ts{};
-    __kernel_timespec* tsp = nullptr;
-    if (timer_wheel_->HasArmed()) {
-        if (const auto ns = timer_wheel_->NsUntilNext(NowNs()); ns.has_value()) {
-            ts.tv_sec = static_cast<long long>(*ns / 1'000'000'000ULL);
-            ts.tv_nsec = static_cast<long long>(*ns % 1'000'000'000ULL);
-            tsp = &ts;
-        }
-    }
-
-    io_uring_cqe* cqe = nullptr;
-    const auto ret = io_uring_submit_and_wait_timeout(&ring_, &cqe, 1, tsp, nullptr);
-    cached_now_ns_ = 0;
+    // Sleep until a CQE arrives or the eventfd is written.
+    const int ret = io_uring_submit_and_wait(&ring_, 1);
 
     if ((post_state_.load(std::memory_order_relaxed) & k_sleeping_bit) != 0) {
         post_state_.fetch_and(~k_sleeping_bit, std::memory_order_relaxed);
     }
 
-    if (ret >= 0 || ret == -EINTR || ret == -ETIME) {
+    if (ret >= 0 || ret == -EINTR) {
         return {};
     }
     // The same transient failures SubmitSqes() survives, and this is the
@@ -213,7 +193,7 @@ Result<void> IO::SubmitOrWait() noexcept {
         ReapOverflow();
         return {};
     }
-    return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit_and_wait_timeout");
+    return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit_and_wait");
 }
 
 int IO::SubmitSqes(const bool get_events) noexcept {
@@ -275,14 +255,11 @@ std::size_t IO::DrainCompletions() noexcept {
 
         --inflight_ops_;
 
-        // Anything else is the Fiber* passed directly as sqe->user_data.
-        auto* fiber = reinterpret_cast<detail::fiber::Fiber*>(data);
-        fiber->operation.cqe_res = cqe->res;
-        // The common case of a timed op beating its deadline. O(1) unlink.
-        if (fiber->timer_armed) [[unlikely]] {
-            timer_wheel_->Disarm(fiber);
+        auto* fiber = op_registry_.Complete(data, cqe->res);
+        assert(fiber->pending_ops > 0);
+        if (--fiber->pending_ops == 0) {
+            PushReady(fiber);
         }
-        PushReady(fiber);
     }
 
     io_uring_cq_advance(&ring_, count);
@@ -312,52 +289,6 @@ Result<io_uring_sqe*> IO::GetSqe() noexcept {
         return Error::FailErrno(ENOSPC, "get_sqe");
     }
     return sqe;
-}
-
-void IO::ProcessExpiredTimers() noexcept {
-    if (!timer_wheel_->HasArmed()) {
-        return;
-    }
-
-    const uint64_t now_ns = NowNs();
-    bool issued = false;
-    timer_wheel_->Expire(now_ns, [&](detail::fiber::Fiber* fiber) noexcept {
-        // A prior GetSqe() in this pass may have reaped completions via
-        // ReapOverflow(); skip fibers whose op already completed.
-        if (fiber->state != detail::fiber::FiberState::waiting) {
-            return;
-        }
-        auto res = GetSqe();
-        if (fiber->state != detail::fiber::FiberState::waiting) {
-            if (res) {
-                io_uring_prep_nop(res.value());
-                res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
-                io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
-                issued = true;
-            }
-            return;
-        }
-        if (!res) {
-            // Could not cancel now: re-arm one tick out and retry.
-            TINYIO_LOG(error, "timeout cancel SQE alloc failed: [{}] {}", res.error().Context(),
-                       res.error().Message());
-            timer_wheel_->Arm(fiber, detail::SaturatingAddNs(now_ns, detail::TimerWheel::k_tick_ns),
-                              now_ns);
-            return;
-        }
-        fiber->operation.timed_out = true;
-        io_uring_prep_cancel64(res.value(), reinterpret_cast<__u64>(fiber), 0);
-        res.value()->flags |= IOSQE_CQE_SKIP_SUCCESS;
-        io_uring_sqe_set_data64(res.value(), k_fiber_cancel_sentinel);
-        issued = true;
-    });
-
-    if (issued) {
-        // Submit immediately (rare path, cheap insurance): the cancel must
-        // reach the kernel before any future SQE that reuses this Fiber*
-        // as user_data, so it can never match a successor op.
-        (void)SubmitSqes(false);
-    }
 }
 
 //

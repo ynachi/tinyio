@@ -74,16 +74,15 @@ ClientCounters g_client;
 // One connection: read a chunk, send the same bytes back.
 void echo_fiber(tinyio::IO& fio, tinyio::UniqueFd client, std::size_t buf_size) noexcept {
     std::vector<std::byte> buf(buf_size);
-    const std::span<std::byte> span{buf.data(), buf.size()};
 
     while (!g_stop.load(std::memory_order_relaxed)) {
         // Read exactly buf_size bytes, then echo them back. This matches
         // photon's read(), which loops until its buffer is full, so both
         // servers move the same number of bytes per round trip.
-        if (!fio.RecvExact(client, span)) {
+        if (!fio.RecvExact(client, buf)) {
             return;
         }
-        if (!fio.SendAll(client, span)) {
+        if (!fio.SendAll(client, buf)) {
             return;
         }
         g_server.ops.fetch_add(1, std::memory_order_relaxed);
@@ -150,14 +149,14 @@ void client_conn(tinyio::IO& fio, const Options& opts, size_t conn_index,
     while (Clock::now() < deadline) {
         const auto start = Clock::now();
 
-        if (!fio.SendAll(sock, std::span<const std::byte>{tx.data(), tx.size()})) {
+        if (!fio.SendAll(sock, tx)) {
             g_client.errors.fetch_add(1, std::memory_order_relaxed);
             return;
         }
 
         // The server echoes exactly buf_size bytes; a read may still come
         // back split across segments, so read the full buffer.
-        if (!fio.RecvExact(sock, std::span<std::byte>{rx.data(), rx.size()})) {
+        if (!fio.RecvExact(sock, rx)) {
             g_client.errors.fetch_add(1, std::memory_order_relaxed);
             return;
         }

@@ -1,8 +1,10 @@
 //
 // Fan-out TCP health-checker: probe a list of hostnames concurrently and
 // report UP/DOWN with round-trip latency.
-// Demonstrates TaskGroup (fan-out/fan-in) and Semaphore throttle.
+// Demonstrates Latch (fan-out/fan-in) and Semaphore throttle.
 //
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 
 #include <chrono>
@@ -16,13 +18,11 @@
 #include "argparse.hpp"
 
 using tinyio::IO;
+using tinyio::Latch;
 using tinyio::Result;
 using tinyio::Semaphore;
 using tinyio::SocketAddress;
-using tinyio::TaskGroup;
 using tinyio::UniqueFd;
-
-using namespace std::chrono_literals;
 
 namespace {
 uint16_t g_port = 443;
@@ -44,7 +44,10 @@ Result<double> ProbeTarget(IO& io, const Target& t, Semaphore& gate) noexcept {
         return tinyio::Error::FailErrno(errno, "socket");
     }
 
-    const auto r = io.Timeout(2s).Connect(sock, t.addr);
+    const int timeout_ms = 2000;
+    (void)::setsockopt(sock.Get(), IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
+
+    const auto r = io.Connect(sock, t.addr);
     gate.Release();
     TRY_LOG_ERR_VOID(r, "connect");
 
@@ -53,27 +56,34 @@ Result<double> ProbeTarget(IO& io, const Target& t, Semaphore& gate) noexcept {
 
 void RunProbes(IO& io) noexcept {
     Semaphore gate(io, 64);  // at most 64 probes in flight
-    TaskGroup<double> probes(io, targets.size());
+    Latch done(io, static_cast<std::ptrdiff_t>(targets.size()));
+    std::vector<Result<double>> results(targets.size(),
+                                        tinyio::Error::FailErrno(ECANCELED, "spawn"));
 
-    for (const auto& t : targets) {
-        if (auto res = probes.Spawn([&gate, &t](IO& fio) noexcept -> Result<double> {
-                return ProbeTarget(fio, t, gate);
-            });
-            !res) {
+    for (size_t i = 0; i < targets.size(); ++i) {
+        const auto& t = targets[i];
+        auto res = io.Spawn([&gate, &done, &results, &t, i](IO& fio) noexcept {
+            results[i] = ProbeTarget(fio, t, gate);
+            done.CountDown();
+        });
+        if (!res) {
+            results[i] = std::unexpected(res.error());
+            done.CountDown();
             TINYIO_LOG(error, "failed to spawn probe for {}: [{}] {}", t.host,
                        res.error().Context(), res.error().Message());
         }
     }
 
     // everyone wait here, the line completed before we move on
-    probes.Wait();
+    done.Wait();
 
     for (size_t i = 0; i < targets.size(); ++i) {
-        if (const auto& slot = probes.Results()[i]; slot && slot->has_value()) {
-            std::cout << std::format("{:<24} UP    {:>6.1f} ms\n", targets[i].host, slot->value());
-        } else if (slot) {
-            std::cout << std::format("{:<24} DOWN  ({})\n", targets[i].host,
-                                     slot->error().Value() == ETIMEDOUT ? "timeout" : "refused");
+        if (results[i].has_value()) {
+            std::cout << std::format("{:<24} UP    {:>6.1f} ms\n", targets[i].host, *results[i]);
+        } else {
+            std::cout << std::format(
+                "{:<24} DOWN  ({})\n", targets[i].host,
+                results[i].error().Value() == ETIMEDOUT ? "timeout" : "refused");
         }
     }
 }

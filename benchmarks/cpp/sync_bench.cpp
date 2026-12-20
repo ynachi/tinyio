@@ -39,37 +39,29 @@ void bench_latch(tinyio::IO& io, size_t iterations) {
     std::cout << "Latch create + countdown: " << (double)ns / iterations << " ns/op\n";
 }
 
-void bench_taskgroup(tinyio::IO& io, size_t iterations) {
-    auto start = std::chrono::steady_clock::now();
-    for (size_t i = 0; i < iterations; ++i) {
-        tinyio::TaskGroup tg(io);
-        (void)tg.Spawn([](tinyio::IO&) noexcept {});
-        tg.Wait();
-    }
-    auto end = std::chrono::steady_clock::now();
-    auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
-    std::cout << "TaskGroup spawn + wait: " << (double)ns / iterations << " ns/op\n";
-}
-
 void bench_mutex_contended(tinyio::IO& io, size_t iterations) {
     tinyio::Mutex mutex(io);
-    tinyio::TaskGroup tg(io);
+    tinyio::Latch done(io, 1);
     auto start = std::chrono::steady_clock::now();
 
-    (void)tg.Spawn([&](tinyio::IO& rt) noexcept {
+    auto res = io.Spawn([&](tinyio::IO& rt) noexcept {
         for (size_t i = 0; i < iterations; ++i) {
             mutex.Lock();
             mutex.Unlock();
             (void)rt.Yield();  // yield to increase contention chance
         }
+        done.CountDown();
     });
+    if (!res) {
+        done.CountDown();
+    }
 
     for (size_t i = 0; i < iterations; ++i) {
         mutex.Lock();
         mutex.Unlock();
         (void)io.Yield();
     }
-    tg.Wait();
+    done.Wait();
 
     auto end = std::chrono::steady_clock::now();
     auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(end - start).count();
@@ -89,7 +81,6 @@ int main() {
         bench_mutex(rt, iterations);
         bench_semaphore(rt, iterations);
         bench_latch(rt, iterations);
-        bench_taskgroup(rt, iterations / 10);
         bench_mutex_contended(rt, iterations / 10);
 
         st.request_stop();
