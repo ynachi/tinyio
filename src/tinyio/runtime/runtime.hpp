@@ -490,7 +490,6 @@ private:
         std::forward<Prep>(prep)(sqe);
         io_uring_sqe_set_data64(sqe, tok);
 
-        current_fiber_->pending_ops = 1;
         current_fiber_->state = detail::fiber::FiberState::waiting;
         current_fiber_->wait_kind = detail::fiber::WaitKind::io;
         ++inflight_ops_;

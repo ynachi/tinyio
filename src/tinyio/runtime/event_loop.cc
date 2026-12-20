@@ -234,12 +234,10 @@ std::size_t IO::DrainCompletions() noexcept {
         }
 
         --inflight_ops_;
-
         auto* fiber = op_registry_.Complete(data, cqe->res);
-        assert(fiber->pending_ops > 0);
-        if (--fiber->pending_ops == 0) {
-            PushReady(fiber);
-        }
+        assert(fiber->state == detail::fiber::FiberState::waiting &&
+               fiber->wait_kind == detail::fiber::WaitKind::io);
+        PushReady(fiber);
     }
 
     io_uring_cq_advance(&ring_, count);
