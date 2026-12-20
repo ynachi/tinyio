@@ -5,7 +5,6 @@
 #include <cstring>
 #include <utility>
 
-#include "tinyio/detail/mpsc_queue.hpp"
 #include "tinyio/logging.hpp"
 #include "tinyio/runtime/runtime.hpp"
 
@@ -60,8 +59,6 @@ Result<void> IO::Tick() noexcept {
     return submitted;
 }
 
-bool IO::HasPendingPosts() const noexcept { return !post_queue_->Empty(); }
-
 void IO::DrainRemote() {
     if (!HasPendingPosts()) {
         return;
@@ -73,7 +70,7 @@ void IO::DrainRemote() {
     // Bounded per tick, so a flood of posts cannot starve the I/O.
     size_t total = 0;
     while (total < opts_.batch_max_size) {
-        const size_t dequeued = post_queue_->TryDequeueBulk(
+        const size_t dequeued = post_queue_.TryDequeueBulk(
             fns.data(), std::min(k_max_bulk, opts_.batch_max_size - total));
         if (dequeued == 0) {
             break;
@@ -96,7 +93,7 @@ bool IO::EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept 
     if (stopping_.load(std::memory_order_acquire)) {
         return false;
     }
-    if (!post_queue_->Enqueue(std::move(task))) {
+    if (!post_queue_.Enqueue(std::move(task))) {
         return false;
     }
     if (sleeping_.load(std::memory_order_seq_cst) &&

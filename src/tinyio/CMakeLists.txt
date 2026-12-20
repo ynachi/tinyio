@@ -14,7 +14,6 @@ add_library(tinyio::tinyio ALIAS tinyio)
 target_sources(tinyio
         PRIVATE
         detail/context.cc
-        detail/mpsc_queue.hpp
         detail/stack.cc
         logging.cc
         net/net.cc
@@ -41,6 +40,7 @@ target_sources(tinyio
         "${PROJECT_BINARY_DIR}/src/tinyio/version.h"
         detail/context.hpp
         detail/fiber.hpp
+        detail/mpsc_queue.hpp
         detail/op_registry.hpp
         detail/ring_buffer.hpp
         detail/sanitizer_hooks.hpp

@@ -23,6 +23,7 @@
 
 #include "tinyio/check.hpp"
 #include "tinyio/detail/fiber.hpp"
+#include "tinyio/detail/mpsc_queue.hpp"
 #include "tinyio/detail/op_registry.hpp"
 #include "tinyio/detail/ring_buffer.hpp"
 #include "tinyio/error.hpp"
@@ -34,8 +35,6 @@ namespace tinyio {
 struct SocketAddress;
 
 namespace detail {
-template <typename T>
-class MpscQueue;
 struct SchedulerAccess;
 }  // namespace detail
 
@@ -512,7 +511,7 @@ private:
         }
     }
 
-    [[nodiscard]] bool HasPendingPosts() const noexcept;
+    [[nodiscard]] bool HasPendingPosts() const noexcept { return !post_queue_.Empty(); }
 
     /// True when the loop has nothing left to drain. During final shutdown
     /// (stopping_ == true), the internal eventfd wake-read into &wake_value_ is
@@ -555,7 +554,7 @@ private:
     alignas(64) std::atomic<bool> sleeping_{false};
     /// MPSC queue for tasks posted from remote threads via Post().
     /// Drained on the owner thread inside Tick().
-    std::unique_ptr<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>> post_queue_;
+    detail::MpscQueue<std::move_only_function<void(IO&) noexcept>> post_queue_;
     int wake_fd_{-1};
 
     // -----------------------------------------------------------------------

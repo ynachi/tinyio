@@ -18,7 +18,6 @@
 #include <system_error>
 #include <vector>
 
-#include "tinyio/detail/mpsc_queue.hpp"
 #include "tinyio/logging.hpp"
 
 namespace tinyio {
@@ -38,8 +37,7 @@ const IoOptions& ValidateIoOptions(const IoOptions& opts) {
 }  // namespace
 
 IO::IO(const uint32_t id, const IoOptions& opts)
-    : post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
-          ValidateIoOptions(opts).post_queue_capacity)),
+    : post_queue_(ValidateIoOptions(opts).post_queue_capacity),
       id_(id),
       opts_(opts),
       stack_arena_(opts.stack_size, opts.guard_size, sizeof(detail::fiber::Fiber)) {
@@ -69,7 +67,7 @@ IO::~IO() noexcept {
     {
         TINYIO_LOG(info, "discarding ready tasks, worker {}", id_);
         std::move_only_function<void(IO&) noexcept> fn;
-        while (post_queue_->TryDequeue(fn)) {
+        while (post_queue_.TryDequeue(fn)) {
         }
     }
 
