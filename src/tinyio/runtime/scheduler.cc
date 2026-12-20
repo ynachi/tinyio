@@ -53,68 +53,27 @@ void IO::DestroyAllFibers() noexcept {
     for (detail::fiber::Fiber* fiber : all_fibers_) {
         fiber->DestroyTask();
         detail::ToolsDestroyFiber(fiber->tools);
-        auto* arena = fiber->arena;
         auto stack = fiber->stack;
         fiber->~Fiber();
-        arena->Deallocate(stack);
+        stack_arena_.Deallocate(stack);
     }
     all_fibers_.clear();
     idle_fibers_.clear();
     ready_queue_.Clear();
 }
 
-detail::stack::StackArena* IO::FindOrCreateStackArena(const std::size_t stack_size) noexcept {
-    const std::size_t normalized = default_stack_arena_->NormalizeUsableAlloc(stack_size);
-    if (normalized == default_stack_arena_->UsableAllocSize()) {
-        return default_stack_arena_.get();
-    }
-
-    for (const auto& arena : extra_stack_arenas_) {
-        if (arena->UsableAllocSize() == normalized) {
-            return arena.get();
-        }
-    }
-    std::unique_ptr<detail::stack::StackArena> created(new (std::nothrow) detail::stack::StackArena(
-        stack_size, opts_.guard_size, sizeof(detail::fiber::Fiber)));
-    if (!created) {
-        return nullptr;
-    }
-
-    try {
-        extra_stack_arenas_.push_back(std::move(created));
-    } catch (...) {
-        return nullptr;
-    }
-
-    return extra_stack_arenas_.back().get();
-}
-
-Result<detail::fiber::Fiber*> IO::AllocateFiber(const std::size_t stack_size) noexcept {
+Result<detail::fiber::Fiber*> IO::AllocateFiber() noexcept {
     if (!IsOwnerThread()) {
         return Error::FailErrno(EPERM, "spawn");
     }
 
-    detail::stack::StackArena* arena = default_stack_arena_.get();
-    if (stack_size != 0 && stack_size != opts_.stack_size) {
-        // A runtime-supplied size must not reach the arena unchecked: its
-        // size arithmetic would overflow and the constructor would abort.
-        if (!detail::stack::StackArena::SizesValid(stack_size, opts_.guard_size,
-                                                   sizeof(detail::fiber::Fiber))) {
-            return Error::FailErrno(EINVAL, "spawn");
-        }
-        arena = FindOrCreateStackArena(stack_size);
-        if (arena == nullptr) {
-            return Error::FailErrno(ENOMEM, "spawn");
-        }
-    }
-
-    if (arena == default_stack_arena_.get() && !idle_fibers_.empty()) {
+    if (!idle_fibers_.empty()) {
         detail::fiber::Fiber* fiber = idle_fibers_.back();
         idle_fibers_.pop_back();
         return fiber;
     }
 
-    TRY(stack, arena->Allocate());
+    TRY(stack, stack_arena_.Allocate());
 
     // Fiber lives right above stack.high (inside the same slot, outside the
     // ASan-tracked [stack.low, stack.high) stack region).
@@ -123,30 +82,27 @@ Result<detail::fiber::Fiber*> IO::AllocateFiber(const std::size_t stack_size) no
     auto* fiber = ::new (stack.high) detail::fiber::Fiber();
     fiber->runtime = this;
     fiber->stack = stack;
-    fiber->arena = arena;
     fiber->all_fibers_index = all_fibers_.size();
     try {
         all_fibers_.push_back(fiber);
     } catch (...) {
         fiber->~Fiber();
-        arena->Deallocate(stack);
+        stack_arena_.Deallocate(stack);
         return Error::FailErrno(ENOMEM, "spawn");
     }
     return fiber;
 }
 
 void IO::ReleaseOrRecycleFiber(detail::fiber::Fiber* fiber) noexcept {
-    if (fiber->arena == default_stack_arena_.get() && idle_fibers_.size() < opts_.max_idle_fibers) {
+    if (idle_fibers_.size() < opts_.max_idle_fibers) {
         // Keep it, stack included, for the next spawn. It stays in all_fibers_.
         idle_fibers_.push_back(fiber);
     } else {
-        // Over the cache limit or custom stack size: destroy Fiber and return
-        // its slot to the owning StackArena.
+        // Over the cache limit: destroy Fiber and return its slot to stack_arena_.
         RemoveFromAllFibers(fiber);
-        auto* arena = fiber->arena;
         auto stack = fiber->stack;
         fiber->~Fiber();
-        arena->Deallocate(stack);
+        stack_arena_.Deallocate(stack);
     }
 }
 

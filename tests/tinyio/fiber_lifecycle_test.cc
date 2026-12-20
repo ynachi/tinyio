@@ -218,33 +218,6 @@ TEST(FiberArenaTest, SpawnManyConcurrentGuardedFibersMinimalVmas) {
     EXPECT_EQ(completed, k_fibers);
 }
 
-TEST(FiberArenaTest, SpawnWithStackSupportsCustomStackSize) {
-    IoOptions opts;
-    opts.stack_size = 16 * 1024;
-    IO io{0, opts};
-
-    std::size_t observed_usable = 0;
-    std::byte checksum{0};
-
-    auto res = io.SpawnWithStack(512 * 1024, [&](IO& rt) noexcept {
-        const auto* self = detail::SchedulerAccess::RunningFiber(rt);
-        ASSERT_NE(self, nullptr);
-        observed_usable = self->stack.usable_size;
-
-        std::array<std::byte, 128 * 1024> big_frame{};
-        volatile std::byte* sink = big_frame.data();
-        sink[0] = std::byte{0x11};
-        sink[big_frame.size() - 1] = std::byte{0x22};
-        checksum = static_cast<std::byte>(static_cast<unsigned char>(sink[0]) ^
-                                          static_cast<unsigned char>(sink[big_frame.size() - 1]));
-    });
-    ASSERT_TRUE(res.has_value());
-
-    io.RunUntilDone();
-    EXPECT_GE(observed_usable, 512U * 1024U);
-    EXPECT_EQ(checksum, std::byte{0x33});
-}
-
 TEST(FiberArenaTest, SpawnGetsAtLeastTheConfiguredStackSize) {
     // The embedded Fiber sits above the stack; it must not shrink it.
     IoOptions opts;
@@ -262,19 +235,6 @@ TEST(FiberArenaTest, SpawnGetsAtLeastTheConfiguredStackSize) {
 
     EXPECT_GE(usable, opts.stack_size);
     EXPECT_EQ(span, usable);
-}
-
-TEST(FiberArenaTest, SpawnWithStackRejectsOversizedStack) {
-    IO io{0, IoOptions{}};
-    auto res = io.SpawnWithStack(std::numeric_limits<std::size_t>::max(), [](IO&) noexcept {});
-    ASSERT_FALSE(res.has_value());
-    EXPECT_EQ(res.error().Value(), EINVAL);
-
-    // The runtime is still usable afterwards.
-    bool ran = false;
-    ASSERT_TRUE(io.Spawn([&](IO&) noexcept { ran = true; }).has_value());
-    io.RunUntilDone();
-    EXPECT_TRUE(ran);
 }
 
 TEST(FiberArenaTest, ConstructorRejectsOversizedStackOptions) {
@@ -308,12 +268,12 @@ TEST(FiberArenaTest, SpikeAndDrainReclaimsExtraSlabs) {
                           ++completed;
                       }).has_value());
     }
-    peak_slabs = detail::SchedulerAccess::DefaultStackSlabCount(io);
+    peak_slabs = detail::SchedulerAccess::StackSlabCount(io);
     EXPECT_GE(peak_slabs, 3u);
 
     ASSERT_TRUE(io.Spawn([&](IO&) noexcept { gate.CountDown(); }).has_value());
     io.RunUntilDone();
 
     EXPECT_EQ(completed, k_spike);
-    EXPECT_EQ(detail::SchedulerAccess::DefaultStackSlabCount(io), 1u);
+    EXPECT_EQ(detail::SchedulerAccess::StackSlabCount(io), 1u);
 }

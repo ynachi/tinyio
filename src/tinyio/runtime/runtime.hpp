@@ -78,9 +78,9 @@ struct IoOptions {
     /// The IO constructor throws std::invalid_argument if set to 0.
     std::uint32_t max_inflight_ops = 65536;
 
-    /// Default usable stack size for newly spawned fibers. Every fiber gets at
-    /// least this much (rounded up to whole pages, at least four pages); the
-    /// Fiber control block is stored above it, not carved out of it. The IO
+    /// Usable stack size for newly spawned fibers. Every fiber gets at least
+    /// this much (rounded up to whole pages, at least four pages); the Fiber
+    /// control block is stored above it, not carved out of it. The IO
     /// constructor throws std::invalid_argument for a size too large to map.
     std::size_t stack_size = 256 * 1024;
 
@@ -154,16 +154,8 @@ public:
     /// returns Result.
     template <FiberTask Fn>
     [[nodiscard]] Result<FiberId> Spawn(Fn&& fn) noexcept {
-        return SpawnWithStack(opts_.stack_size, std::forward<Fn>(fn));
-    }
-
-    /// Spawns one stackful fiber with at least @p stack_size usable stack
-    /// bytes (rounded up to whole pages, at least four pages). 0 means
-    /// IoOptions::stack_size. Returns EINVAL for a size too large to map.
-    template <FiberTask Fn>
-    [[nodiscard]] Result<FiberId> SpawnWithStack(const std::size_t stack_size, Fn&& fn) noexcept {
         using Task = std::decay_t<Fn>;
-        TRY(fiber, AllocateFiber(stack_size));
+        TRY(fiber, AllocateFiber());
 
         constexpr std::size_t k_align = std::max<std::size_t>(alignof(Task), 16U);
         const auto high = reinterpret_cast<std::uintptr_t>(fiber->stack.high);
@@ -587,10 +579,8 @@ private:
     /// Every fiber this runtime owns, running, waiting or idle. Unordered:
     /// removal swaps the last fiber into the hole (Fiber::all_fibers_index).
     std::vector<detail::fiber::Fiber*> all_fibers_;
-    /// Slab-backed stack arena for default-sized fibers (and extra arenas for
-    /// custom SpawnWithStack() sizes). Fibers are embedded above stack.high.
-    std::unique_ptr<detail::stack::StackArena> default_stack_arena_;
-    std::vector<std::unique_ptr<detail::stack::StackArena>> extra_stack_arenas_;
+    /// Slab-backed stack arena. Fibers are embedded above stack.high.
+    detail::stack::StackArena stack_arena_;
     [[no_unique_address]] detail::ToolFiberState scheduler_tools_{};
 
     [[nodiscard]] bool EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept;
@@ -611,9 +601,7 @@ private:
         fiber->runtime->FinishCurrentFiber(fiber);
     }
 
-    [[nodiscard]] detail::stack::StackArena* FindOrCreateStackArena(
-        std::size_t stack_size) noexcept;
-    [[nodiscard]] Result<detail::fiber::Fiber*> AllocateFiber(std::size_t stack_size) noexcept;
+    [[nodiscard]] Result<detail::fiber::Fiber*> AllocateFiber() noexcept;
     void ReleaseOrRecycleFiber(detail::fiber::Fiber* fiber) noexcept;
     [[nodiscard]] FiberId EnqueueFiber(detail::fiber::Fiber* fiber, void* stack_top,
                                        detail::context::EntryFn entry) noexcept;
@@ -675,8 +663,8 @@ struct SchedulerAccess {
         io.ParkRunning(reason);
     }
 
-    [[nodiscard]] static std::size_t DefaultStackSlabCount(const IO& io) noexcept {
-        return io.default_stack_arena_->SlabCount();
+    [[nodiscard]] static std::size_t StackSlabCount(const IO& io) noexcept {
+        return io.stack_arena_.SlabCount();
     }
 
     [[nodiscard]] static bool WakeArmed(const IO& io) noexcept { return io.wake_armed_; }
