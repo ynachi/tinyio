@@ -37,7 +37,9 @@ const IoOptions& ValidateIoOptions(const IoOptions& opts) {
 }  // namespace
 
 IO::IO(const uint32_t id, const IoOptions& opts)
-    : post_queue_(ValidateIoOptions(opts).post_queue_capacity),
+    : defer_taskrun_(
+          (ValidateIoOptions(opts).additional_uring_flags & IORING_SETUP_DEFER_TASKRUN) != 0),
+      post_queue_(opts.post_queue_capacity),
       id_(id),
       opts_(opts),
       stack_arena_(opts.stack_size, opts.guard_size, sizeof(detail::fiber::Fiber)) {
@@ -214,7 +216,7 @@ void IO::CancelAndDrain() noexcept {
     // in the ring, whatever its user_data: at this point every request in the
     // ring belongs to the runtime, and every one of them has to die — including
     // the internal eventfd wake-read into &this->wake_value_ (which
-    // DrainCompletions() will not re-arm once stopping_ is set).
+    // SubmitOrWait() will not re-arm once stopping_ is set).
     //
     // Sync-parked fibers are never woken by the runtime. They might be waiting
     // for the IO fibers to finish (e.g., Latch::Wait, Baton::Wait), and
@@ -330,15 +332,7 @@ Result<void> IO::Activate() noexcept {
         return Error::FailErrno(-ret, "io_uring_register");
     }
 
-    // The eventfd read that lets Wake() interrupt a sleeping loop.
-    if (auto res = ArmWakeRead(); !res) {
-        TINYIO_LOG(warn, "failed to arm eventfd read: [{}] {}", res.error().Context(),
-                   res.error().Message());
-    } else {
-        (void)SubmitSqes(false);
-    }
     is_activated_ = true;
-
     return {};
 }
 

@@ -41,13 +41,6 @@ Result<void> IO::Tick() noexcept {
         return {};
     }
 
-    if (!wake_armed_ && !stopping_.load(std::memory_order_relaxed)) {
-        if (auto res = ArmWakeRead(); !res) {
-            TINYIO_LOG(warn, "failed to arm eventfd read: [{}] {}", res.error().Context(),
-                       res.error().Message());
-        }
-    }
-
     // Phase 2: submit, and sleep only when nothing is runnable.
     auto submitted = SubmitOrWait();
 
@@ -129,31 +122,46 @@ void IO::ResumeReadyFibers() {
 }
 
 Result<void> IO::SubmitOrWait() noexcept {
-    // Always pass IORING_ENTER_GETEVENTS when DEFER_TASKRUN is enabled, even
-    // when IORING_SETUP_TASKRUN_FLAG is also set: submitting a batch of SQEs on
-    // a runnable tick already enters the kernel, and IORING_ENTER_GETEVENTS
-    // flushes any task_work completions generated during ResumeReadyFibers()
-    // or io_submit_sqes() in the same syscall instead of delaying them by a
-    // full tick (which adds ~8-11% to HTTP p99 under saturation).
-    const bool get_events = (opts_.additional_uring_flags & IORING_SETUP_DEFER_TASKRUN) != 0;
-
-    // Only block when there is no local work to do.
+    // Only block when there is no local work to do. Checking cq_ready here is
+    // a fast-path optimization: when completions are already sitting in the CQ,
+    // we skip ArmWakeRead() and the seq_cst sleeping_ store (avoiding a
+    // possible spurious Wake() from a concurrent Post()).
+    //
+    // On the non-blocking path, always pass IORING_ENTER_GETEVENTS when
+    // defer_taskrun_ is set (even with IORING_SETUP_TASKRUN_FLAG): submitting
+    // SQEs already enters the kernel, and GETEVENTS flushes task_work
+    // completions generated during ResumeReadyFibers() / io_submit_sqes() in
+    // the same syscall instead of delaying them by a full tick (~8-11% HTTP
+    // p99 regression under saturation).
     if (io_uring_cq_ready(&ring_) > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
-        if (const int ret = SubmitSqes(get_events); ret < 0) {
+        if (const int ret = SubmitSqes(defer_taskrun_); ret < 0) {
             return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit");
         }
         return {};
+    }
+
+    // Arm the eventfd wake-read right before entering a blocking wait (unless
+    // already armed or stopping). Because eventfd is stateful, a Wake() that
+    // ran before this SQE is submitted leaves the counter non-zero and
+    // completes the read immediately.
+    if (!wake_armed_ && !stopping_.load(std::memory_order_relaxed)) {
+        if (auto res = ArmWakeRead(); !res) {
+            TINYIO_LOG(warn, "failed to arm eventfd read: [{}] {}", res.error().Context(),
+                       res.error().Message());
+            return std::unexpected(std::move(res.error()));
+        }
     }
 
     // Announce sleep BEFORE re-checking pending posts and entering the kernel.
     // Dekker seq_cst ordering with EnqueuePost() (MpscQueue::Enqueue's seq_cst
     // CAS -> sleeping_.load(seq_cst)) guarantees either HasPendingPosts() sees
     // the enqueued item here or EnqueuePost() sees sleeping_ == true and calls
-    // Wake().
+    // Wake(). Also re-check ready_queue_ in case ArmWakeRead()'s GetSqe()
+    // flushed an overflow and woke a fiber.
     sleeping_.store(true, std::memory_order_seq_cst);
-    if (HasPendingPosts()) {
+    if (!ready_queue_.Empty() || HasPendingPosts()) {
         sleeping_.store(false, std::memory_order_relaxed);
-        if (const int ret = SubmitSqes(get_events); ret < 0) {
+        if (const int ret = SubmitSqes(defer_taskrun_); ret < 0) {
             return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit");
         }
         return {};
@@ -184,8 +192,12 @@ int IO::SubmitSqes(const bool get_events) noexcept {
     //                      the CQ ring is full and the overflow list could not
     //                      be extended. The documented recovery is to reap the
     //                      completions and submit again.
+    // At most one overflow reap happens (guarded by `reaped`), so 2 attempts
+    // cover normal submit + reap-and-retry; extra attempts absorb consecutive
+    // EINTRs from signals.
+    constexpr int k_max_submit_attempts = 4;
     bool reaped = false;
-    for (int attempt = 0; attempt < 4; ++attempt) {
+    for (int attempt = 0; attempt < k_max_submit_attempts; ++attempt) {
         const int ret =
             get_events ? io_uring_submit_and_get_events(&ring_) : io_uring_submit(&ring_);
         if (ret >= 0) {
@@ -241,14 +253,6 @@ std::size_t IO::DrainCompletions() noexcept {
     }
 
     io_uring_cq_advance(&ring_, count);
-
-    if (!wake_armed_ && !stopping_.load(std::memory_order_relaxed)) {
-        if (auto res = ArmWakeRead(); !res) {
-            TINYIO_LOG(warn, "failed to re-arm eventfd read: [{}] {}", res.error().Context(),
-                       res.error().Message());
-        }
-    }
-
     return count;
 }
 
@@ -286,16 +290,11 @@ void IO::Wake() noexcept {
 }
 
 Result<void> IO::ArmWakeRead() noexcept {
-    // Claim the flag BEFORE GetSqe(): on a full SQ it submits, and a submit
-    // that hits EBUSY reaps through DrainCompletions(), which re-arms whenever
-    // the flag is clear. Setting it afterwards would let that nested call arm
-    // a second eventfd read.
-    wake_armed_ = true;
     auto sqe = GetSqe();
     if (!sqe) {
-        wake_armed_ = false;
         return std::unexpected(std::move(sqe.error()));
     }
+    wake_armed_ = true;
     io_uring_prep_read(*sqe, wake_fd_, &wake_value_, sizeof(wake_value_), 0);
     io_uring_sqe_set_data64(*sqe, k_wakeup_sentinel);
     return {};

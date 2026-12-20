@@ -546,6 +546,8 @@ private:
     bool ring_initialized_{false};
     bool is_activated_{false};
     bool buffers_registered_{false};
+    /// Fixed at construction: true when IORING_SETUP_DEFER_TASKRUN is enabled.
+    bool defer_taskrun_{false};
 
     // -----------------------------------------------------------------------
     // 2. Cross-thread Post() / Wake() state (own cache line to stop false sharing)

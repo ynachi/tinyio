@@ -371,8 +371,8 @@ TEST(ShutdownCancellationTest, SecondRunFromNonOwnerThreadAborts) {
 }
 
 TEST(ShutdownCancellationTest, RunDrainsWakeReadWhenIdleAndWithInflightOps) {
-    // 1. Pre-stopped token with inflight_ops_ == 0: Activate() arms wake_fd_,
-    //    and Run()'s CancelAndDrain() must cancel and drain it before returning.
+    // 1. Pre-stopped token with inflight_ops_ == 0: Run() never sleeps, so
+    //    wake_fd_ is never armed and stays unarmed on return.
     {
         IO io(0, IoOptions{});
         std::stop_source ss;
@@ -382,9 +382,8 @@ TEST(ShutdownCancellationTest, RunDrainsWakeReadWhenIdleAndWithInflightOps) {
         EXPECT_FALSE(detail::SchedulerAccess::WakeArmed(io));
     }
 
-    // 2. Idle loop woken from SubmitOrWait() by request_stop() (which re-arms
-    //    wake_fd_ on the waking tick before seeing stop_requested()): final
-    //    CancelAndDrain() must drain that re-armed wake_fd_ read too.
+    // 2. Idle loop woken from SubmitOrWait() by request_stop(): the wake CQE
+    //    is reaped and not re-armed before Run() returns.
     {
         IO io(0, IoOptions{});
         RunAndStopAfter50ms(io);
@@ -445,6 +444,8 @@ TEST(ShutdownCancellationTest, DestructorAfterRunUntilDoneOnForeignThreadAborts)
     EXPECT_EXIT(
         {
             auto io = std::make_unique<IO>(0, IoOptions{});
+            (void)io->Spawn(
+                [](IO& rt) noexcept { (void)rt.SleepForNs(std::chrono::milliseconds(1)); });
             io->RunUntilDone();
             std::thread t([io_ptr = io.release()]() { delete io_ptr; });
             t.join();
