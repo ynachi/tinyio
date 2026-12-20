@@ -29,23 +29,17 @@ TEST(CrossThreadPostTest, PostBeforeRun) {
 // 2. post_wakes_sleeping_thread
 TEST(CrossThreadPostTest, PostWakesSleepingThread) {
     IoOptions opts;
+    IO io(0, opts);
 
     std::atomic thread_started{false};
     std::atomic task_ran{false};
 
     std::stop_source ss;
-    IO* io_ptr = nullptr;
 
     std::thread t([&]() {
-        IO io(0, opts);
-        io_ptr = &io;
         thread_started = true;
         // Since there are no fibers, Run() will just wait for eventfd wakeup.
         io.Run(ss.get_token());
-        // No handshake before ~IO(): the posted task stops the loop, possibly
-        // while Post() is still returning on the main thread. Post() must not
-        // touch this IO after publishing the task, so destroying it here is
-        // safe. TSan flags a regression.
     });
 
     while (!thread_started) {
@@ -56,7 +50,7 @@ TEST(CrossThreadPostTest, PostWakesSleepingThread) {
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
 
     const auto start = std::chrono::steady_clock::now();
-    const bool posted = io_ptr->Post([&](IO&) noexcept {
+    const bool posted = io.Post([&](IO&) noexcept {
         task_ran = true;
         (void)ss.request_stop();  // Task wakes up and stops the loop
     });

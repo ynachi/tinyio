@@ -60,6 +60,8 @@ Result<void> IO::Tick() noexcept {
     return submitted;
 }
 
+bool IO::HasPendingPosts() const noexcept { return !post_queue_->Empty(); }
+
 void IO::DrainRemote() {
     if (!HasPendingPosts()) {
         return;
@@ -76,7 +78,6 @@ void IO::DrainRemote() {
         if (dequeued == 0) {
             break;
         }
-        post_state_.fetch_sub(dequeued, std::memory_order_acq_rel);
 
         for (size_t i = 0; i < dequeued; ++i) {
             if (auto res = Spawn(std::move(fns[i])); !res) {
@@ -92,31 +93,15 @@ void IO::DrainRemote() {
 }
 
 bool IO::EnqueuePost(std::move_only_function<void(IO&) noexcept> task) noexcept {
-    // One CAS claims a pending-post slot and takes the sleeping bit. The owner
-    // sets that bit with an RMW on this same atomic, so a CAS ordered after it
-    // sees the bit here, and one ordered before it raises the count that the
-    // owner re-checks before sleeping. Either way no wakeup is lost.
-    uint64_t cur = post_state_.load(std::memory_order_relaxed);
-    uint64_t next = 0;
-    do {
-        if ((cur & k_post_closed_bit) != 0) {
-            return false;
-        }
-        next = (cur + 1) & ~k_sleeping_bit;
-    } while (!post_state_.compare_exchange_weak(cur, next, std::memory_order_acq_rel,
-                                                std::memory_order_relaxed));
-
-    // Wake BEFORE publishing the task. Once Enqueue() publishes it, the owner
-    // may run it, stop, drain and destroy this IO, so the publishing store must
-    // be the last thing this thread touches here. Until then the raised count
-    // keeps the owner from sleeping or finishing its drain: at worst it spins
-    // a few ticks waiting for the push to land.
-    if ((cur & k_sleeping_bit) != 0) {
-        Wake();
+    if (stopping_.load(std::memory_order_acquire)) {
+        return false;
     }
     if (!post_queue_->Enqueue(std::move(task))) {
-        post_state_.fetch_sub(1, std::memory_order_acq_rel);
         return false;
+    }
+    if (sleeping_.load(std::memory_order_seq_cst) &&
+        sleeping_.exchange(false, std::memory_order_seq_cst)) {
+        Wake();
     }
     return true;
 }
@@ -164,12 +149,13 @@ Result<void> IO::SubmitOrWait() noexcept {
     }
 
     // Announce sleep BEFORE re-checking pending posts and entering the kernel.
-    // Any concurrent EnqueuePost() either increments the count before this
-    // fetch_or (caught via `prev` below) or afterwards (its count CAS sees
-    // k_sleeping_bit, clears it, and calls Wake() to write eventfd).
-    const uint64_t prev = post_state_.fetch_or(k_sleeping_bit, std::memory_order_acq_rel);
-    if ((prev & k_post_count_mask) != 0) {
-        post_state_.fetch_and(~k_sleeping_bit, std::memory_order_relaxed);
+    // Dekker seq_cst ordering with EnqueuePost() (MpscQueue::Enqueue's seq_cst
+    // CAS -> sleeping_.load(seq_cst)) guarantees either HasPendingPosts() sees
+    // the enqueued item here or EnqueuePost() sees sleeping_ == true and calls
+    // Wake().
+    sleeping_.store(true, std::memory_order_seq_cst);
+    if (HasPendingPosts()) {
+        sleeping_.store(false, std::memory_order_relaxed);
         if (const int ret = SubmitSqes(get_events); ret < 0) {
             return Error::FailErrno(-ret, "submit_or_wait.io_uring_submit");
         }
@@ -178,10 +164,7 @@ Result<void> IO::SubmitOrWait() noexcept {
 
     // Sleep until a CQE arrives or the eventfd is written.
     const int ret = io_uring_submit_and_wait(&ring_, 1);
-
-    if ((post_state_.load(std::memory_order_relaxed) & k_sleeping_bit) != 0) {
-        post_state_.fetch_and(~k_sleeping_bit, std::memory_order_relaxed);
-    }
+    sleeping_.store(false, std::memory_order_relaxed);
 
     if (ret >= 0 || ret == -EINTR) {
         return {};
@@ -297,9 +280,6 @@ Result<io_uring_sqe*> IO::GetSqe() noexcept {
 
 void IO::Wake() noexcept {
     constexpr uint64_t one = 1;
-    // wake_fd_ stays open until ~IO(). EnqueuePost() calls this before it
-    // publishes its task, while its pending count still holds the owner in
-    // the loop, and Run() destroys its stop_callback before returning.
     if (wake_fd_ < 0) {
         return;
     }

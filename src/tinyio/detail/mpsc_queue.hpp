@@ -16,8 +16,7 @@ namespace tinyio::detail {
 /// Producers claim a slot with a CAS on enqueue_pos_ and publish it with a release
 /// store on the slot's sequence counter. Not strictly lock-free for the consumer:
 /// a producer preempted between its CAS and its publish store holds up that slot
-/// and everything after it until it resumes (and while IO::post_state_ still
-/// counts the entry, the event loop stays awake until it is published).
+/// and everything after it until it resumes.
 template <typename T>
 class MpscQueue {
     static_assert(std::is_nothrow_move_constructible_v<T>);
@@ -77,13 +76,19 @@ public:
             }
 
             else {
-                if (enqueue_pos_.compare_exchange_weak(pos, pos + 1U, std::memory_order_relaxed)) {
+                if (enqueue_pos_.compare_exchange_weak(pos, pos + 1U, std::memory_order_seq_cst,
+                                                       std::memory_order_relaxed)) {
                     std::construct_at(reinterpret_cast<T*>(slot.storage.data()), std::move(data));
                     slot.sequence.store(pos + 1U, std::memory_order_release);
                     return true;
                 }
             }
         }
+    }
+
+    /// True when no item is queued or mid-enqueue. Consumer-thread only.
+    [[nodiscard]] bool Empty() const noexcept {
+        return enqueue_pos_.load(std::memory_order_seq_cst) == dequeue_pos_;
     }
 
     /// Try to dequeue an item. Must ONLY be called from the single consumer thread.

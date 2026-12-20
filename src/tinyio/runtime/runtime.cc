@@ -62,8 +62,7 @@ IO::IO(const uint32_t id, const IoOptions& opts)
 }
 
 IO::~IO() noexcept {
-    post_state_.fetch_or(k_post_closed_bit, std::memory_order_acq_rel);
-    const bool was_stopping = stopping_.exchange(true, std::memory_order_release);
+    const bool was_stopping = stopping_.exchange(true, std::memory_order_acq_rel);
 
     // Discard any tasks that were posted but not yet spawned.
     // Their destructors release any captured resources before we tear down the ring.
@@ -72,7 +71,6 @@ IO::~IO() noexcept {
         std::move_only_function<void(IO&) noexcept> fn;
         while (post_queue_->TryDequeue(fn)) {
         }
-        post_state_.store(k_post_closed_bit, std::memory_order_release);
     }
 
     // Quiesce in-flight work before releasing kernel resources.
@@ -387,7 +385,6 @@ void IO::Run(const std::stop_token& st) noexcept {
         }
     }
 
-    post_state_.fetch_or(k_post_closed_bit, std::memory_order_acq_rel);
     stopping_.store(true, std::memory_order_release);
     TINYIO_LOG(info, "Worker {} quiescing...", id_);
     CancelAndDrain();

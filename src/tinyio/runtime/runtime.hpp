@@ -40,9 +40,8 @@ struct SchedulerAccess;
 }  // namespace detail
 
 template <class Fn>
-concept FiberTask =
-    std::move_constructible<std::decay_t<Fn>> && std::constructible_from<std::decay_t<Fn>, Fn> &&
-    std::is_nothrow_invocable_v<std::decay_t<Fn>&, IO&>;
+concept FiberTask = std::constructible_from<std::decay_t<Fn>, Fn> &&
+                    std::is_nothrow_invocable_v<std::decay_t<Fn>&, IO&>;
 
 /// Default io uring flag
 inline constexpr unsigned k_uring_default_additional_flag =
@@ -213,18 +212,14 @@ public:
     /// as a fiber on the owner thread's next loop iteration. The owner thread is
     /// woken up via the internal eventfd if it is currently sleeping.
     ///
-    /// Lifetime: a Post() still in progress when Run() stops is safe. Run()
-    /// refuses new posts, then waits for in-progress ones to land before it
-    /// returns, and Post() touches nothing in this IO after the task is
-    /// published. Even so, no Post() may start once ~IO() has begun. An IO
-    /// driven only by RunUntilDone() never closes its queue, so there every
-    /// Post() must return before ~IO() begins.
+    /// Lifetime: callers must ensure all Post() calls have returned before ~IO()
+    /// begins.
     ///
-    /// @return true if the task was successfully enqueued; false on OOM or when stopping.
+    /// @return true if the task was successfully enqueued; false when full, on OOM, or stopping.
     template <class Fn>
         requires std::constructible_from<std::move_only_function<void(IO&) noexcept>, Fn>
     [[nodiscard]] bool Post(Fn&& fn) noexcept {
-        if ((post_state_.load(std::memory_order_relaxed) & k_post_closed_bit) != 0) {
+        if (stopping_.load(std::memory_order_acquire)) {
             return false;
         }
         try {
@@ -395,9 +390,6 @@ public:
 private:
     static constexpr uint64_t k_wakeup_sentinel = 0xDEAD'C0DE'DEAD'C0DEULL;
     static constexpr uint64_t k_fiber_cancel_sentinel = 0xDEAD'C0DE'DEAD'C0CCULL;
-    static constexpr uint64_t k_post_closed_bit = 1ULL << 63U;
-    static constexpr uint64_t k_sleeping_bit = 1ULL << 62U;
-    static constexpr uint64_t k_post_count_mask = ~(k_post_closed_bit | k_sleeping_bit);
 
     /// Consecutive tick failures tolerated before the runtime gives up on a
     /// drain. A tick error used to abandon the drain on the first one, which
@@ -520,9 +512,7 @@ private:
         }
     }
 
-    [[nodiscard]] bool HasPendingPosts() const noexcept {
-        return (post_state_.load(std::memory_order_acquire) & k_post_count_mask) != 0;
-    }
+    [[nodiscard]] bool HasPendingPosts() const noexcept;
 
     /// True when the loop has nothing left to drain. During final shutdown
     /// (stopping_ == true), the internal eventfd wake-read into &wake_value_ is
@@ -562,8 +552,7 @@ private:
     // -----------------------------------------------------------------------
     // 2. Cross-thread Post() / Wake() state (own cache line to stop false sharing)
     // -----------------------------------------------------------------------
-    /// Low 62 bits: pending posted tasks; bit 62: sleeping; bit 63: closed.
-    alignas(64) std::atomic<uint64_t> post_state_{0};
+    alignas(64) std::atomic<bool> sleeping_{false};
     /// MPSC queue for tasks posted from remote threads via Post().
     /// Drained on the owner thread inside Tick().
     std::unique_ptr<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>> post_queue_;
