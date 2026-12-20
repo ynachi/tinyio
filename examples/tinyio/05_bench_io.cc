@@ -4,6 +4,7 @@
 #include <cstring>
 #include <iostream>
 #include <random>
+#include <span>
 #include <thread>
 #include <vector>
 
@@ -65,32 +66,17 @@ Result<void> DoRead(IO& fio, FixedBufferPool& pool, const std::string& filename)
     return {};
 }
 
-Result<void> SendAll(IO& fio, const UniqueFd& fd, const void* data, size_t len) noexcept {
-    const auto* ptr = static_cast<const std::byte*>(data);
-    while (len > 0) {
-        const iovec iov{.iov_base = const_cast<std::byte*>(ptr), .iov_len = len};
-        TRY(sent, fio.Send(fd, std::span{&iov, 1}));
-        if (sent == 0) {
-            return Error::FailErrno(EIO, "send_all");
-        }
-        ptr += sent;
-        len -= sent;
-    }
-    return {};
-}
-
 Result<void> handle_client(IO& fio, UniqueFd client_fd) noexcept {
     constexpr std::string_view kResponse =
         "HTTP/1.1 200 OK\r\nContent-Length: 13\r\nConnection: keep-alive\r\n\r\nHello, World!";
     std::byte buf[4096];
-    const iovec recv_iov{.iov_base = buf, .iov_len = sizeof(buf)};
     while (true) {
-        TRY(r_n, fio.Recv(client_fd, std::span{&recv_iov, 1}));
+        TRY(r_n, fio.Recv(client_fd, buf));
         if (r_n == 0) {
             break;
         }
 
-        if (!SendAll(fio, client_fd, kResponse.data(), kResponse.size())) {
+        if (!fio.SendAll(client_fd, std::as_bytes(std::span{kResponse}))) {
             break;
         }
     }

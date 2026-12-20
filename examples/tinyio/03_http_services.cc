@@ -3,8 +3,6 @@
 //  printf 'GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n' | nc 127.0.0.1
 //  8080
 
-#include <sys/uio.h>
-
 #include <array>
 #include <chrono>
 #include <csignal>
@@ -35,35 +33,18 @@ constexpr std::string_view k_http_response =
     "\r\n"
     "Hello, io_uring!";
 
-static Result<void> SendAll(IO& fio, const UniqueFd& fd, const void* data, size_t len) noexcept {
-    const auto* ptr = static_cast<const byte*>(data);
-    while (len > 0) {
-        const iovec iov{.iov_base = const_cast<byte*>(ptr), .iov_len = len};
-        TRY(sent, fio.Send(fd, std::span{&iov, 1}));
-        if (sent == 0) {
-            return Error::FailErrno(EIO, "send_all");
-        }
-        ptr += sent;
-        len -= sent;
-    }
-    return {};
-}
-
 // Handle a single client connection
 static Result<void> HandleClient(IO& fio, UniqueFd client_fd) noexcept {
     std::array<byte, 1024> buf;
-    const iovec recv_iov{.iov_base = buf.data(), .iov_len = buf.size()};
 
     while (true) {
-        TRY_LOG_ERR(r_n, fio.Recv(client_fd, std::span{&recv_iov, 1}),
-                    "failed to read from client");
+        TRY_LOG_ERR(r_n, fio.Recv(client_fd, buf), "failed to read from client");
 
         if (r_n == 0) {
             break;
         }
 
-        if (auto res = SendAll(fio, client_fd, k_http_response.data(), k_http_response.size());
-            !res) {
+        if (auto res = fio.SendAll(client_fd, std::as_bytes(std::span{k_http_response})); !res) {
             TINYIO_LOG(error, "failed to write response: [{}] {}", res.error().Context(),
                        res.error().Message());
             break;

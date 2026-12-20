@@ -17,14 +17,9 @@
 using namespace tinyio;
 
 static_assert(sizeof(tinyio::detail::Op) == 16);
-static_assert(offsetof(tinyio::detail::fiber::Fiber, timer_slot) +
-                  sizeof(tinyio::detail::fiber::Fiber::timer_slot) <=
+static_assert(offsetof(tinyio::detail::fiber::Fiber, destroy_task) +
+                  sizeof(tinyio::detail::fiber::Fiber::destroy_task) <=
               64);
-static_assert(offsetof(tinyio::detail::fiber::Fiber, task_ptr) +
-                  sizeof(tinyio::detail::fiber::Fiber::task_ptr) ==
-              64);
-static_assert(offsetof(tinyio::detail::fiber::Fiber, active_tokens) == 64);
-static_assert(offsetof(tinyio::detail::fiber::Fiber, timer_prev) >= 64);
 static_assert(sizeof(tinyio::IO) < 2048);
 
 namespace tinyio {

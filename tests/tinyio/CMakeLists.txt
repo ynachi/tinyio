@@ -21,10 +21,6 @@ tinyio_add_test(ring_buffer_tests
         ring_buffer_test.cc
 )
 
-tinyio_add_test(timer_wheel_tests
-        timer_wheel_test.cc
-)
-
 tinyio_add_test(op_registry_tests
         op_registry_test.cc
 )

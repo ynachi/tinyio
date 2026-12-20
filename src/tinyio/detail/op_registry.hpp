@@ -17,7 +17,7 @@ struct Fiber;
 
 using OpToken = std::uint64_t;
 
-enum class OpState : std::uint8_t { none, in_flight, canceled, done };
+enum class OpState : std::uint8_t { none, in_flight, done };
 
 struct Op {
     fiber::Fiber* fiber = nullptr;  // 8B
@@ -79,29 +79,9 @@ public:
         return EncodeToken(op.generation, slot_id);
     }
 
-    [[nodiscard]] bool IsInFlight(const OpToken token) const noexcept {
-        if ((token >> 48U) != 0) {
-            return false;
-        }
-        const std::uint32_t slot_id = DecodeSlot(token);
-        if (slot_id >= ops_.size()) {
-            return false;
-        }
-        const Op& op = ops_[slot_id];
-        return op.generation == DecodeGen(token) && op.state == OpState::in_flight;
-    }
-
-    [[nodiscard]] bool TryMarkCanceled(const OpToken token) noexcept {
-        if (!IsInFlight(token)) {
-            return false;
-        }
-        ops_[DecodeSlot(token)].state = OpState::canceled;
-        return true;
-    }
-
     [[nodiscard]] fiber::Fiber* Complete(const OpToken token, const std::int32_t cqe_res) noexcept {
         Op& op = ResolveChecked(token);
-        assert(op.state == OpState::in_flight || op.state == OpState::canceled);
+        assert(op.state == OpState::in_flight);
 
         op.cqe_res = cqe_res;
         op.state = OpState::done;

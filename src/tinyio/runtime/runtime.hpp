@@ -25,14 +25,12 @@
 #include "tinyio/detail/fiber.hpp"
 #include "tinyio/detail/op_registry.hpp"
 #include "tinyio/detail/ring_buffer.hpp"
-#include "tinyio/detail/timer_wheel.hpp"
 #include "tinyio/error.hpp"
 #include "tinyio/net/fd.hpp"
 #include "tinyio/runtime/buffer_pool.hpp"
 
 namespace tinyio {
 
-class Timed;
 struct SocketAddress;
 
 namespace detail {
@@ -120,7 +118,6 @@ struct IoOptions {
 
 class IO final {
     friend struct detail::SchedulerAccess;
-    friend class Timed;
 
 public:
     /// Sets up the ring (created disabled) and the default stack arena. Any
@@ -273,25 +270,9 @@ public:
     // IO Methods
     // =====
     //
-    // All IO::* methods are untimed. To bound one or more cancellable I/O
-    // operations by a shared deadline, create a Timed handle via Timeout() or
-    // Deadline() (e.g. `io.Timeout(500ms).Recv(...)`).
-    //
-    // Deadlines are tracked in the runtime's 1 ms 4-level intrusive
-    // TimerWheel: arming/disarming allocates no memory and submits no SQE.
-    // The kernel is only involved (one fire-and-forget ASYNC_CANCEL with
-    // IOSQE_CQE_SKIP_SUCCESS) when a deadline actually expires.
-    //
     // Concurrency cap: at most IoOptions::max_inflight_ops operations may be in
     // flight concurrently on one IO instance (the registry does not grow at
     // runtime); submissions beyond that limit fail immediately with EBUSY.
-
-    /// Return a Timed handle with a relative timeout @p d from now.
-    /// Non-positive durations produce an already-expired handle.
-    [[nodiscard]] Timed Timeout(std::chrono::nanoseconds d) noexcept;
-
-    /// Return a Timed handle with an absolute steady_clock deadline @p tp.
-    [[nodiscard]] Timed Deadline(std::chrono::steady_clock::time_point tp) noexcept;
 
     /// Write a registered region to @p fd starting at @p file_offset.
     ///
@@ -380,18 +361,22 @@ public:
     /// Note: @p addr must outlive this function call.
     [[nodiscard]] Result<void> Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept;
 
-    /// Receive into @p iovs from a connected socket @p fd.
-    ///
-    /// Uses RECV directly for 0 or 1 iovecs and RECVMSG for > 1 iovecs.
-    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<const iovec> iovs,
+    /// Receive into @p buf from a connected socket @p fd.
+    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
                                         int flags = 0) noexcept;
 
-    /// Send @p iovs on a connected socket @p fd.
-    ///
-    /// Uses SEND directly for 0 or 1 iovecs and SENDMSG for > 1 iovecs.
-    /// MSG_NOSIGNAL is always added to @p flags.
-    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const iovec> iovs,
+    /// Receive until @p buf is completely filled, or fail with EIO on premature EOF.
+    /// Rejects MSG_PEEK with EINVAL.
+    [[nodiscard]] Result<void> RecvExact(const UniqueFd& fd, std::span<std::byte> buf,
+                                         int flags = 0) noexcept;
+
+    /// Send @p buf on a connected socket @p fd (always adds MSG_NOSIGNAL).
+    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
                                         int flags = 0) noexcept;
+
+    /// Send all bytes in @p buf on a connected socket @p fd (adds MSG_NOSIGNAL).
+    [[nodiscard]] Result<void> SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
+                                       int flags = 0) noexcept;
 
     /// Allocate or deallocate disk space for @p fd in the range [@p offset, @p offset + @p
     /// len).
@@ -418,7 +403,6 @@ public:
 private:
     static constexpr uint64_t k_wakeup_sentinel = 0xDEAD'C0DE'DEAD'C0DEULL;
     static constexpr uint64_t k_fiber_cancel_sentinel = 0xDEAD'C0DE'DEAD'C0CCULL;
-    static constexpr uint64_t k_expired_deadline_ns = 1ULL;
     static constexpr uint64_t k_post_closed_bit = 1ULL << 63U;
     static constexpr uint64_t k_sleeping_bit = 1ULL << 62U;
     static constexpr uint64_t k_post_count_mask = ~(k_post_closed_bit | k_sleeping_bit);
@@ -501,24 +485,13 @@ private:
     }
 
     // Internal executor for I/O operations: SQE acquisition, fiber suspension
-    // and error mapping. With @p deadline_ns != 0, checks whether the deadline
-    // already passed (ETIMEDOUT before GetSqe()) and otherwise arms the fiber
-    // in the timer wheel: no extra SQE, no kernel timer. If the wheel expires
-    // the op first, the resulting -ECANCELED is surfaced as ETIMEDOUT.
+    // and error mapping.
     template <typename T = uint32_t, typename Prep>
-    Result<T> Syscall(const char* op_name, Prep&& prep, const uint64_t deadline_ns = 0) noexcept {
+    Result<T> Syscall(const char* op_name, Prep&& prep) noexcept {
         CheckCanSubmit(op_name);
 
         if (stopping_.load(std::memory_order_relaxed)) {
             return Error::FailErrno(ECANCELED, op_name);
-        }
-
-        uint64_t now_ns = 0;
-        if (deadline_ns != 0) {
-            now_ns = NowNs();
-            if (now_ns >= deadline_ns) {
-                return Error::FailErrno(ETIMEDOUT, op_name);
-            }
         }
 
         assert(current_fiber_->state == detail::fiber::FiberState::running);
@@ -534,31 +507,18 @@ private:
         std::forward<Prep>(prep)(sqe);
         io_uring_sqe_set_data64(sqe, tok);
 
-        current_fiber_->timed_out = false;
         current_fiber_->pending_ops = 1;
-        current_fiber_->active_tokens = &tok;
-        current_fiber_->active_token_count = 1;
-
-        if (deadline_ns != 0) {
-            timer_wheel_->Arm(current_fiber_, deadline_ns, now_ns);
-        }
-
         current_fiber_->state = detail::fiber::FiberState::waiting;
         current_fiber_->wait_kind = detail::fiber::WaitKind::io;
         ++inflight_ops_;
 
         SuspendFiber(current_fiber_);
 
-        current_fiber_->active_tokens = nullptr;
-        current_fiber_->active_token_count = 0;
+        current_fiber_->wait_kind = detail::fiber::WaitKind::none;
 
-        // On resume the fiber is always disarmed: DrainCompletions() disarms on
-        // completion, ProcessExpiredTimers() on expiry.
         const std::int32_t cqe_res = op_registry_.Release(tok);
         if (cqe_res < 0) {
-            const int err =
-                (cqe_res == -ECANCELED && current_fiber_->timed_out) ? ETIMEDOUT : -cqe_res;
-            return Error::FailErrno(err, op_name);
+            return Error::FailErrno(-cqe_res, op_name);
         }
 
         if constexpr (std::is_same_v<T, void>) {
@@ -566,38 +526,6 @@ private:
         } else {
             return static_cast<T>(cqe_res);
         }
-    }
-
-    [[nodiscard]] uint64_t DeadlineFromTimeout(const std::chrono::nanoseconds d) noexcept {
-        if (d.count() <= 0) {
-            return k_expired_deadline_ns;
-        }
-        return std::max(k_expired_deadline_ns,
-                        detail::SaturatingAddNs(NowNs(), static_cast<uint64_t>(d.count())));
-    }
-
-    [[nodiscard]] static uint64_t DeadlineFromTimePoint(
-        const std::chrono::steady_clock::time_point tp) noexcept {
-        const auto ns =
-            std::chrono::duration_cast<std::chrono::nanoseconds>(tp.time_since_epoch()).count();
-        return ns <= 0 ? k_expired_deadline_ns : static_cast<uint64_t>(ns);
-    }
-
-    /// Cancel every op whose wheel deadline has passed (rare path).
-    void ProcessExpiredTimers() noexcept;
-
-    /// Monotonic timestamp in nanoseconds. Cached across fibers resumed in a
-    /// single ResumeReadyFibers() batch to avoid repeated clock_gettime calls
-    /// when many fibers arm timeouts; queries the clock directly whenever
-    /// current_fiber_ == nullptr.
-    [[nodiscard]] uint64_t NowNs() noexcept {
-        if (current_fiber_ == nullptr) {
-            return detail::MonotonicNowNs();
-        }
-        if (cached_now_ns_ == 0) {
-            cached_now_ns_ = detail::MonotonicNowNs();
-        }
-        return cached_now_ns_;
     }
 
     [[nodiscard]] bool HasPendingPosts() const noexcept {
@@ -622,15 +550,11 @@ private:
     detail::fiber::Fiber* current_fiber_ = nullptr;
     std::size_t live_fibers_ = 0;
     std::size_t inflight_ops_ = 0;
-    uint64_t cached_now_ns_ = 0;
     FiberId next_fiber_id_ = 1;
     /// Fibers waiting for CPU time, oldest first.
     detail::RingBuffer<detail::fiber::Fiber*> ready_queue_{1024};
     /// Finished fibers kept with their stack for reuse (LIFO).
     std::vector<detail::fiber::Fiber*> idle_fibers_;
-    /// Per-op timeout bookkeeping. Owner-thread only (allocated separately to
-    /// keep the 12 KiB wheel out of IO's hot cache lines).
-    std::unique_ptr<detail::TimerWheel> timer_wheel_;
     detail::OpRegistry op_registry_;
     uint64_t wake_value_{0};
     bool wake_armed_{false};
@@ -727,85 +651,6 @@ private:
 
     void PinToCpu() const;
 };
-
-/// @brief A lightweight, copyable handle binding an IO instance to an absolute deadline.
-///
-/// Created via IO::Timeout() or IO::Deadline() and passed across helpers so
-/// multiple I/O calls share one cumulative deadline. Disk-only operations
-/// (Read, Write, Fsync) are intentionally omitted because the kernel
-/// cannot cancel them once dispatched.
-///
-/// @note Owner-thread only: Timeout(), Expired(), and Remaining() read the
-///       owning IO's per-tick clock cache.
-class Timed final {
-public:
-    /// Returns a copy whose deadline is tightened to at most @p d from now.
-    [[nodiscard]] Timed Timeout(const std::chrono::nanoseconds d) const noexcept {
-        return {io_, std::min(deadline_ns_, io_->DeadlineFromTimeout(d))};
-    }
-
-    /// Returns a copy whose deadline is tightened to at most @p tp.
-    [[nodiscard]] Timed Deadline(const std::chrono::steady_clock::time_point tp) const noexcept {
-        return {io_, std::min(deadline_ns_, IO::DeadlineFromTimePoint(tp))};
-    }
-
-    /// True once the handle's deadline has passed.
-    [[nodiscard]] bool Expired() const noexcept { return io_->NowNs() >= deadline_ns_; }
-
-    /// Time remaining until the deadline, or 0ns once expired.
-    [[nodiscard]] std::chrono::nanoseconds Remaining() const noexcept {
-        const uint64_t now_ns = io_->NowNs();
-        if (now_ns >= deadline_ns_) {
-            return std::chrono::nanoseconds::zero();
-        }
-        const uint64_t rem = std::min<uint64_t>(
-            deadline_ns_ - now_ns, static_cast<uint64_t>(std::chrono::nanoseconds::max().count()));
-        return std::chrono::nanoseconds(static_cast<std::chrono::nanoseconds::rep>(rem));
-    }
-
-    /// The underlying IO runtime.
-    [[nodiscard]] IO& Io() const noexcept { return *io_; }
-
-    /// Accept a connection before the deadline, retrieving @p client_addr.
-    [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
-                                          int flags = k_default_accept_flags) const noexcept;
-
-    /// Accept a connection before the deadline without retrieving the client address.
-    [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& server_fd,
-                                          int flags = k_default_accept_flags) const noexcept;
-
-    /// Connect @p fd to @p addr before the deadline.
-    [[nodiscard]] Result<void> Connect(const UniqueFd& fd,
-                                       const SocketAddress& addr) const noexcept;
-
-    /// Receive into @p iovs before the deadline.
-    [[nodiscard]] Result<uint32_t> Recv(const UniqueFd& fd, std::span<const iovec> iovs,
-                                        int flags = 0) const noexcept;
-
-    /// Send @p iovs before the deadline (always adds MSG_NOSIGNAL).
-    [[nodiscard]] Result<uint32_t> Send(const UniqueFd& fd, std::span<const iovec> iovs,
-                                        int flags = 0) const noexcept;
-
-    /// Poll @p fd for @p poll_mask events before the deadline.
-    [[nodiscard]] Result<uint32_t> Poll(const UniqueFd& fd, unsigned poll_mask) const noexcept;
-
-private:
-    friend class IO;
-
-    constexpr Timed(IO* io, const uint64_t deadline_ns) noexcept
-        : io_(io), deadline_ns_(deadline_ns) {}
-
-    IO* io_;
-    uint64_t deadline_ns_;
-};
-
-inline Timed IO::Timeout(const std::chrono::nanoseconds d) noexcept {
-    return {this, DeadlineFromTimeout(d)};
-}
-
-inline Timed IO::Deadline(const std::chrono::steady_clock::time_point tp) noexcept {
-    return {this, DeadlineFromTimePoint(tp)};
-}
 
 namespace detail {
 /// Narrow internal gate exposing fiber scheduling primitives to

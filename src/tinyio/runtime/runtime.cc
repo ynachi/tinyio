@@ -41,8 +41,7 @@ std::unique_ptr<detail::stack::StackArena> MakeDefaultStackArena(const IoOptions
 }  // namespace
 
 IO::IO(const uint32_t id, const IoOptions& opts)
-    : timer_wheel_(std::make_unique<detail::TimerWheel>()),
-      post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
+    : post_queue_(std::make_unique<detail::MpscQueue<std::move_only_function<void(IO&) noexcept>>>(
           opts.post_queue_capacity)),
       id_(id),
       opts_(opts),

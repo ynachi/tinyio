@@ -45,7 +45,6 @@ target_sources(tinyio
         detail/ring_buffer.hpp
         detail/sanitizer_hooks.hpp
         detail/stack.hpp
-        detail/timer_wheel.hpp
         net/fd.hpp
         net/net.hpp
         net/tcp_listener.hpp

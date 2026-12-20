@@ -3,6 +3,8 @@
 // report UP/DOWN with round-trip latency.
 // Demonstrates Latch (fan-out/fan-in) and Semaphore throttle.
 //
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <sys/socket.h>
 
 #include <chrono>
@@ -21,8 +23,6 @@ using tinyio::Result;
 using tinyio::Semaphore;
 using tinyio::SocketAddress;
 using tinyio::UniqueFd;
-
-using namespace std::chrono_literals;
 
 namespace {
 uint16_t g_port = 443;
@@ -44,7 +44,10 @@ Result<double> ProbeTarget(IO& io, const Target& t, Semaphore& gate) noexcept {
         return tinyio::Error::FailErrno(errno, "socket");
     }
 
-    const auto r = io.Timeout(2s).Connect(sock, t.addr);
+    const int timeout_ms = 2000;
+    (void)::setsockopt(sock.Get(), IPPROTO_TCP, TCP_USER_TIMEOUT, &timeout_ms, sizeof(timeout_ms));
+
+    const auto r = io.Connect(sock, t.addr);
     gate.Release();
     TRY_LOG_ERR_VOID(r, "connect");
 

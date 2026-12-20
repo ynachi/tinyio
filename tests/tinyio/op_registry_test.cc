@@ -88,43 +88,6 @@ TEST(OpRegistryTest, ExhaustionAndRecovery) {
     EXPECT_EQ(reg.Available(), 1u);
 }
 
-TEST(OpRegistryTest, TryMarkCanceledIdempotenceAndAba) {
-    Fiber f{};
-    OpRegistry reg(1);
-
-    const OpToken tok1 = reg.Acquire(&f);
-    EXPECT_TRUE(reg.IsInFlight(tok1));
-    EXPECT_TRUE(reg.IsInFlight(tok1));  // read-only: does not mutate state
-    EXPECT_TRUE(reg.TryMarkCanceled(tok1));
-    EXPECT_FALSE(reg.IsInFlight(tok1));
-    EXPECT_FALSE(reg.TryMarkCanceled(tok1));  // already canceled
-
-    EXPECT_EQ(reg.Complete(tok1, -ECANCELED), &f);
-    EXPECT_FALSE(reg.IsInFlight(tok1));
-    EXPECT_FALSE(reg.TryMarkCanceled(tok1));  // already done
-
-    EXPECT_EQ(reg.Release(tok1), -ECANCELED);
-    EXPECT_FALSE(reg.IsInFlight(tok1));
-    EXPECT_FALSE(reg.TryMarkCanceled(tok1));  // slot is idle
-
-    // Re-acquiring slot 0 bumps generation: old token is stale.
-    const OpToken tok2 = reg.Acquire(&f);
-    EXPECT_EQ(OpRegistry::DecodeSlot(tok2), 0u);
-    EXPECT_EQ(OpRegistry::DecodeGen(tok2), 1u);
-    EXPECT_FALSE(reg.IsInFlight(tok1));       // stale ABA token
-    EXPECT_FALSE(reg.TryMarkCanceled(tok1));  // stale ABA token
-    EXPECT_TRUE(reg.IsInFlight(tok2));
-    EXPECT_TRUE(reg.TryMarkCanceled(tok2));
-
-    // Sentinels and out-of-range slots never match.
-    EXPECT_FALSE(reg.IsInFlight(k_wakeup_sentinel));
-    EXPECT_FALSE(reg.IsInFlight(k_fiber_cancel_sentinel));
-    EXPECT_FALSE(reg.IsInFlight(OpRegistry::EncodeToken(0, 1)));
-    EXPECT_FALSE(reg.TryMarkCanceled(k_wakeup_sentinel));
-    EXPECT_FALSE(reg.TryMarkCanceled(k_fiber_cancel_sentinel));
-    EXPECT_FALSE(reg.TryMarkCanceled(OpRegistry::EncodeToken(0, 1)));
-}
-
 TEST(OpRegistryTest, GenerationWraparoundNeverCollidesWithSentinels) {
     Fiber f{};
     OpRegistry reg(1);

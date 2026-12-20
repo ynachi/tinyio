@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cerrno>
-#include <climits>
 
 #include "tinyio/net/net.hpp"
 #include "tinyio/runtime/runtime.hpp"
@@ -26,13 +25,6 @@ Result<unsigned int> FixedRegionRange(const ConstFixedRegion region, const char*
     return static_cast<unsigned int>(std::min<size_t>(region.size, k_max_rw_len));
 }
 
-msghdr MakeMsgHdr(const std::span<const iovec> iovs) noexcept {
-    msghdr msg{};
-    msg.msg_iov = const_cast<iovec*>(iovs.data());
-    msg.msg_iovlen = static_cast<decltype(msg.msg_iovlen)>(iovs.size());
-    return msg;
-}
-
 }  // namespace
 
 Result<void> IO::Close(const int fd) noexcept {
@@ -47,102 +39,6 @@ Result<void> IO::Close(UniqueFd fd) noexcept {
     return Syscall<void>("close",
                          [&](io_uring_sqe* sqe) { io_uring_prep_close(sqe, fd.Release()); });
 }
-
-//
-// ======================= Timed Methods =======================================
-//
-
-Result<UniqueFd> Timed::Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
-                               const int flags) const noexcept {
-    return io_->Syscall<UniqueFd>(
-        "accept",
-        [&](io_uring_sqe* sqe) {
-            client_addr.addrlen = sizeof(sockaddr_storage);
-            io_uring_prep_accept(sqe, server_fd.Get(), client_addr.GetMutable(),
-                                 &client_addr.addrlen, flags);
-        },
-        deadline_ns_);
-}
-
-Result<UniqueFd> Timed::Accept(const UniqueFd& server_fd, const int flags) const noexcept {
-    return io_->Syscall<UniqueFd>(
-        "accept",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_accept(sqe, server_fd.Get(), nullptr, nullptr, flags);
-        },
-        deadline_ns_);
-}
-
-Result<void> Timed::Connect(const UniqueFd& fd, const SocketAddress& addr) const noexcept {
-    return io_->Syscall<void>(
-        "connect",
-        [&](io_uring_sqe* sqe) { io_uring_prep_connect(sqe, fd.Get(), addr.Get(), addr.addrlen); },
-        deadline_ns_);
-}
-
-Result<uint32_t> Timed::Recv(const UniqueFd& fd, const std::span<const iovec> iovs,
-                             const int flags) const noexcept {
-    if (flags < 0 || iovs.size() > static_cast<size_t>(IOV_MAX)) {
-        return Error::FailErrno(EINVAL, "recv");
-    }
-    if (iovs.size() <= 1) {
-        void* const ptr = iovs.empty() ? nullptr : iovs[0].iov_base;
-        const auto len =
-            iovs.empty()
-                ? 0U
-                : static_cast<unsigned int>(std::min<size_t>(iovs[0].iov_len, k_max_rw_len));
-        return io_->Syscall(
-            "recv", [&](io_uring_sqe* sqe) { io_uring_prep_recv(sqe, fd.Get(), ptr, len, flags); },
-            deadline_ns_);
-    }
-
-    msghdr msg = MakeMsgHdr(iovs);
-    return io_->Syscall(
-        "recv",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_recvmsg(sqe, fd.Get(), &msg, static_cast<unsigned int>(flags));
-        },
-        deadline_ns_);
-}
-
-Result<uint32_t> Timed::Send(const UniqueFd& fd, const std::span<const iovec> iovs,
-                             const int flags) const noexcept {
-    if (flags < 0 || iovs.size() > static_cast<size_t>(IOV_MAX)) {
-        return Error::FailErrno(EINVAL, "send");
-    }
-    // Always MSG_NOSIGNAL: a caller passing other flags (MSG_MORE, ...) must
-    // not get SIGPIPE back by accident.
-    const int send_flags = flags | MSG_NOSIGNAL;
-    if (iovs.size() <= 1) {
-        const void* const ptr = iovs.empty() ? nullptr : iovs[0].iov_base;
-        const auto len =
-            iovs.empty()
-                ? 0U
-                : static_cast<unsigned int>(std::min<size_t>(iovs[0].iov_len, k_max_rw_len));
-        return io_->Syscall(
-            "send",
-            [&](io_uring_sqe* sqe) { io_uring_prep_send(sqe, fd.Get(), ptr, len, send_flags); },
-            deadline_ns_);
-    }
-
-    msghdr msg = MakeMsgHdr(iovs);
-    return io_->Syscall(
-        "send",
-        [&](io_uring_sqe* sqe) {
-            io_uring_prep_sendmsg(sqe, fd.Get(), &msg, static_cast<unsigned int>(send_flags));
-        },
-        deadline_ns_);
-}
-
-Result<uint32_t> Timed::Poll(const UniqueFd& fd, const unsigned poll_mask) const noexcept {
-    return io_->Syscall(
-        "poll", [&](io_uring_sqe* sqe) { io_uring_prep_poll_add(sqe, fd.Get(), poll_mask); },
-        deadline_ns_);
-}
-
-//
-// ======================= IO Methods ==========================================
-//
 
 Result<uint32_t> IO::Read(const UniqueFd& fd, FixedRegion region, const off_t file_offset,
                           const int rw_flags) noexcept {
@@ -203,11 +99,17 @@ Result<void> IO::Ftruncate(const UniqueFd& fd, const off_t len) noexcept {
 
 Result<UniqueFd> IO::Accept(const UniqueFd& server_fd, SocketAddress& client_addr,
                             const int flags) noexcept {
-    return Timed(this, 0).Accept(server_fd, client_addr, flags);
+    return Syscall<UniqueFd>("accept", [&](io_uring_sqe* sqe) {
+        client_addr.addrlen = sizeof(sockaddr_storage);
+        io_uring_prep_accept(sqe, server_fd.Get(), client_addr.GetMutable(), &client_addr.addrlen,
+                             flags);
+    });
 }
 
 Result<UniqueFd> IO::Accept(const UniqueFd& server_fd, const int flags) noexcept {
-    return Timed(this, 0).Accept(server_fd, flags);
+    return Syscall<UniqueFd>("accept", [&](io_uring_sqe* sqe) {
+        io_uring_prep_accept(sqe, server_fd.Get(), nullptr, nullptr, flags);
+    });
 }
 
 Result<struct statx> IO::Statx(const UniqueFd& fd, const unsigned int mask) noexcept {
@@ -231,21 +133,76 @@ Result<struct statx> IO::Statx(const char* path, const unsigned int mask,
 }
 
 Result<void> IO::Connect(const UniqueFd& fd, const SocketAddress& addr) noexcept {
-    return Timed(this, 0).Connect(fd, addr);
+    return Syscall<void>("connect", [&](io_uring_sqe* sqe) {
+        io_uring_prep_connect(sqe, fd.Get(), addr.Get(), addr.addrlen);
+    });
 }
 
-Result<uint32_t> IO::Recv(const UniqueFd& fd, const std::span<const iovec> iovs,
+Result<uint32_t> IO::Recv(const UniqueFd& fd, const std::span<std::byte> buf,
                           const int flags) noexcept {
-    return Timed(this, 0).Recv(fd, iovs, flags);
+    if (flags < 0) {
+        return Error::FailErrno(EINVAL, "recv");
+    }
+    const auto len = static_cast<unsigned int>(std::min<size_t>(buf.size(), k_max_rw_len));
+    return Syscall("recv", [&](io_uring_sqe* sqe) {
+        io_uring_prep_recv(sqe, fd.Get(), buf.data(), len, flags);
+    });
 }
 
-Result<uint32_t> IO::Send(const UniqueFd& fd, const std::span<const iovec> iovs,
+Result<void> IO::RecvExact(const UniqueFd& fd, std::span<std::byte> buf, const int flags) noexcept {
+    CheckCanSubmit("recv_exact");
+    if (flags < 0 || (flags & MSG_PEEK) != 0) {
+        return Error::FailErrno(EINVAL, "recv_exact");
+    }
+    if (stopping_.load(std::memory_order_relaxed)) {
+        return Error::FailErrno(ECANCELED, "recv_exact");
+    }
+    while (!buf.empty()) {
+        TRY(const got, Recv(fd, buf, flags));
+        if (got == 0) {
+            return Error::FailErrno(EIO, "recv_exact");
+        }
+        buf = buf.subspan(got);
+    }
+    return {};
+}
+
+Result<uint32_t> IO::Send(const UniqueFd& fd, const std::span<const std::byte> buf,
                           const int flags) noexcept {
-    return Timed(this, 0).Send(fd, iovs, flags);
+    if (flags < 0) {
+        return Error::FailErrno(EINVAL, "send");
+    }
+    // Always MSG_NOSIGNAL: a caller passing other flags (MSG_MORE, ...) must
+    // not get SIGPIPE back by accident.
+    const int send_flags = flags | MSG_NOSIGNAL;
+    const auto len = static_cast<unsigned int>(std::min<size_t>(buf.size(), k_max_rw_len));
+    return Syscall("send", [&](io_uring_sqe* sqe) {
+        io_uring_prep_send(sqe, fd.Get(), buf.data(), len, send_flags);
+    });
+}
+
+Result<void> IO::SendAll(const UniqueFd& fd, std::span<const std::byte> buf,
+                         const int flags) noexcept {
+    CheckCanSubmit("send_all");
+    if (flags < 0) {
+        return Error::FailErrno(EINVAL, "send_all");
+    }
+    if (stopping_.load(std::memory_order_relaxed)) {
+        return Error::FailErrno(ECANCELED, "send_all");
+    }
+    while (!buf.empty()) {
+        TRY(const sent, Send(fd, buf, flags));
+        if (sent == 0) {
+            return Error::FailErrno(EIO, "send_all");
+        }
+        buf = buf.subspan(sent);
+    }
+    return {};
 }
 
 Result<uint32_t> IO::Poll(const UniqueFd& fd, const unsigned poll_mask) noexcept {
-    return Timed(this, 0).Poll(fd, poll_mask);
+    return Syscall("poll",
+                   [&](io_uring_sqe* sqe) { io_uring_prep_poll_add(sqe, fd.Get(), poll_mask); });
 }
 
 Result<void> IO::Remove(const char* path) noexcept {
