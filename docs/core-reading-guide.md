@@ -111,12 +111,8 @@ File names below are relative to `src/tinyio/`.
   takes the sleeping bit in one CAS, wakes the loop via `wake_fd_` (whose
   read is tagged `k_wakeup_sentinel`) if the bit was set, and only then
   publishes the task, so the publishing store is the last thing it touches.
-- Shutdown: `Run()` sets `k_post_closed_bit` and keeps ticking until the
-  pending count reaches zero, so a `Post()` already past its CAS lands before
-  `Run()` returns. `~IO()` does **not** wait: it closes the queue, discards
-  what is left and resets the count. No `Post()` may start once `~IO()` has
-  begun, and with `RunUntilDone()` (which never closes the queue) every
-  `Post()` must return before `~IO()` begins.
+- Shutdown: `Run()` sets `stopping_` and drains until quiesced. Remote
+  callers must ensure every `Post()` has returned before `~IO()` begins.
 
 ### 7. Timeouts
 
@@ -207,11 +203,11 @@ Each one names where it is enforced and what breaks without it.
    `io_uring_submit_and_wait_timeout()` only when nothing is runnable and
    no remote posts are pending, bounded by `TimerWheel::NsUntilNext()`.
 
-9. **Quiesced means nothing ready, nothing in flight, nothing posted.**
+9. **Quiesced means nothing ready, nothing in flight, nothing posted, and wake-read disarmed.**
    Live fibers do not count: a fiber parked on a sync primitive waits for no
-   completion either. `Tick()` returns instead of sleeping when quiesced in
-   drain mode; `RunUntilDone()` and `CancelAndDrain()` stop there. (Counting
-   live fibers here was the shutdown hang.)
+   completion either. `Tick()` returns instead of sleeping when quiesced during
+   shutdown (`stopping_`); `CancelAndDrain()` stops there. (Counting live
+   fibers here was the shutdown hang.)
 
 10. **The runtime never wakes a sync-parked fiber; only its primitive does.**
     `SchedulerAccess::ParkOn()` / `ParkRunning()` park without a cancellation

@@ -33,11 +33,11 @@ Result<void> IO::Tick() noexcept {
     DrainRemote();
     ResumeReadyFibers();
 
-    // Quiesce check: phase 1 may just have finished the last fiber, and
-    // blocking in submit_and_wait now would wait for a completion that can
-    // never arrive. Live fibers do not count: one parked on a sync primitive
-    // waits for no completion either.
-    if (drain_to_completion_ && IsQuiesced()) {
+    // Quiesce check during shutdown drain: phase 1 may just have finished the
+    // last fiber, and blocking in submit_and_wait now would wait for a
+    // completion that can never arrive. Live fibers do not count: one parked on
+    // a sync primitive waits for no completion either.
+    if (stopping_.load(std::memory_order_relaxed) && IsQuiesced()) {
         return {};
     }
 

@@ -119,16 +119,15 @@ class IO final {
 
 public:
     /// Sets up the ring (created disabled) and the default stack arena. Any
-    /// thread may construct it: the thread that first calls Run() or
-    /// RunUntilDone() becomes its owner. Throws on an invalid option or when
-    /// the ring cannot be set up.
+    /// thread may construct it: the thread that calls Run() becomes its owner.
+    /// Throws on an invalid option or when the ring cannot be set up.
     explicit IO(uint32_t id, const IoOptions& opts);
 
     /// Destroys the runtime and releases ring resources and all fiber stacks.
     ///
-    /// Production code should call Run()/RunUntilDone() until all spawned fibers
-    /// complete before destruction. Remote callers must stop calling Post()
-    /// before ~IO() begins.
+    /// Production code should call Run() and stop it cleanly before
+    /// destruction. Remote callers must stop calling Post() before ~IO()
+    /// begins.
     ~IO() noexcept;
 
     /// Runtime is not copyable because it uniquely owns fibers and an io_uring instance.
@@ -196,14 +195,6 @@ public:
     void Run(const std::stop_token& st) noexcept;
 
     std::size_t Id() const noexcept { return id_; }
-
-    /// Run until all fibers have completed and the cross-thread post queue is empty.
-    ///
-    /// This includes tasks enqueued via Post() before or during the call.
-    /// Unlike Run(), RunUntilDone() does not close the post queue or mark the
-    /// runtime as stopping, so it may be called repeatedly on the owner thread
-    /// to drive work in phases.
-    void RunUntilDone() noexcept;
 
     /// Post a callable to this IO's event loop from any thread.
     ///
@@ -512,14 +503,11 @@ private:
 
     [[nodiscard]] bool HasPendingPosts() const noexcept { return !post_queue_.Empty(); }
 
-    /// True when the loop has nothing left to drain. During final shutdown
-    /// (stopping_ == true), the internal eventfd wake-read into &wake_value_ is
-    /// not re-armed and must also finish before the ring and IO are torn down.
+    /// True when the loop has nothing left to drain during shutdown (nothing
+    /// in flight, ready, or posted, and the internal eventfd wake-read into
+    /// &wake_value_ has completed).
     [[nodiscard]] bool IsQuiesced() const noexcept {
-        if (inflight_ops_ > 0 || !ready_queue_.Empty() || HasPendingPosts()) {
-            return false;
-        }
-        return !(stopping_.load(std::memory_order_relaxed) && wake_armed_);
+        return inflight_ops_ == 0 && ready_queue_.Empty() && !HasPendingPosts() && !wake_armed_;
     }
 
     // -----------------------------------------------------------------------
@@ -538,11 +526,6 @@ private:
     detail::OpRegistry op_registry_;
     uint64_t wake_value_{0};
     bool wake_armed_{false};
-    /// When true, a tick returns instead of sleeping once the runtime has
-    /// nothing left to do. RunUntilDone() and CancelAndDrain() turn this on:
-    /// those callers drive their own loop and decide when to stop, so a tick
-    /// must not block on a completion that can never arrive.
-    bool drain_to_completion_{false};
     bool ring_initialized_{false};
     bool is_activated_{false};
     bool buffers_registered_{false};
@@ -618,9 +601,10 @@ private:
     /// @return false once k_max_tick_errors ticks in a row have failed.
     bool TickCounted(int& consecutive_errors, const char* who) noexcept;
 
-    /// Ticks until nothing is ready, in flight or posted. Aborts if the ticks
-    /// keep failing: returning would tear the ring down under in-flight ops.
-    void DriveToQuiescence(const char* who) noexcept;
+    /// Ticks until nothing is ready, in flight, posted, or wake-armed. Aborts
+    /// if the ticks keep failing: returning would tear the ring down under
+    /// in-flight ops.
+    void DriveToQuiescence() noexcept;
 
     /// Aborts if a fiber is still live once the runtime has quiesced: it is
     /// parked on a sync primitive that nothing can ever signal (a deadlock).

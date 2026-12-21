@@ -286,10 +286,9 @@ The reasoning behind all of this is in `docs/buffer-pool.md`.
   from inside a fiber's `GetSqe()` too. A tick that failed here used to abandon a
   shutdown drain with operations still in flight, and the ring was then torn
   down under them — a kernel use-after-free.
-- **A drain never gives up on a tick error.** `CancelAndDrain()` and
-  `RunUntilDone()` retry and only abort after `k_max_tick_errors`
-  *consecutive* failures. Returning early would leave operations in flight;
-  the ring teardown would then free the `Operation` objects the kernel still
-  points at.
+- **A drain never gives up on a tick error.** `CancelAndDrain()` retries and
+  only aborts after `k_max_tick_errors` *consecutive* failures. Returning early
+  would leave operations in flight; the ring teardown would then free the
+  `Operation` objects the kernel still points at.
 - Always run the test suite (`ctest`) against a change to the event loop;
   the shutdown/cancellation paths are where loop reordering breaks.

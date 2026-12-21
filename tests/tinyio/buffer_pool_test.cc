@@ -329,7 +329,9 @@ TEST(FixedBufferPoolRuntimeTest, RegisterBuffersValidation) {
 TEST(FixedBufferPoolRuntimeTest, RegisterBuffersAfterActivateReturnsEbusy) {
     FixedBufferPool pool(4096, 1);
     IO io{0, IoOptions{}};
-    io.RunUntilDone();
+    std::stop_source ss;
+    (void)ss.request_stop();
+    io.Run(ss.get_token());
 
     std::vector<iovec> iovs;
     pool.AppendRegions(iovs);
@@ -447,7 +449,8 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
     pool.AppendRegions(iovs);
     ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([&pool](IO& fio) noexcept {
+    std::stop_source ss;
+    (void)io.Spawn([&pool, &ss](IO& fio) noexcept {
         const auto path = std::filesystem::temp_directory_path() / "tinyio_region_test.bin";
 
         auto fd_res = fio.Open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -474,8 +477,9 @@ TEST(FixedRegionTest, RegionWriteAndReadBack) {
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(path.c_str());
+        (void)ss.request_stop();
     });
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }
 
 TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
@@ -485,7 +489,8 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
     pool.AppendRegions(iovs);
     ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([&pool](IO& fio) noexcept {
+    std::stop_source ss;
+    (void)io.Spawn([&pool, &ss](IO& fio) noexcept {
         const auto path = std::filesystem::temp_directory_path() / "tinyio_const_region_test.bin";
         auto fd_res = fio.Open(path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
@@ -511,6 +516,7 @@ TEST(FixedRegionTest, ConstFixedBufferSlicingAndWrite) {
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(path.c_str());
+        (void)ss.request_stop();
     });
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }

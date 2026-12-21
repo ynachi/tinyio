@@ -39,6 +39,7 @@
 #include <filesystem>
 #include <numeric>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <vector>
@@ -249,6 +250,7 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
     if (auto reg = io.RegisterBuffers(iovs); !reg) {
         throw std::runtime_error("register_buffers failed: " + reg.error().Message());
     }
+    std::stop_source ss;
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
         tinyio::Latch done(fio, static_cast<std::ptrdiff_t>(depth));
         for (std::size_t index = 0; index < depth; ++index) {
@@ -306,8 +308,9 @@ void run_phase(const std::vector<tinyio::UniqueFd>& files, std::vector<Worker>& 
             }
         }
         done.Wait();
+        (void)ss.request_stop();
     });
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }
 
 Measurement measure(const Config& config, const DataFile& data, std::size_t file_count,

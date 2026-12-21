@@ -6,6 +6,7 @@
 #include <cstddef>
 #include <cstdlib>
 #include <span>
+#include <stop_token>
 #include <string>
 
 #include "tinyio/tinyio.hpp"
@@ -101,5 +102,5 @@ int main(const int argc, char** argv) {
     }
 
     // accept fiber never exits: Ctrl-C to quit
-    io.RunUntilDone();
+    io.Run(std::stop_token{});
 }
