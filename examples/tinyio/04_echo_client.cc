@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cstddef>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
@@ -69,24 +70,34 @@ Result<void> RunClient(IO& io, const uint64_t thread_id, const uint64_t client_i
 
 void ThreadWorker(uint64_t thread_id) {
     IO io{static_cast<uint16_t>(thread_id), tinyio::IoOptions{}};
+    std::stop_source ss;
+    uint64_t remaining = 0;
 
     for (uint64_t c = 0; c < g_opts.clients_per_thread; ++c) {
-        std::move_only_function<void(IO&) noexcept> task = [thread_id,
-                                                            c](IO& nio) mutable noexcept -> void {
+        std::move_only_function<void(IO&) noexcept> task = [thread_id, c, &remaining,
+                                                            &ss](IO& nio) mutable noexcept -> void {
             if (auto err = RunClient(nio, thread_id, c); !err.has_value()) {
                 ++total_errors;
                 TINYIO_LOG(error, "Client {}-{} error: [{}] {}", thread_id, c,
                            err.error().Context(), err.error().Message());
+            }
+            if (--remaining == 0) {
+                (void)ss.request_stop();
             }
         };
 
         if (auto res = io.Spawn(std::move(task)); !res.has_value()) {
             ++total_errors;
             TINYIO_LOG(error, "Failed to spawn client {}-{}", thread_id, c);
+        } else {
+            ++remaining;
         }
     }
 
-    io.RunUntilDone();
+    if (remaining == 0) {
+        (void)ss.request_stop();
+    }
+    io.Run(ss.get_token());
 }
 }  // namespace
 

@@ -71,8 +71,6 @@ inline constexpr std::size_t k_wait_kind_count = static_cast<std::size_t>(WaitKi
     return "unknown";
 }
 
-struct Fiber;
-
 /// \brief Represents a single cooperative thread of execution (fiber).
 ///
 /// Fields are ordered so the hot CQE-drain and context-switch path
@@ -92,9 +90,6 @@ struct alignas(64) Fiber {
 
     /// Why the fiber is suspended.
     WaitKind wait_kind = WaitKind::none;
-
-    /// Number of in-flight I/O ops this fiber is waiting on before waking.
-    std::uint32_t pending_ops = 0;
 
     /// A unique, monotonically increasing identifier for debugging.
     FiberId id = 0;
@@ -142,7 +137,6 @@ public:
     IntrusiveQueue& operator=(IntrusiveQueue&&) = delete;
 
     [[nodiscard]] bool Empty() const noexcept { return head_ == nullptr; }
-    [[nodiscard]] std::size_t Size() const noexcept { return size_; }
 
     void PushBack(Node* node) noexcept {
         assert(node != nullptr && node->next == nullptr);
@@ -152,7 +146,6 @@ public:
             head_ = node;
         }
         tail_ = node;
-        ++size_;
     }
 
     /// The oldest waiter, or nullptr when there is none.
@@ -166,19 +159,13 @@ public:
             tail_ = nullptr;
         }
         node->next = nullptr;
-        --size_;
         return node;
     }
 
-    void Clear() noexcept {
-        while (PopFront() != nullptr) {
-        }
-    }
 
 private:
     Node* head_ = nullptr;
     Node* tail_ = nullptr;
-    std::size_t size_ = 0;
 };
 
 struct WaitNode {

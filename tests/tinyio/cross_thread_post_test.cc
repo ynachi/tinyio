@@ -17,11 +17,15 @@ TEST(CrossThreadPostTest, PostBeforeRun) {
     IO io(0, opts);
 
     bool task_ran = false;
+    std::stop_source ss;
 
-    bool posted = io.Post([&](IO&) noexcept { task_ran = true; });
+    bool posted = io.Post([&](IO&) noexcept {
+        task_ran = true;
+        (void)ss.request_stop();
+    });
 
     ASSERT_TRUE(posted);
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 
     EXPECT_TRUE(task_ran);
 }
@@ -96,15 +100,18 @@ TEST(CrossThreadPostTest, PostConcurrentCorrectness) {
     // Start producer threads
     start_signal = true;
 
+    std::stop_source ss;
+
     // Also post a task that waits for completion, so the event loop doesn't exit early
     // before the threads are done enqueuing.
     (void)io.Spawn([&](IO& rt) noexcept {
         while (counter.load(std::memory_order_relaxed) < num_threads * tasks_per_thread) {
             (void)rt.SleepForNs(std::chrono::nanoseconds(1'000'000ULL));  // 1ms
         }
+        (void)ss.request_stop();
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 
     for (auto& t : threads) {
         t.join();

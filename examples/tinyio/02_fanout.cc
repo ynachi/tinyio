@@ -10,6 +10,7 @@
 #include <chrono>
 #include <format>
 #include <iostream>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -122,11 +123,16 @@ int main(const int argc, char** argv) {
     TINYIO_LOG(info, "probing {} target(s) on port {}", targets.size(), g_port);
 
     IO io{0, tinyio::IoOptions{}};
+    std::stop_source ss;
 
-    if (auto res = io.Spawn(RunProbes); !res.has_value()) {
+    if (auto res = io.Spawn([&ss](IO& fio) noexcept {
+            RunProbes(fio);
+            (void)ss.request_stop();
+        });
+        !res.has_value()) {
         TINYIO_LOG(error, "failed to spawn: [{}] {}", res.error().Context(), res.error().Message());
         return 1;
     }
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }

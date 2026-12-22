@@ -25,6 +25,7 @@
 #include <cstdlib>
 #include <iostream>
 #include <span>
+#include <stop_token>
 #include <string>
 #include <thread>
 #include <vector>
@@ -182,14 +183,24 @@ void client_thread(const Options& opts, size_t thread_index, Clock::time_point s
         std::this_thread::yield();
     }
 
+    std::stop_source ss;
+    size_t remaining = 0;
     for (size_t c = 0; c < opts.conns_per_thread; ++c) {
         const size_t conn_index = thread_index * opts.conns_per_thread + c;
-        (void)io.Spawn([&opts, conn_index, deadline](tinyio::IO& nio) noexcept {
-            client_conn(nio, opts, conn_index, deadline);
-        });
+        if (io.Spawn([&opts, conn_index, deadline, &remaining, &ss](tinyio::IO& nio) noexcept {
+                client_conn(nio, opts, conn_index, deadline);
+                if (--remaining == 0) {
+                    (void)ss.request_stop();
+                }
+            })) {
+            ++remaining;
+        }
     }
 
-    io.RunUntilDone();
+    if (remaining == 0) {
+        (void)ss.request_stop();
+    }
+    io.Run(ss.get_token());
 }
 }  // namespace
 

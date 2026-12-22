@@ -3,6 +3,7 @@
 #include <chrono>
 #include <csignal>
 #include <memory>
+#include <stop_token>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,17 @@ class FiberSyncTest : public ::testing::Test {
 protected:
     IoOptions opts_;
     IO io_{0, opts_};
+
+    template <class Fn>
+    void RunFiber(Fn&& fn) {
+        std::stop_source ss;
+        auto res = io_.Spawn([f = std::forward<Fn>(fn), &ss](IO& rt) mutable noexcept {
+            f(rt);
+            (void)ss.request_stop();
+        });
+        ASSERT_TRUE(res.has_value());
+        io_.Run(ss.get_token());
+    }
 };
 
 // ── FiberLatch ──────────────────────────────────────────────────────────────
@@ -25,7 +37,7 @@ protected:
 TEST_F(FiberSyncTest, LatchBasic) {
     int count = 0;
 
-    (void)io_.Spawn([&count](IO& rt) noexcept {
+    RunFiber([&count](IO& rt) noexcept {
         Latch latch(rt, 3);
 
         for (int i = 0; i < 3; ++i) {
@@ -38,8 +50,6 @@ TEST_F(FiberSyncTest, LatchBasic) {
         latch.Wait();
         EXPECT_EQ(count, 3);
     });
-
-    io_.RunUntilDone();
     EXPECT_EQ(count, 3);
 }
 
@@ -47,13 +57,11 @@ TEST_F(FiberSyncTest, LatchBasic) {
 TEST_F(FiberSyncTest, LatchWaitReturnsImmediatelyWhenCountIsZero) {
     bool reached_after_wait = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Latch latch(rt, 0);
         latch.Wait();
         reached_after_wait = true;
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(reached_after_wait);
 }
 
@@ -61,7 +69,7 @@ TEST_F(FiberSyncTest, LatchWaitReturnsImmediatelyWhenCountIsZero) {
 TEST_F(FiberSyncTest, LatchCountDownByN) {
     bool reached = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Latch latch(rt, 3);
 
         (void)rt.Spawn([&](IO&) noexcept { latch.CountDown(3); });
@@ -69,8 +77,6 @@ TEST_F(FiberSyncTest, LatchCountDownByN) {
         latch.Wait();
         reached = true;
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(reached);
 }
 
@@ -78,7 +84,7 @@ TEST_F(FiberSyncTest, LatchCountDownByN) {
 TEST_F(FiberSyncTest, LatchMultipleWaiters) {
     int waiters_done = 0;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Latch gate(rt, 1);
         Latch done(rt, 3);
 
@@ -100,8 +106,6 @@ TEST_F(FiberSyncTest, LatchMultipleWaiters) {
         done.Wait();
         EXPECT_EQ(waiters_done, 3);
     });
-
-    io_.RunUntilDone();
     EXPECT_EQ(waiters_done, 3);
 }
 
@@ -112,7 +116,7 @@ TEST_F(FiberSyncTest, SemaphoreBasic) {
     int active = 0;
     int max_active = 0;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Semaphore sem(rt, 2);
         Latch done(rt, 5);
 
@@ -136,20 +140,16 @@ TEST_F(FiberSyncTest, SemaphoreBasic) {
         done.Wait();
         EXPECT_LE(max_active, 2);
     });
-
-    io_.RunUntilDone();
 }
 
 // try_acquire succeeds (and decrements count) when slots are available.
 TEST_F(FiberSyncTest, SemaphoreTryAcquireSucceedsWhenAvailable) {
     bool acquired = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Semaphore sem(rt, 1);
         acquired = sem.TryAcquire();
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(acquired);
 }
 
@@ -157,13 +157,11 @@ TEST_F(FiberSyncTest, SemaphoreTryAcquireSucceedsWhenAvailable) {
 TEST_F(FiberSyncTest, SemaphoreTryAcquireFailsWhenExhausted) {
     bool second = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Semaphore sem(rt, 1);
         EXPECT_TRUE(sem.TryAcquire());  // drains the slot
         second = sem.TryAcquire();      // nothing left
     });
-
-    io_.RunUntilDone();
     EXPECT_FALSE(second);
 }
 
@@ -171,7 +169,7 @@ TEST_F(FiberSyncTest, SemaphoreTryAcquireFailsWhenExhausted) {
 TEST_F(FiberSyncTest, SemaphoreWaitersWokenFifo) {
     std::vector<int> order;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Semaphore sem(rt, 0);  // start exhausted so every acquire blocks
         Latch done(rt, 3);
 
@@ -193,8 +191,6 @@ TEST_F(FiberSyncTest, SemaphoreWaitersWokenFifo) {
         sem.Release();
         done.Wait();
     });
-
-    io_.RunUntilDone();
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
 }
 
@@ -204,7 +200,7 @@ TEST_F(FiberSyncTest, SemaphoreWaitersWokenFifo) {
 TEST_F(FiberSyncTest, MutexBasic) {
     int shared = 0;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Mutex m(rt);
         Latch done(rt, 5);
 
@@ -221,23 +217,19 @@ TEST_F(FiberSyncTest, MutexBasic) {
         done.Wait();
         EXPECT_EQ(shared, 5);
     });
-
-    io_.RunUntilDone();
 }
 
 // try_lock succeeds and sets the held flag when the mutex is free.
 TEST_F(FiberSyncTest, MutexTryLockSucceedsWhenFree) {
     bool locked = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Mutex m(rt);
         locked = m.TryLock();
         if (locked) {
             m.Unlock();
         }
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(locked);
 }
 
@@ -245,14 +237,12 @@ TEST_F(FiberSyncTest, MutexTryLockSucceedsWhenFree) {
 TEST_F(FiberSyncTest, MutexTryLockFailsWhenHeld) {
     bool second = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Mutex m(rt);
         EXPECT_TRUE(m.TryLock());
         second = m.TryLock();  // already held
         m.Unlock();
     });
-
-    io_.RunUntilDone();
     EXPECT_FALSE(second);
 }
 
@@ -260,7 +250,7 @@ TEST_F(FiberSyncTest, MutexTryLockFailsWhenHeld) {
 TEST_F(FiberSyncTest, MutexScopedLockReleasesOnDestruct) {
     bool relocked = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Mutex m(rt);
         {
             auto g = m.ScopedLock();
@@ -271,8 +261,6 @@ TEST_F(FiberSyncTest, MutexScopedLockReleasesOnDestruct) {
             m.Unlock();
         }
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(relocked);
 }
 
@@ -280,7 +268,7 @@ TEST_F(FiberSyncTest, MutexScopedLockReleasesOnDestruct) {
 TEST_F(FiberSyncTest, MutexWaitersWokenFifo) {
     std::vector<int> order;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Mutex m(rt);
         Latch done(rt, 3);
 
@@ -303,8 +291,6 @@ TEST_F(FiberSyncTest, MutexWaitersWokenFifo) {
         m.Unlock();  // transfers ownership to fiber 1
         done.Wait();
     });
-
-    io_.RunUntilDone();
     EXPECT_EQ(order, (std::vector<int>{1, 2, 3}));
 }
 
@@ -314,14 +300,12 @@ TEST_F(FiberSyncTest, MutexWaitersWokenFifo) {
 TEST_F(FiberSyncTest, BatonWaitReturnsImmediatelyWhenPosted) {
     bool reached = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Baton b(rt);
         b.Post();
         b.Wait();
         reached = true;
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(reached);
 }
 
@@ -329,7 +313,7 @@ TEST_F(FiberSyncTest, BatonWaitReturnsImmediatelyWhenPosted) {
 TEST_F(FiberSyncTest, BatonPostIsIdempotent) {
     bool reached = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Baton b(rt);
         b.Post();
         b.Post();  // Posting twice must not break anything.
@@ -337,8 +321,6 @@ TEST_F(FiberSyncTest, BatonPostIsIdempotent) {
         b.Wait();  // Repeated waits on Posted are allowed.
         reached = true;
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(reached);
 }
 
@@ -347,14 +329,12 @@ TEST_F(FiberSyncTest, BatonTryWaitTracksPostedState) {
     bool before = true;
     bool after = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Baton b(rt);
         before = b.TryWait();
         b.Post();
         after = b.TryWait();
     });
-
-    io_.RunUntilDone();
     EXPECT_FALSE(before);
     EXPECT_TRUE(after);
 }
@@ -365,7 +345,7 @@ TEST_F(FiberSyncTest, BatonTryWaitTracksPostedState) {
 TEST_F(FiberSyncTest, BatonPostQueuesWaiterUntilPosterYields) {
     bool waited = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Baton b(rt);
 
         (void)rt.Spawn([&](IO&) noexcept {
@@ -380,8 +360,6 @@ TEST_F(FiberSyncTest, BatonPostQueuesWaiterUntilPosterYields) {
         (void)rt.Yield();  // only now does the waiter run
         EXPECT_TRUE(waited);
     });
-
-    io_.RunUntilDone();
     EXPECT_TRUE(waited);
 }
 
@@ -396,7 +374,7 @@ TEST_F(FiberSyncTest, BatonRecheckPatternDropsNoWakeups) {
     int flushes = 0;
     bool shutting_down = false;
 
-    (void)io_.Spawn([&](IO& rt) noexcept {
+    RunFiber([&](IO& rt) noexcept {
         Baton* flusher_wake = nullptr;
         Latch writer_done(rt, 1);
         Latch flusher_done(rt, 1);
@@ -450,8 +428,6 @@ TEST_F(FiberSyncTest, BatonRecheckPatternDropsNoWakeups) {
         EXPECT_EQ(flushes, 3);
         EXPECT_GE(sleeps, 2);  // first sleep + at least the shutdown sleep
     });
-
-    io_.RunUntilDone();
     EXPECT_EQ(flushes, 3);
 }
 

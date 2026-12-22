@@ -105,14 +105,16 @@ int main() {
         return 1;
     }
 
-    (void)io.Spawn([&pool](IO& fio) noexcept {
+    std::stop_source ss;
+    (void)io.Spawn([&pool, &ss](IO& fio) noexcept {
         if (auto res = hello_fiber(fio, pool); !res) {
             TINYIO_LOG(error, "hello failed: [{}] {}", res.error().Context(),
                        res.error().Message());
         }
+        (void)ss.request_stop();
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }
 ```
 
@@ -215,14 +217,11 @@ The full example is in `examples/tinyio/03_http_services.cc`.
 // Construction — takes a worker id and options.
 IO io(0, IoOptions{});
 
-// Register fixed-buffer regions once at startup (before Run / RunUntilDone).
+// Register fixed-buffer regions once at startup (before Run).
 Result<void> io.RegisterBuffers(std::span<const iovec> regions);
 
 // Spawn a fiber on the owner thread (callable is placed at the top of the fiber stack).
 Result<FiberId> io.Spawn([](IO& io) noexcept { ... });
-
-// Run until all fibers and posted tasks finish.
-void io.RunUntilDone();
 
 // Run until the stop token is fired, then cancel in-flight ops and drain (terminal).
 void io.Run(const std::stop_token& st);

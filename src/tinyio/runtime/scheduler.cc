@@ -39,7 +39,7 @@ void IO::RemoveFromAllFibers(detail::fiber::Fiber* fiber) noexcept {
 void IO::DestroyFiber(detail::fiber::Fiber* fiber) noexcept {
     // A fiber finishes while it runs: it is out of the ready queue, and its
     // last operation completed.
-    assert(fiber->state == detail::fiber::FiberState::done && fiber->pending_ops == 0);
+    assert(fiber->state == detail::fiber::FiberState::done);
     fiber->DestroyTask();
 
     detail::ToolsDestroyFiber(fiber->tools);

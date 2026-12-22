@@ -179,9 +179,9 @@ so spawning allocates nothing either once a stack is recycled from
 
 ## 4. The event loop: one tick (`runtime/event_loop.cc`)
 
-The scheduler is `IO::Tick`, called in a loop by `Run` (or by
-`DriveToQuiescence` for `RunUntilDone` and shutdown). One tick has three
-phases, always in this order: **resume, then submit/wait, then reap.**
+The scheduler is `IO::Tick`, called in a loop by `Run` (and by
+`DriveToQuiescence` during shutdown). One tick has three phases, always in this
+order: **resume, then submit/wait, then reap.**
 
 ### Phase 1: resume
 
@@ -202,10 +202,10 @@ A fiber that finished during phase 1 (`state == done`) is handed to
 
 ### Quiesce check
 
-If the loop is draining (`drain_to_completion_`) and nothing is ready, in
-flight or posted, `Tick` returns instead of sleeping: a sleep now would wait
-for a completion that can never arrive (invariant 9). In normal `Run`, this
-check is off.
+If the loop is shutting down (`stopping_`) and nothing is ready, in flight,
+posted, or wake-armed, `Tick` returns instead of sleeping: a sleep now would
+wait for a completion that can never arrive (invariant 9). In normal `Run`,
+this check is off.
 
 ### Phase 2: submit, and maybe wait
 

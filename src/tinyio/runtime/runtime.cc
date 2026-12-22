@@ -37,7 +37,9 @@ const IoOptions& ValidateIoOptions(const IoOptions& opts) {
 }  // namespace
 
 IO::IO(const uint32_t id, const IoOptions& opts)
-    : post_queue_(ValidateIoOptions(opts).post_queue_capacity),
+    : defer_taskrun_(
+          (ValidateIoOptions(opts).additional_uring_flags & IORING_SETUP_DEFER_TASKRUN) != 0),
+      post_queue_(opts.post_queue_capacity),
       id_(id),
       opts_(opts),
       stack_arena_(opts.stack_size, opts.guard_size, sizeof(detail::fiber::Fiber)) {
@@ -214,7 +216,7 @@ void IO::CancelAndDrain() noexcept {
     // in the ring, whatever its user_data: at this point every request in the
     // ring belongs to the runtime, and every one of them has to die — including
     // the internal eventfd wake-read into &this->wake_value_ (which
-    // DrainCompletions() will not re-arm once stopping_ is set).
+    // SubmitOrWait() will not re-arm once stopping_ is set).
     //
     // Sync-parked fibers are never woken by the runtime. They might be waiting
     // for the IO fibers to finish (e.g., Latch::Wait, Baton::Wait), and
@@ -242,27 +244,25 @@ void IO::CancelAndDrain() noexcept {
 
     // The cancelled IO fibers wake with ECANCELED and unwind, which lets them
     // wake their sync-parked dependents naturally.
-    DriveToQuiescence("cancel_and_drain");
+    DriveToQuiescence();
     AbortIfParkedFibers();
 }
 
-void IO::DriveToQuiescence(const char* who) noexcept {
-    // This loop decides when to stop, so a tick must not sleep once the
-    // runtime is quiesced: it would wait for a completion that can never come.
-    drain_to_completion_ = true;
+void IO::DriveToQuiescence() noexcept {
+    // Only called during shutdown (stopping_ == true), so Tick() returns
+    // instead of sleeping once IsQuiesced() holds.
     int consecutive_errors = 0;
     while (!IsQuiesced()) {
         // Giving up must not return: operations would still be in flight when
         // the ring is torn down, and the kernel would then reference stack buffers,
         // Op slots, or wake_value_ about to be freed.
-        if (!TickCounted(consecutive_errors, who)) {
+        if (!TickCounted(consecutive_errors, "cancel_and_drain")) {
             TINYIO_FATAL(
-                "IO #{} {}: {} operation(s) still in flight (wake_armed={}) after {} failed "
-                "ticks; tearing the ring down now would be a kernel use-after-free",
-                id_, who, inflight_ops_, wake_armed_, consecutive_errors);
+                "IO #{} cancel_and_drain: {} operation(s) still in flight (wake_armed={}) after "
+                "{} failed ticks; tearing the ring down now would be a kernel use-after-free",
+                id_, inflight_ops_, wake_armed_, consecutive_errors);
         }
     }
-    drain_to_completion_ = false;
 }
 
 void IO::AbortIfParkedFibers() const noexcept {
@@ -330,15 +330,7 @@ Result<void> IO::Activate() noexcept {
         return Error::FailErrno(-ret, "io_uring_register");
     }
 
-    // The eventfd read that lets Wake() interrupt a sleeping loop.
-    if (auto res = ArmWakeRead(); !res) {
-        TINYIO_LOG(warn, "failed to arm eventfd read: [{}] {}", res.error().Context(),
-                   res.error().Message());
-    } else {
-        (void)SubmitSqes(false);
-    }
     is_activated_ = true;
-
     return {};
 }
 
@@ -386,19 +378,6 @@ void IO::Run(const std::stop_token& st) noexcept {
     stopping_.store(true, std::memory_order_release);
     TINYIO_LOG(info, "Worker {} quiescing...", id_);
     CancelAndDrain();
-}
-
-void IO::RunUntilDone() noexcept {
-    if (auto res = Activate(); !res) {
-        TINYIO_FATAL("failed to activate io_uring: [{}] {}", res.error().Context(),
-                     res.error().Message());
-    }
-
-    // Run until quiesced: nothing ready, nothing in flight, nothing posted.
-    // inflight_ops_ counts in-flight I/O ops only (the wake_fd_ read and
-    // fire-and-forget cancel SQEs are not counted).
-    DriveToQuiescence("run_until_done");
-    AbortIfParkedFibers();
 }
 
 }  // namespace tinyio

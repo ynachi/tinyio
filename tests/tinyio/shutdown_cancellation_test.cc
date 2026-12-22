@@ -172,22 +172,6 @@ TEST(ShutdownCancellationTest, SyscallReturnsEcanceled) {
     EXPECT_EQ(sleep_err.Value(), ECANCELED);
 }
 
-// 6. double_run
-TEST(ShutdownCancellationTest, DoubleRun) {
-    IoOptions opts;
-    IO io(0, opts);
-
-    bool pass1 = false;
-    (void)io.Spawn([&](IO&) noexcept { pass1 = true; });
-    io.RunUntilDone();
-    EXPECT_TRUE(pass1);
-
-    bool pass2 = false;
-    (void)io.Spawn([&](IO&) noexcept { pass2 = true; });
-    io.RunUntilDone();
-    EXPECT_TRUE(pass2);
-}
-
 // Shutdown must not hang. Kills the process if it is still alive after 5s,
 // so a regression fails fast instead of waiting for the ctest timeout.
 constexpr int k_hung_exit_code = 99;
@@ -239,19 +223,6 @@ TEST(AbandonedParkTest, StopAbortsInsteadOfHanging) {
                 (void)rt.SleepForNs(std::chrono::nanoseconds(10'000'000'000ULL));  // 10s
             });
             RunAndStopAfter50ms(io);
-        },
-        ::testing::KilledBySignal(SIGABRT), "quiesced with");
-}
-
-TEST(AbandonedParkTest, RunUntilDoneAbortsInsteadOfHanging) {
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        {
-            IO io(0, IoOptions{});
-            Latch never(io, 1);
-            (void)io.Spawn([&](IO&) noexcept { never.Wait(); });
-            ShutdownWatchdog watchdog;
-            io.RunUntilDone();
         },
         ::testing::KilledBySignal(SIGABRT), "quiesced with");
 }
@@ -363,16 +334,18 @@ TEST(ShutdownCancellationTest, SecondRunFromNonOwnerThreadAborts) {
     EXPECT_EXIT(
         {
             IO io(0, IoOptions{});
-            io.RunUntilDone();
-            std::thread t([&] { io.RunUntilDone(); });
+            std::stop_source ss;
+            (void)ss.request_stop();
+            io.Run(ss.get_token());
+            std::thread t([&] { io.Run(ss.get_token()); });
             t.join();
         },
         ::testing::KilledBySignal(SIGABRT), "non-owner thread");
 }
 
 TEST(ShutdownCancellationTest, RunDrainsWakeReadWhenIdleAndWithInflightOps) {
-    // 1. Pre-stopped token with inflight_ops_ == 0: Activate() arms wake_fd_,
-    //    and Run()'s CancelAndDrain() must cancel and drain it before returning.
+    // 1. Pre-stopped token with inflight_ops_ == 0: Run() never sleeps, so
+    //    wake_fd_ is never armed and stays unarmed on return.
     {
         IO io(0, IoOptions{});
         std::stop_source ss;
@@ -382,9 +355,8 @@ TEST(ShutdownCancellationTest, RunDrainsWakeReadWhenIdleAndWithInflightOps) {
         EXPECT_FALSE(detail::SchedulerAccess::WakeArmed(io));
     }
 
-    // 2. Idle loop woken from SubmitOrWait() by request_stop() (which re-arms
-    //    wake_fd_ on the waking tick before seeing stop_requested()): final
-    //    CancelAndDrain() must drain that re-armed wake_fd_ read too.
+    // 2. Idle loop woken from SubmitOrWait() by request_stop(): the wake CQE
+    //    is reaped and not re-armed before Run() returns.
     {
         IO io(0, IoOptions{});
         RunAndStopAfter50ms(io);
@@ -401,53 +373,4 @@ TEST(ShutdownCancellationTest, RunDrainsWakeReadWhenIdleAndWithInflightOps) {
         RunAndStopAfter50ms(io);
         EXPECT_FALSE(detail::SchedulerAccess::WakeArmed(io));
     }
-}
-
-namespace {
-std::atomic<int> g_teardown_warns{0};
-
-void CountWarnHandler(const LogLevel level, const char*, int, std::string_view) noexcept {
-    if (level >= LogLevel::warn) {
-        g_teardown_warns.fetch_add(1, std::memory_order_relaxed);
-    }
-}
-}  // namespace
-
-TEST(ShutdownCancellationTest, RunUntilDoneDestructorDrainsWakeReadQuietly) {
-    g_teardown_warns.store(0, std::memory_order_relaxed);
-    SetLogHandler(CountWarnHandler);
-    struct Guard {
-        ~Guard() { SetLogHandler(nullptr); }
-    } const reset_guard;
-
-    {
-        ShutdownWatchdog watchdog;
-        IO io(0, IoOptions{});
-        bool ran = false;
-        (void)io.Spawn([&](IO& rt) noexcept {
-            (void)rt.SleepForNs(std::chrono::milliseconds(5));
-            ran = true;
-        });
-        io.RunUntilDone();
-        EXPECT_TRUE(ran);
-        // wake_fd_ stays armed between RunUntilDone() calls for reuse, and
-        // ~IO() must drain it silently (no warn log) even if a Post() queued
-        // an unread task/wakeup beforehand.
-        EXPECT_TRUE(detail::SchedulerAccess::WakeArmed(io));
-        EXPECT_TRUE(io.Post([](IO&) noexcept {}));
-    }
-
-    EXPECT_EQ(g_teardown_warns.load(std::memory_order_relaxed), 0);
-}
-
-TEST(ShutdownCancellationTest, DestructorAfterRunUntilDoneOnForeignThreadAborts) {
-    GTEST_FLAG_SET(death_test_style, "threadsafe");
-    EXPECT_EXIT(
-        {
-            auto io = std::make_unique<IO>(0, IoOptions{});
-            io->RunUntilDone();
-            std::thread t([io_ptr = io.release()]() { delete io_ptr; });
-            t.join();
-        },
-        ::testing::KilledBySignal(SIGABRT), "non-owner thread");
 }

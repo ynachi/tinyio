@@ -43,7 +43,8 @@ TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
     pool.AppendRegions(iovs);
     ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([&pool](IO& fio) noexcept {
+    std::stop_source ss;
+    (void)io.Spawn([&pool, &ss](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_file.txt";
 
         auto fd_res = fio.Open(file_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
@@ -87,14 +88,16 @@ TEST(IOCorrectnessTest, FileWriteReadRoundtrip) {
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path.c_str());
+        (void)ss.request_stop();
     });
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }
 
 TEST(IOCorrectnessTest, SleepForAccuracy) {
     IoOptions opts;
     IO io{0, opts};
-    (void)io.Spawn([](IO& fio) noexcept {
+    std::stop_source ss;
+    (void)io.Spawn([&ss](IO& fio) noexcept {
         auto start = std::chrono::steady_clock::now();
         auto res = fio.SleepForNs(50ms);
         ASSERT_TRUE(res.has_value());
@@ -102,8 +105,9 @@ TEST(IOCorrectnessTest, SleepForAccuracy) {
         auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(end - start);
         EXPECT_GE(elapsed.count(), 40);
         EXPECT_LE(elapsed.count(), 200);
+        (void)ss.request_stop();
     });
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }
 
 // Invalid offsets and zero-sized regions are rejected with EINVAL.
@@ -114,7 +118,8 @@ TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
     pool.AppendRegions(iovs);
     ASSERT_TRUE(io.RegisterBuffers(iovs).has_value());
 
-    (void)io.Spawn([&pool](IO& fio) noexcept {
+    std::stop_source ss;
+    (void)io.Spawn([&pool, &ss](IO& fio) noexcept {
         auto file_path = std::filesystem::temp_directory_path() / "tinyio_test_fixed_range.txt";
         auto fd_res = fio.Open(file_path.c_str(), O_CREAT | O_RDWR | O_TRUNC, 0644);
         ASSERT_TRUE(fd_res.has_value());
@@ -157,8 +162,9 @@ TEST(IOCorrectnessTest, FixedBufferRangeOutsideTheSlotIsRejected) {
 
         (void)fio.Close(std::move(fd));
         (void)fio.Remove(file_path.c_str());
+        (void)ss.request_stop();
     });
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 }
 
 TEST(IOCorrectnessTest, TryMacroPreservesLvalueResult) {
@@ -326,8 +332,12 @@ TEST(IOCorrectnessTest, PinToCpuOutOfRangeDoesNotCrash) {
     opts.worker_cpu_affinity = {CPU_SETSIZE + 5};
     IO io{0, opts};
     bool ran = false;
-    (void)io.Spawn([&](IO&) noexcept { ran = true; });
-    io.RunUntilDone();
+    std::stop_source ss;
+    (void)io.Spawn([&](IO&) noexcept {
+        ran = true;
+        (void)ss.request_stop();
+    });
+    io.Run(ss.get_token());
     EXPECT_TRUE(ran);
 }
 
@@ -398,6 +408,8 @@ TEST(IOCorrectnessTest, RecvSendRoundtripAndEpipe) {
     Result<uint32_t> epipe_res = 0u;
     Result<uint32_t> epipe_flags_res = 0u;
     std::string received(128 * 1024, '\0');
+    std::stop_source ss;
+    int remaining = 2;
 
     (void)io.Spawn([&](IO& fio) noexcept {
         std::string payload(128 * 1024, 'x');
@@ -406,6 +418,9 @@ TEST(IOCorrectnessTest, RecvSendRoundtripAndEpipe) {
         }
         send_res = fio.SendAll(a, std::as_bytes(std::span{payload}));
         (void)fio.Close(std::move(a));
+        if (--remaining == 0) {
+            (void)ss.request_stop();
+        }
     });
 
     (void)io.Spawn([&](IO& fio) noexcept {
@@ -413,9 +428,12 @@ TEST(IOCorrectnessTest, RecvSendRoundtripAndEpipe) {
         // Peer closed after payload, so the next Recv must return 0 (EOF).
         std::array<std::byte, 4> tmp{};
         eof_res = fio.Recv(b, tmp);
+        if (--remaining == 0) {
+            (void)ss.request_stop();
+        }
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
     ASSERT_TRUE(send_res.has_value());
     ASSERT_TRUE(recv_res.has_value());
     EXPECT_EQ(received.front(), 'A');
@@ -432,12 +450,15 @@ TEST(IOCorrectnessTest, RecvSendRoundtripAndEpipe) {
     UniqueFd closed_reader{sv2[1]};
     closed_reader.Reset();
 
-    (void)io.Spawn([&](IO& fio) noexcept {
+    IO io2{0, IoOptions{}};
+    std::stop_source ss2;
+    (void)io2.Spawn([&](IO& fio) noexcept {
         const std::array<std::byte, 4> msg{std::byte{1}, std::byte{2}, std::byte{3}, std::byte{4}};
         epipe_res = fio.Send(writer, msg);
         epipe_flags_res = fio.Send(writer, msg, MSG_DONTWAIT);
+        (void)ss2.request_stop();
     });
-    io.RunUntilDone();
+    io2.Run(ss2.get_token());
     ASSERT_FALSE(epipe_res.has_value());
     EXPECT_EQ(epipe_res.error().Value(), EPIPE);
     ASSERT_FALSE(epipe_flags_res.has_value());
@@ -457,6 +478,7 @@ TEST(IOCorrectnessTest, SocketRecvSendValidation) {
     Result<uint32_t> neg_flag_recv = 0u;
     Result<uint32_t> neg_flag_send = 0u;
     std::array<std::byte, 1> got{};
+    std::stop_source ss;
 
     (void)io.Spawn([&](IO& fio) noexcept {
         neg_flag_recv = fio.Recv(rfd, {}, -1);
@@ -467,9 +489,10 @@ TEST(IOCorrectnessTest, SocketRecvSendValidation) {
         ASSERT_TRUE(fio.Send(wfd, marker).has_value());
         empty_recv = fio.Recv(rfd, {});
         one_recv = fio.Recv(rfd, got);
+        (void)ss.request_stop();
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
     ASSERT_TRUE(empty_send.has_value());
     EXPECT_EQ(*empty_send, 0u);
     ASSERT_TRUE(empty_recv.has_value());
@@ -502,6 +525,7 @@ TEST(IOCorrectnessTest, MetadataOpsNullPathAndRenameNoReplace) {
     Result<struct statx> stat_a_after;
     Result<void> remove_res;
 
+    std::stop_source ss;
     (void)io.Spawn([&](IO& fio) noexcept {
         null_open = fio.Open(nullptr, O_RDONLY);
         null_statx = fio.Statx(nullptr, STATX_SIZE);
@@ -522,9 +546,10 @@ TEST(IOCorrectnessTest, MetadataOpsNullPathAndRenameNoReplace) {
         rename_res = fio.Rename(path_a.c_str(), path_b.c_str());
         stat_a_after = fio.Statx(path_a.c_str(), STATX_SIZE);
         remove_res = fio.Remove(path_b.c_str());
+        (void)ss.request_stop();
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
     ASSERT_FALSE(null_open.has_value());
     EXPECT_EQ(null_open.error().Value(), EINVAL);
     ASSERT_FALSE(null_statx.has_value());
@@ -576,6 +601,7 @@ TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
         size_t completed = 0;
         Result<uint32_t> third_while_full = 0u;
         Result<uint32_t> third_after_release = 0u;
+        std::stop_source ss;
 
         for (size_t i = 0; i < 2; ++i) {
             (void)io.Spawn([&, i](IO& fio) noexcept {
@@ -600,9 +626,10 @@ TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
 
             ASSERT_EQ(::send(wfds[2].Get(), &wake, 1, 0), 1);
             third_after_release = fio.Recv(rfds[2], b);
+            (void)ss.request_stop();
         });
 
-        io.RunUntilDone();
+        io.Run(ss.get_token());
         EXPECT_EQ(completed, 2u);
         ASSERT_FALSE(third_while_full.has_value());
         EXPECT_EQ(third_while_full.error().Value(), EBUSY);
@@ -631,12 +658,15 @@ TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
 
         size_t entering_recv = 0;
         size_t succeeded = 0;
+        std::stop_source ss;
         for (size_t i = 0; i < k_ops; ++i) {
             (void)io.Spawn([&, i](IO& fio) noexcept {
                 ++entering_recv;
                 std::array<std::byte, 1> b{};
                 if (auto r = fio.Recv(rfds[i], b); r && *r == 1u) {
-                    ++succeeded;
+                    if (++succeeded == k_ops) {
+                        (void)ss.request_stop();
+                    }
                 }
             });
         }
@@ -651,7 +681,7 @@ TEST(IOCorrectnessTest, MaxInflightOpsEnforcesCapAndDecouplesFromSqEntries) {
             }
         });
 
-        io.RunUntilDone();
+        io.Run(ss.get_token());
         EXPECT_EQ(succeeded, k_ops);
     }
 }
@@ -701,6 +731,8 @@ TEST(IOCorrectnessTest, SingleBufferSendAllAndRecvExactEdgeCases) {
     Result<void> exact_ok;
     Result<void> premature_eof;
     std::array<std::byte, 6> assembled{};
+    std::stop_source ss;
+    int remaining = 2;
 
     (void)io.Spawn([&](IO& fio) noexcept {
         std::array<std::byte, 4> scratch{};
@@ -713,6 +745,9 @@ TEST(IOCorrectnessTest, SingleBufferSendAllAndRecvExactEdgeCases) {
 
         std::array<std::byte, 8> tail{};
         premature_eof = fio.RecvExact(rfd, tail);
+        if (--remaining == 0) {
+            (void)ss.request_stop();
+        }
     });
 
     (void)io.Spawn([&](IO& fio) noexcept {
@@ -730,9 +765,12 @@ TEST(IOCorrectnessTest, SingleBufferSendAllAndRecvExactEdgeCases) {
         (void)fio.SendAll(wfd, c2);
         (void)fio.SendAll(wfd, partial);
         (void)fio.Close(std::move(wfd));
+        if (--remaining == 0) {
+            (void)ss.request_stop();
+        }
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 
     EXPECT_TRUE(empty_recv.has_value());
     EXPECT_TRUE(empty_send.has_value());

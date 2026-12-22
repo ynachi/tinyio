@@ -11,6 +11,7 @@
 #include <iostream>
 #include <optional>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -119,13 +120,15 @@ BenchResult bench_tinyio_fiber(const Options& opts) {
     const tinyio::FixedBuffer& block = *buf;
 
     std::optional<tinyio::Result<void>> result;
+    std::stop_source ss;
 
     const auto start = Clock::now();
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
         result = tinyio_fiber_write_all(fio, fd, block, opts.bytes);
+        (void)ss.request_stop();
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
     const auto end = Clock::now();
 
     if (!result.value()) {
@@ -175,6 +178,7 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
     std::memset(buf->Span().data(), 0x42, buf->Span().size());
     const tinyio::FixedBuffer& block = *buf;
 
+    std::stop_source ss;
     const auto start = Clock::now();
 
     (void)io.Spawn([&](tinyio::IO& fio) noexcept {
@@ -207,9 +211,10 @@ BenchResult bench_tinyio_concurrent(const Options& opts, std::size_t n_fibers) {
         }
 
         done.Wait();
+        (void)ss.request_stop();
     });
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
     const auto end = Clock::now();
 
     const double seconds = std::chrono::duration<double>(end - start).count();

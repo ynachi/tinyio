@@ -6,6 +6,7 @@
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <stop_token>
 #include <string>
 #include <vector>
 
@@ -45,32 +46,51 @@ protected:
 
 TEST_F(FiberTest, SpawnAndComplete) {
     bool done = false;
+    std::stop_source ss;
 
-    const auto res = io_.Spawn([&done](IO&) noexcept { done = true; });
+    const auto res = io_.Spawn([&done, &ss](IO&) noexcept {
+        done = true;
+        (void)ss.request_stop();
+    });
 
     ASSERT_TRUE(res.has_value()) << "spawning one fiber failed";
-    io_.RunUntilDone();
+    io_.Run(ss.get_token());
 
     EXPECT_TRUE(done);
 }
 
 TEST_F(FiberTest, SpawnManySequential) {
     int count = 0;
+    std::stop_source ss;
 
-    for (int i = 0; i < 1000; ++i) {
-        auto res = io_.Spawn([&count](IO&) noexcept { count++; });
-        ASSERT_TRUE(res.has_value());
-        io_.RunUntilDone();
-    }
+    const auto res = io_.Spawn([&count, &ss](IO& rt) noexcept {
+        for (int i = 0; i < 1000; ++i) {
+            Latch done(rt, 1);
+            auto child = rt.Spawn([&count, &done](IO&) noexcept {
+                count++;
+                done.CountDown();
+            });
+            EXPECT_TRUE(child.has_value());
+            if (!child) {
+                done.CountDown();
+            }
+            done.Wait();
+        }
+        (void)ss.request_stop();
+    });
+    ASSERT_TRUE(res.has_value());
+    io_.Run(ss.get_token());
 
     EXPECT_EQ(count, 1000);
 }
 
 TEST_F(FiberTest, YieldRoundRobin) {
     std::vector<int> exec_order;
+    std::stop_source ss;
+    int remaining = 3;
 
     for (int i = 1; i <= 3; ++i) {
-        auto res = io_.Spawn([i, &exec_order](IO& rt) noexcept {
+        auto res = io_.Spawn([i, &exec_order, &remaining, &ss](IO& rt) noexcept {
             for (int j = 0; j < 3; ++j) {
                 exec_order.push_back(i);
                 auto yres = rt.Yield();
@@ -78,11 +98,14 @@ TEST_F(FiberTest, YieldRoundRobin) {
                     break;
                 }
             }
+            if (--remaining == 0) {
+                (void)ss.request_stop();
+            }
         });
         ASSERT_TRUE(res.has_value());
     }
 
-    io_.RunUntilDone();
+    io_.Run(ss.get_token());
 
     const std::vector expected = {1, 2, 3, 1, 2, 3, 1, 2, 3};
     EXPECT_EQ(exec_order, expected);
@@ -91,15 +114,19 @@ TEST_F(FiberTest, YieldRoundRobin) {
 TEST_F(FiberTest, NestedSpawn) {
     bool outer_done = false;
     bool inner_done = false;
+    std::stop_source ss;
 
-    const auto res = io_.Spawn([&outer_done, &inner_done](IO& rt) noexcept {
-        const auto inner_res = rt.Spawn([&inner_done](IO&) noexcept { inner_done = true; });
+    const auto res = io_.Spawn([&outer_done, &inner_done, &ss](IO& rt) noexcept {
+        const auto inner_res = rt.Spawn([&inner_done, &ss](IO&) noexcept {
+            inner_done = true;
+            (void)ss.request_stop();
+        });
         EXPECT_TRUE(inner_res.has_value());
         outer_done = true;
     });
 
     ASSERT_TRUE(res.has_value());
-    io_.RunUntilDone();
+    io_.Run(ss.get_token());
 
     EXPECT_TRUE(outer_done);
     EXPECT_TRUE(inner_done);
@@ -130,19 +157,21 @@ TEST_F(FiberTest, LargeCaptureLivesOnFiberStackAndDestroysCleanly) {
     int drops = 0;
     std::uint64_t observed_sum = 0;
     bool on_fiber_stack = false;
+    std::stop_source ss;
 
-    auto res = io_.Spawn(
-        [payload, tracker = DropCounter(&drops), &observed_sum, &on_fiber_stack](IO& rt) noexcept {
-            (void)tracker;
-            on_fiber_stack = FiberTest::OnFiberStack(rt, &payload);
-            for (const auto v : payload) {
-                observed_sum += v;
-            }
-        });
+    auto res = io_.Spawn([payload, tracker = DropCounter(&drops), &observed_sum, &on_fiber_stack,
+                          &ss](IO& rt) noexcept {
+        (void)tracker;
+        on_fiber_stack = FiberTest::OnFiberStack(rt, &payload);
+        for (const auto v : payload) {
+            observed_sum += v;
+        }
+        (void)ss.request_stop();
+    });
     ASSERT_TRUE(res.has_value());
     EXPECT_EQ(drops, 0);
 
-    io_.RunUntilDone();
+    io_.Run(ss.get_token());
 
     EXPECT_TRUE(on_fiber_stack);
     EXPECT_EQ(observed_sum, 32U * 100U + (31U * 32U) / 2U);
@@ -194,11 +223,14 @@ TEST(FiberArenaTest, SpawnManyConcurrentGuardedFibersMinimalVmas) {
     const std::size_t vmas_before = CountProcessVmas();
 
     Latch gate(io, 1);
+    std::stop_source ss;
     std::size_t completed = 0;
     for (std::size_t i = 0; i < k_fibers; ++i) {
         auto res = io.Spawn([&](IO&) noexcept {
             gate.Wait();
-            ++completed;
+            if (++completed == k_fibers) {
+                (void)ss.request_stop();
+            }
         });
         ASSERT_TRUE(res.has_value()) << "failed spawning fiber " << i;
     }
@@ -214,7 +246,7 @@ TEST(FiberArenaTest, SpawnManyConcurrentGuardedFibersMinimalVmas) {
     });
     ASSERT_TRUE(releaser.has_value());
 
-    io.RunUntilDone();
+    io.Run(ss.get_token());
     EXPECT_EQ(completed, k_fibers);
 }
 
@@ -226,12 +258,14 @@ TEST(FiberArenaTest, SpawnGetsAtLeastTheConfiguredStackSize) {
 
     std::size_t usable = 0;
     std::size_t span = 0;
+    std::stop_source ss;
     ASSERT_TRUE(io.Spawn([&](IO& rt) noexcept {
                       const auto* self = detail::SchedulerAccess::RunningFiber(rt);
                       usable = self->stack.usable_size;
                       span = static_cast<std::size_t>(self->stack.high - self->stack.low);
+                      (void)ss.request_stop();
                   }).has_value());
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 
     EXPECT_GE(usable, opts.stack_size);
     EXPECT_EQ(span, usable);
@@ -262,17 +296,20 @@ TEST(FiberArenaTest, SpikeAndDrainReclaimsExtraSlabs) {
     std::size_t completed = 0;
 
     Latch gate(io, 1);
+    std::stop_source ss;
     for (std::size_t i = 0; i < k_spike; ++i) {
         ASSERT_TRUE(io.Spawn([&](IO&) noexcept {
                           gate.Wait();
-                          ++completed;
+                          if (++completed == k_spike) {
+                              (void)ss.request_stop();
+                          }
                       }).has_value());
     }
     peak_slabs = detail::SchedulerAccess::StackSlabCount(io);
     EXPECT_GE(peak_slabs, 3u);
 
     ASSERT_TRUE(io.Spawn([&](IO&) noexcept { gate.CountDown(); }).has_value());
-    io.RunUntilDone();
+    io.Run(ss.get_token());
 
     EXPECT_EQ(completed, k_spike);
     EXPECT_EQ(detail::SchedulerAccess::StackSlabCount(io), 1u);
