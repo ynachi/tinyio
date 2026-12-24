@@ -3,6 +3,8 @@
 #include "context.hpp"
 #include "todo.hpp"
 
+namespace tinyio::next {
+
 // Step 5
 
 Runtime::Runtime(RuntimeConfig config)
@@ -25,3 +27,5 @@ void Runtime::recycle(Fiber*) { todo("Runtime::recycle"); }
 Result<unsigned> Runtime::read(int, void*, unsigned, off_t) { todo("Runtime::read"); }
 Result<unsigned> Runtime::write(int, const void*, unsigned, off_t) { todo("Runtime::write"); }
 Result<void> Runtime::fdatasync(int) { todo("Runtime::fdatasync"); }
+
+}  // namespace tinyio::next

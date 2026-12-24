@@ -4,11 +4,13 @@
 #include <cassert>
 #include <cstdint>
 
-#ifdef FIBERIO_ASAN
+#if TINYIO_ASAN_ENABLED
 #include <sanitizer/asan_interface.h>
 #endif
 
 extern "C" void context_entry();  // context.S; never called directly
+
+namespace tinyio::next {
 
 namespace {
 
@@ -32,7 +34,7 @@ constexpr int return_word = 11;  // x30
 Context ForgeStack(Stack stack, void (*entry)(void*), void* arg) {
     assert(reinterpret_cast<std::uintptr_t>(stack.top()) % 16 == 0);
 
-#ifdef FIBERIO_ASAN
+#if TINYIO_ASAN_ENABLED
     // The previous user of this stack never returned from its last frames, so
     // ASan still considers parts of them off limits.
     __asan_unpoison_memory_region(stack.bottom, stack.size);
@@ -46,12 +48,14 @@ Context ForgeStack(Stack stack, void (*entry)(void*), void* arg) {
 
     Context ctx;
     ctx.sp = sp;
-#ifdef FIBERIO_ASAN
+#if TINYIO_ASAN_ENABLED
     ctx.bottom = stack.bottom;
     ctx.size   = stack.size;
 #endif
-#ifdef FIBERIO_TSAN
+#if TINYIO_TSAN_ENABLED
     ctx.tsan_fiber = __tsan_create_fiber(0);
 #endif
     return ctx;
 }
+
+}  // namespace tinyio::next

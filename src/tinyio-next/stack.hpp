@@ -1,6 +1,8 @@
 #pragma once
 #include <cstddef>
 
+namespace tinyio::next {
+
 // The usable part of one stack (the guard is not included).
 struct Stack {
     std::byte*  bottom = nullptr;  // low end
@@ -9,3 +11,5 @@ struct Stack {
     // Where execution starts, since stacks grow downward.
     std::byte* top() const noexcept { return bottom + size; }
 };
+
+}  // namespace tinyio::next

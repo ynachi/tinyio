@@ -1,0 +1,33 @@
+if (TINYIO_BUILD_SHARED)
+    add_library(tinyio_next SHARED)
+else ()
+    add_library(tinyio_next STATIC)
+endif ()
+add_library(tinyio::next ALIAS tinyio_next)
+
+target_sources(tinyio_next
+        PRIVATE
+        context.S
+        context.cpp
+        fiber.cpp
+        runtime.cpp
+        stack_arena.cpp
+
+        PUBLIC
+        FILE_SET HEADERS
+        BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+        FILES
+        context.hpp
+        fiber.hpp
+        fiber_list.hpp
+        runtime.hpp
+        stack.hpp
+        stack_arena.hpp
+        todo.hpp
+)
+
+target_compile_features(tinyio_next PUBLIC cxx_std_23)
+
+target_link_libraries(tinyio_next
+        PRIVATE
+        "$<BUILD_INTERFACE:tinyio::warnings>")

@@ -8,6 +8,8 @@
 #include <cerrno>
 #include <system_error>
 
+namespace tinyio::next {
+
 namespace {
 
 // -fstack-clash-protection only works if no two probes can straddle the guard.
@@ -49,3 +51,5 @@ Stack StackArena::operator[](std::size_t i) const noexcept {
     std::byte* slot_end = base_ + (i + 1) * slot_size_;
     return {.bottom = slot_end - stack_size_, .size = stack_size_};
 }
+
+}  // namespace tinyio::next

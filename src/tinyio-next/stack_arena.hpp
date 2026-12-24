@@ -10,6 +10,8 @@
 
 #include <cstddef>
 
+namespace tinyio::next {
+
 class StackArena {
 public:
     // stack_size is rounded up to whole pages; the guard comes on top of it.
@@ -28,3 +30,5 @@ private:
     std::size_t slot_size_;  // guard + stack
     std::byte*  base_;
 };
+
+}  // namespace tinyio::next

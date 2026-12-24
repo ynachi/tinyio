@@ -12,10 +12,10 @@
 // Only callee-saved registers: the compiler already assumes that a call may
 // destroy the others. The floating-point control words (mxcsr, x87) are also
 // callee-saved, but we skip them: no fiber may change the rounding mode.
-    .globl switch_stack
-    .type  switch_stack, @function
+    .globl SwitchStack
+    .type  SwitchStack, @function
     .p2align 4
-switch_stack:
+SwitchStack:
     push rbp
     push rbx
     push r12
@@ -31,7 +31,7 @@ switch_stack:
     pop  rbx
     pop  rbp
     ret                     // pops the OTHER context's return address
-    .size switch_stack, . - switch_stack
+    .size SwitchStack, . - SwitchStack
 
 // First code to run on a forged stack. forge_stack put arg in r12 and entry
 // in r13. rsp == top here, so it is 16-byte aligned, as `call` requires.
@@ -60,10 +60,10 @@ context_entry:
 //   - The low halves of v8 to v15 (d8 to d15) are callee-saved too.
 // sp must stay 16-byte aligned, so we make room once and store in pairs.
 // As on x86-64, the floating-point control register (fpcr) is not saved.
-    .globl switch_stack
-    .type  switch_stack, %function
+    .globl SwitchStack
+    .type  SwitchStack, %function
     .p2align 4
-switch_stack:
+SwitchStack:
     sub  sp, sp, #160
     stp  x19, x20, [sp, #0]
     stp  x21, x22, [sp, #16]
@@ -92,7 +92,7 @@ switch_stack:
     ldp  d14, d15, [sp, #144]
     add  sp, sp, #160
     ret                         // jumps to the OTHER context's x30
-    .size switch_stack, . - switch_stack
+    .size SwitchStack, . - SwitchStack
 
 // First code to run on a forged stack. forge_stack put arg in x19 and entry
 // in x20. sp == top here.

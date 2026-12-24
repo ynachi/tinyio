@@ -7,6 +7,8 @@
 
 #include <cstddef>
 
+namespace tinyio::next {
+
 class FiberList {
 public:
     void push_back(Fiber*) { todo("FiberList::push_back"); }
@@ -18,3 +20,5 @@ public:
     bool        empty() const { todo("FiberList::empty"); }
     std::size_t size() const { todo("FiberList::size"); }
 };
+
+}  // namespace tinyio::next

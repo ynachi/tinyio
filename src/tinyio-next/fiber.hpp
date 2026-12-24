@@ -6,6 +6,8 @@
 
 #include <functional>
 
+namespace tinyio::next {
+
 class Runtime;
 
 struct Fiber {
@@ -20,3 +22,5 @@ struct Fiber {
 // The entry to give forge_stack; arg is the Fiber*. Runs fn, sets done, then
 // suspends for the last time. noexcept: an exception escaping fn terminates.
 void fiber_main(void* arg) noexcept;
+
+}  // namespace tinyio::next

@@ -21,6 +21,8 @@
 #include <system_error>
 #include <vector>
 
+namespace tinyio::next {
+
 template <class T>
 using Result = std::expected<T, std::errc>;
 
@@ -73,3 +75,5 @@ private:
 
     // Step 6: the ring, and reserve_sqes(n).
 };
+
+}  // namespace tinyio::next
