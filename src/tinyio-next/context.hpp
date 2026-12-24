@@ -1,0 +1,115 @@
+#pragma once
+// Step 1. Stack switching. Knows nothing about fibers or io_uring.
+//
+// Three things believe there is one stack per thread, and must be told
+// otherwise on every switch:
+//   - C++ exceptions: the list of exceptions being handled is per thread.
+//   - AddressSanitizer (ASan): tracks the bounds of the current stack.
+//   - ThreadSanitizer (TSan): tracks the call stack and history of each thread.
+// The sanitizer parts compile to nothing in normal builds.
+
+#include "stack.hpp"
+
+#include <cxxabi.h>
+
+#include <cstring>
+
+#if defined(__has_feature)  // Clang, and GCC 14+
+#if __has_feature(address_sanitizer)
+#define FIBERIO_ASAN 1
+#endif
+#if __has_feature(thread_sanitizer)
+#define FIBERIO_TSAN 1
+#endif
+#endif
+#if defined(__SANITIZE_ADDRESS__) && !defined(FIBERIO_ASAN)  // GCC
+#define FIBERIO_ASAN 1
+#endif
+#if defined(__SANITIZE_THREAD__) && !defined(FIBERIO_TSAN)
+#define FIBERIO_TSAN 1
+#endif
+
+#ifdef FIBERIO_ASAN
+#include <sanitizer/common_interface_defs.h>
+#endif
+#ifdef FIBERIO_TSAN
+#include <sanitizer/tsan_interface.h>
+#endif
+
+// What __cxa_get_globals() points to. The type is opaque in <cxxabi.h>, but the
+// Itanium C++ ABI fixes its layout, for libstdc++ and libc++ alike.
+struct ExceptionState {
+    void*        caught   = nullptr;  // exceptions inside a catch block
+    unsigned int uncaught = 0;        // exceptions still looking for one
+};
+
+// Something that can be switched to: a fiber, or the scheduler.
+struct Context {
+    void*          sp = nullptr;  // where to continue; valid while not running
+    ExceptionState exceptions;    // likewise
+
+#if defined(FIBERIO_ASAN) || defined(FIBERIO_TSAN)
+    Context* resumed_by = nullptr;
+    bool     ending     = false;
+#endif
+#ifdef FIBERIO_ASAN
+    const void* bottom     = nullptr;  // bounds of the stack it runs on
+    std::size_t size       = 0;
+    void*       fake_stack = nullptr;  // where ASan may keep locals instead
+#endif
+#ifdef FIBERIO_TSAN
+    void* tsan_fiber = nullptr;
+#endif
+};
+
+// Makes an empty stack look like a suspended context: the first switch to the
+// result calls entry(arg). `entry` must call context_started first, and
+// context_ending before its last switch. It must never return: there is no
+// caller below it.
+Context ForgeStack(Stack stack, void (*entry)(void*), void* arg);
+
+// context.S. Call switch_context instead.
+extern "C" void SwitchStack(void** save_sp, void* load_sp) noexcept;
+
+// `self` has just gained control.
+inline void ContextStarted([[maybe_unused]] Context& self) noexcept {
+#ifdef FIBERIO_ASAN
+    // Also tells us the bounds of the stack we came from. That is how we learn
+    // those of the scheduler, whose stack we did not allocate.
+    __sanitizer_finish_switch_fiber(self.fake_stack, &self.resumed_by->bottom,
+                                    &self.resumed_by->size);
+#endif
+#ifdef FIBERIO_TSAN
+    // A context cannot destroy its own TSan state, so its successor does.
+    if (self.resumed_by->ending) __tsan_destroy_fiber(self.resumed_by->tsan_fiber);
+#endif
+}
+
+// The next switch away from `self` is its last.
+inline void ContextEnding([[maybe_unused]] Context& self) noexcept {
+#if defined(FIBERIO_ASAN) || defined(FIBERIO_TSAN)
+    self.ending = true;
+#endif
+}
+
+// Saves the current context in `from` and continues `to`. Returns when
+// something switches back to `from`. Both must stay on the same thread.
+inline void SwitchContext(Context& from, Context& to) noexcept {
+    void* exceptions = abi::__cxa_get_globals();
+    std::memcpy(&from.exceptions, exceptions, sizeof(ExceptionState));
+    std::memcpy(exceptions, &to.exceptions, sizeof(ExceptionState));
+
+    void* const to_sp = to.sp;
+#if defined(FIBERIO_ASAN) || defined(FIBERIO_TSAN)
+    to.resumed_by = &from;
+#endif
+#ifdef FIBERIO_ASAN
+    __sanitizer_start_switch_fiber(from.ending ? nullptr : &from.fake_stack, to.bottom, to.size);
+#endif
+#ifdef FIBERIO_TSAN
+    from.tsan_fiber = __tsan_get_current_fiber();
+    __tsan_switch_to_fiber(to.tsan_fiber, 0);  // nothing may run before the switch
+#endif
+    SwitchStack(&from.sp, to_sp);
+    ContextStarted(from);
+}
