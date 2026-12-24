@@ -33,5 +33,7 @@ target_compile_options(tinyio_next PUBLIC
         "$<$<COMPILE_LANGUAGE:CXX>:-fstack-clash-protection>")
 
 target_link_libraries(tinyio_next
+        PUBLIC
+        tinyio::tinyio
         PRIVATE
         "$<BUILD_INTERFACE:tinyio::warnings>")
