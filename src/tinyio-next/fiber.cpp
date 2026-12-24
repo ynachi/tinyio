@@ -6,7 +6,7 @@
 
 namespace tinyio::next {
 
-void fiber_main(void* arg) noexcept {
+void FiberMain(void* arg) noexcept {
     auto* f = static_cast<Fiber*>(arg);
     ContextStarted(f->ctx);
     f->fn();

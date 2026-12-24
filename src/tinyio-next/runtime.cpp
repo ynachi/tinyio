@@ -1,6 +1,12 @@
 #include "tinyio-next/runtime.hpp"
 
+#include <cassert>
+#include <cstddef>
+
+#include "tinyio/check.hpp"
+
 #include "tinyio-next/context.hpp"
+#include "tinyio-next/fiber.hpp"
 #include "tinyio-next/todo.hpp"
 
 namespace tinyio::next {
@@ -9,18 +15,75 @@ namespace tinyio::next {
 
 Runtime::Runtime(RuntimeConfig config)
     : stacks_(config.max_fibers, config.stack_size), fibers_(config.max_fibers) {
-    todo("Runtime::Runtime");
+    for (std::size_t i = 0; i < config.max_fibers; ++i) {
+        fibers_[i].stack = stacks_[i];
+        fibers_[i].rt = this;
+        pool_.PushBack(&fibers_[i]);
+    }
 }
 
 // What should happen if a fiber is still suspended here?
+// TODO: ynachi - come back to this
 Runtime::~Runtime() = default;
 
-bool Runtime::Spawn(std::move_only_function<void()>) { todo("Runtime::spawn"); }
+bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
+    TINYIO_CHECK(static_cast<bool>(fn)) << "Cannot spawn an empty function";
+    // Get a fiber from the pool, remember stack_[i] is linked to fibers_[i]
+    // So no need to separately try to get a stack frame
+    Fiber* f = pool_.PopFront();
+    if (f == nullptr) {
+        // the is no more space left in the pool
+        return false;
+    }
+
+    f->fn = std::move(fn);
+    f->done = false;
+    f->ctx = ForgeStack(f->stack, FiberMain, f);
+
+    ++live_fibers_;
+    ready_.PushBack(f);
+    return true;
+}
+
 void Runtime::Run() { todo("Runtime::run"); }
 void Runtime::Yield() { todo("Runtime::yield"); }
-void Runtime::Resume(Fiber*) { todo("Runtime::resume"); }
-void Runtime::Suspend() { todo("Runtime::suspend"); }
-void Runtime::Recycle(Fiber*) { todo("Runtime::recycle"); }
+
+void Runtime::Resume(Fiber* f) noexcept {
+    assert(current_ == nullptr && "Resume must only be called from the scheduler");
+    assert(f != nullptr && f->rt == this);
+    assert(!f->done && "Cannot resume a completed fiber");
+    assert(f->next == nullptr && "Cannot resume a fiber still linked in a list");
+
+    current_ = f;
+    SwitchContext(scheduler_, f->ctx);
+    current_ = nullptr;
+
+    if (f->done) {
+        Recycle(f);
+    }
+}
+
+void Runtime::Suspend() noexcept {
+    assert(current_ != nullptr && "Suspend must only be called from a running fiber");
+    SwitchContext(current_->ctx, scheduler_);
+}
+
+void Runtime::Recycle(Fiber* f) noexcept {
+    assert(current_ == nullptr && "Recycle must only be called from the scheduler");
+    assert(f != nullptr && f->rt == this);
+    assert(f->done && "Cannot recycle a fiber before it finishes");
+    assert(f->next == nullptr && "Cannot recycle a fiber still linked in a list");
+    assert(live_fibers_ > 0);
+
+    // release any RAII captures immediately
+    f->fn = nullptr;
+    f->done = false;
+    --live_fibers_;
+    // LIFO: keeps the warmest stack pages hot in cache/RAM
+    pool_.PushFront(f);
+
+    assert(pool_.Size() + live_fibers_ == fibers_.size());
+}
 
 // Step 7
 

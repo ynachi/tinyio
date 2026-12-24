@@ -1,9 +1,7 @@
 #pragma once
 
 #include <sstream>
-#include <string>
 
-#include "tinyio/logging.hpp"
 
 namespace tinyio::detail {
 
@@ -46,8 +44,8 @@ struct CheckVoidify {};
 
 }  // namespace tinyio::detail
 
-#define TINYIO_CHECK(cond)                                             \
-    __builtin_expect(static_cast<bool>(cond), 1)                       \
-        ? static_cast<void>(0)                                         \
-        : ::tinyio::detail::CheckVoidify{} &                           \
+#define TINYIO_CHECK(cond)                       \
+    __builtin_expect(static_cast<bool>(cond), 1) \
+        ? static_cast<void>(0)                   \
+        : ::tinyio::detail::CheckVoidify{} &     \
               ::tinyio::detail::CheckFailure::Create(__FILE__, __LINE__, #cond)

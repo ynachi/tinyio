@@ -42,9 +42,8 @@ public:
 
     // --- Step 5: scheduling ---
 
-    // Queues fn to run on a new fiber. false: every stack is in use, and fn
-    // has been destroyed. Callable from a fiber, or before run().
-    [[nodiscard]] bool Spawn(std::move_only_function<void()> fn);
+    // Schedule this function. It will actually run inside the Run() method
+    [[nodiscard]] bool Spawn(std::move_only_function<void()> fn) noexcept;
 
     // Runs until no fiber is alive.
     void Run();
@@ -59,14 +58,15 @@ public:
     [[nodiscard]] Result<void> fdatasync(int fd);
 
 private:
-    friend void fiber_main(void*) noexcept;  // calls suspend() one last time
+    friend void FiberMain(void*) noexcept;  // calls suspend() one last time
 
-    void Resume(Fiber* f);   // scheduler -> fiber
-    void Suspend();          // fiber -> scheduler
-    void Recycle(Fiber* f);  // done fiber -> pool
+    void Resume(Fiber* f) noexcept;   // scheduler -> fiber
+    void Suspend() noexcept;          // fiber -> scheduler
+    void Recycle(Fiber* f) noexcept;  // done fiber -> pool
 
     StackArena stacks_;
     std::vector<Fiber> fibers_;  // fibers_[i] owns stack i; never resized
+    // Fiber Pool: PushFront + PopFront (LIFO). Use the warm stacks first
     FiberList pool_;
     FiberList ready_;
     Fiber* current_ = nullptr;

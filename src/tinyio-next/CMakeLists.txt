@@ -10,7 +10,6 @@ target_sources(tinyio_next
         context.S
         context.cpp
         fiber.cpp
-        fiber_list.cpp
         runtime.cpp
         stack_arena.cpp
 

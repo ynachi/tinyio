@@ -11,6 +11,7 @@
 #include <cerrno>
 #include <cstdint>
 #include <system_error>
+#include "tinyio/check.hpp"
 
 namespace tinyio::next {
 
@@ -31,6 +32,9 @@ constexpr std::size_t k_guard_batch = 128;
 }  // namespace
 
 StackArena::StackArena(std::size_t count, std::size_t stack_size) : count_(count) {
+    TINYIO_CHECK(count > 0) << "Max fibers cannot be 0";
+    TINYIO_CHECK(stack_size > 0) << "Stack size cannot be 0";
+
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     const std::size_t guard = std::max(page, min_guard);  // both powers of two
     stack_size_ = (stack_size + page - 1) / page * page;
@@ -52,8 +56,9 @@ StackArena::StackArena(std::size_t count, std::size_t stack_size) : count_(count
         }
         std::size_t done = 0;
         while (done < batch) {
-            const int64_t rc = ::syscall(SYS_process_madvise, k_pidfd_self_process,
-                                      iovecs.data() + done, batch - done, MADV_GUARD_INSTALL, 0U);
+            const int64_t rc =
+                ::syscall(SYS_process_madvise, k_pidfd_self_process, iovecs.data() + done,
+                          batch - done, MADV_GUARD_INSTALL, 0U);
             if (rc < 0) {
                 if (errno == EINTR) {
                     continue;
