@@ -2,7 +2,6 @@
 
 #include <sstream>
 
-
 namespace tinyio::detail {
 
 class CheckFailure {

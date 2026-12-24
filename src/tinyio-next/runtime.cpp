@@ -26,7 +26,11 @@ Runtime::Runtime(RuntimeConfig config)
 
 // What should happen if a fiber is still suspended here?
 // TODO: ynachi - come back to this
-Runtime::~Runtime() = default;
+Runtime::~Runtime() {
+    TINYIO_CHECK(current_ == nullptr) << "Cannot destroy Runtime from inside a running fiber";
+    TINYIO_CHECK(live_fibers_ == 0)
+        << "Runtime destroyed while fibers are still alive (did you forget Run()?)";
+}
 
 bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
     TINYIO_CHECK(static_cast<bool>(fn)) << "Cannot spawn an empty function";
@@ -49,20 +53,29 @@ bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
 
 void Runtime::Run(std::stop_token st) {
     // IO uring, and stop things. TODO later. for now, use wile true
-    while (true) {
+    while ((st.stop_possible() && !st.stop_requested()) || live_fibers_ > 0) {
         // do io uring things
+        assert(!ready_.Empty() && "Deadlock: live fibers exist, but none are ready");
         ResumeReadyFibers(k_max_resume_per_tick);
     }
 }
 
 void Runtime::ResumeReadyFibers(std::size_t max) noexcept {
-    std::size_t to_resume = std::max(max, ready_.Size());
-    for (size_t i = 0; i < to_resume; ++i) {
-        Resume(ready_.PopFront());
+    assert(current_ == nullptr);
+
+    const std::size_t to_resume = std::min(max, ready_.Size());
+    for (std::size_t i = 0; i < to_resume; ++i) {
+        Fiber* f = ready_.PopFront();
+        assert(f != nullptr);
+        Resume(f);
     }
 }
 
-void Runtime::Yield() { todo("Runtime::yield"); }
+void Runtime::Yield() noexcept {
+    TINYIO_CHECK(current_ != nullptr) << "Yield must only be called from a running fiber";
+    ready_.PushBack(current_);
+    Suspend();
+}
 
 void Runtime::Resume(Fiber* f) noexcept {
     assert(current_ == nullptr && "Resume must only be called from the scheduler");

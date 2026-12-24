@@ -50,7 +50,7 @@ public:
     void Run(std::stop_token st);
 
     // Fiber only. Lets the other ready fibers run first.
-    void Yield();
+    void Yield() noexcept;
 
     // --- Step 7: I/O, fiber only. A short read or write is a success. ---
 
@@ -61,7 +61,7 @@ public:
 private:
     friend void FiberMain(void*) noexcept;  // calls suspend() one last time
 
-    static constexpr std::size_t k_max_resume_per_tick = 128;
+    static constexpr std::size_t k_max_resume_per_tick = 256;
 
     void ResumeReadyFibers(std::size_t max) noexcept;
 
