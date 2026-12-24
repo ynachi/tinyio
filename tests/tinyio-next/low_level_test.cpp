@@ -87,7 +87,8 @@ void CatchEntry(void* arg) {
 }
 
 [[gnu::noinline]] void BigFrame(std::size_t n) {
-    auto* p = static_cast<volatile char*>(__builtin_alloca(n));
+    const volatile std::size_t size = n;
+    auto* p = static_cast<volatile char*>(__builtin_alloca(size));
     p[0] = 1;  // lowest byte: lands in the stack below unless pages are probed
 }
 
