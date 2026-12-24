@@ -37,10 +37,10 @@ StackArena::StackArena(std::size_t count, std::size_t stack_size) : count_(count
     base_ = static_cast<std::byte*>(p);
 
     for (std::size_t i = 0; i < count_; ++i) {
-        if (mprotect(base_ + i * slot_size_, guard, PROT_NONE) != 0) {
-            const int err = errno;  // ENOMEM: probably vm.max_map_count
+        if (madvise(base_ + i * slot_size_, guard, MADV_GUARD_INSTALL) != 0) {
+            const int err = errno;  // EINVAL: old kernel
             munmap(base_, count_ * slot_size_);
-            throw std::system_error(err, std::generic_category(), "mprotect guard");
+            throw std::system_error(err, std::generic_category(), "madvise guard");
         }
     }
 }

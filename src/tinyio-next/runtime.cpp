@@ -15,12 +15,12 @@ Runtime::Runtime(RuntimeConfig config)
 // What should happen if a fiber is still suspended here?
 Runtime::~Runtime() = default;
 
-bool Runtime::spawn(std::move_only_function<void()>) { todo("Runtime::spawn"); }
-void Runtime::run() { todo("Runtime::run"); }
-void Runtime::yield() { todo("Runtime::yield"); }
-void Runtime::resume(Fiber*) { todo("Runtime::resume"); }
-void Runtime::suspend() { todo("Runtime::suspend"); }
-void Runtime::recycle(Fiber*) { todo("Runtime::recycle"); }
+bool Runtime::Spawn(std::move_only_function<void()>) { todo("Runtime::spawn"); }
+void Runtime::Run() { todo("Runtime::run"); }
+void Runtime::Yield() { todo("Runtime::yield"); }
+void Runtime::Resume(Fiber*) { todo("Runtime::resume"); }
+void Runtime::Suspend() { todo("Runtime::suspend"); }
+void Runtime::Recycle(Fiber*) { todo("Runtime::recycle"); }
 
 // Step 7
 

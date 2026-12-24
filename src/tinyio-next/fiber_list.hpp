@@ -1,6 +1,6 @@
 #pragma once
-// Step 4. YOURS. Singly linked list through Fiber::next; never allocates.
-// Ready queue: push_back + pop_front (FIFO). Pool: push_front + pop_front (LIFO).
+// Singly linked list through Fiber::next; never allocates.
+// Ready queue: PushBack + PopFront (FIFO). Fiber Pool: PushFront + PopFront (LIFO).
 
 #include <cstddef>
 
@@ -21,7 +21,6 @@ public:
 
     void PushFront(Fiber*) noexcept;
 
-    // nullptr when empty.
     Fiber* PopFront() noexcept;
 
     bool Empty() const noexcept { return tail_ == nullptr; }

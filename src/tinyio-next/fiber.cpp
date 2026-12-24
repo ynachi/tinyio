@@ -12,7 +12,7 @@ void fiber_main(void* arg) noexcept {
     f->fn();
     f->done = true;
     ContextEnding(f->ctx);
-    f->rt->suspend();
+    f->rt->Suspend();
     std::unreachable();  // the scheduler never resumes a done fiber
 }
 

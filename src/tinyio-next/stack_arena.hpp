@@ -4,6 +4,7 @@
 //   low                                              high
 //   [guard|   stack 0   ][guard|   stack 1   ] ...
 //
+// Requires Linux 6.13+
 // It only owns memory. Which stacks are free is the Runtime's business.
 
 #include <cstddef>

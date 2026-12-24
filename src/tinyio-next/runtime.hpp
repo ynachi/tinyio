@@ -44,13 +44,13 @@ public:
 
     // Queues fn to run on a new fiber. false: every stack is in use, and fn
     // has been destroyed. Callable from a fiber, or before run().
-    [[nodiscard]] bool spawn(std::move_only_function<void()> fn);
+    [[nodiscard]] bool Spawn(std::move_only_function<void()> fn);
 
     // Runs until no fiber is alive.
-    void run();
+    void Run();
 
     // Fiber only. Lets the other ready fibers run first.
-    void yield();
+    void Yield();
 
     // --- Step 7: I/O, fiber only. A short read or write is a success. ---
 
@@ -61,9 +61,9 @@ public:
 private:
     friend void fiber_main(void*) noexcept;  // calls suspend() one last time
 
-    void resume(Fiber* f);   // scheduler -> fiber
-    void suspend();          // fiber -> scheduler
-    void recycle(Fiber* f);  // done fiber -> pool
+    void Resume(Fiber* f);   // scheduler -> fiber
+    void Suspend();          // fiber -> scheduler
+    void Recycle(Fiber* f);  // done fiber -> pool
 
     StackArena stacks_;
     std::vector<Fiber> fibers_;  // fibers_[i] owns stack i; never resized

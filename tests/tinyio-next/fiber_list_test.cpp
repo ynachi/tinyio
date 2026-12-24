@@ -1,5 +1,4 @@
 #include "tinyio-next/fiber_list.hpp"
-#include <print>
 
 #include <gtest/gtest.h>
 
@@ -22,18 +21,31 @@ TEST(FiberListTest, EasyOne) {
 
 }
 
-TEST(FiberListTest, InsertMany) {
+TEST(FiberListTest, CheckInvariants) {
     Fiber a{};
     Fiber b{};
     FiberList list;
 
     list.PushBack(&a);
+    EXPECT_DEATH(list.PushBack(&a), "Only a detached fiber should be pushed");
+
+    b.next = &a;
+    EXPECT_DEATH(list.PushBack(&b), "Only a detached fiber should be pushed");
+}
+
+TEST(FiberListTest, PushMany) {
+    Fiber a{};
+    Fiber b{};
+    FiberList list;
+
     list.PushBack(&a);
+    list.PushBack(&b);
+    ASSERT_EQ(list.Size(), 2);
 
-    Fiber* popped = list.PopFront();
-    ASSERT_NE(popped, nullptr);
+    list.PopFront();
+    list.PopFront();
+    ASSERT_TRUE(list.Empty());
 
-    Fiber* popped_when_empty = list.PopFront();
-    ASSERT_EQ(popped_when_empty, nullptr);
-
+    list.PopFront();
+    ASSERT_TRUE(list.Empty());
 }
