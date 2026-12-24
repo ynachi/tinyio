@@ -1,7 +1,9 @@
 #include "tinyio-next/runtime.hpp"
 
+#include <algorithm>
 #include <cassert>
 #include <cstddef>
+#include <stop_token>
 
 #include "tinyio/check.hpp"
 
@@ -31,13 +33,13 @@ bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
     // Get a fiber from the pool, remember stack_[i] is linked to fibers_[i]
     // So no need to separately try to get a stack frame
     Fiber* f = pool_.PopFront();
+    assert(!f->done && "We should not be able to pop a running fiber");
     if (f == nullptr) {
         // the is no more space left in the pool
         return false;
     }
 
     f->fn = std::move(fn);
-    f->done = false;
     f->ctx = ForgeStack(f->stack, FiberMain, f);
 
     ++live_fibers_;
@@ -45,7 +47,21 @@ bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
     return true;
 }
 
-void Runtime::Run() { todo("Runtime::run"); }
+void Runtime::Run(std::stop_token st) {
+    // IO uring, and stop things. TODO later. for now, use wile true
+    while (true) {
+        // do io uring things
+        ResumeReadyFibers(k_max_resume_per_tick);
+    }
+}
+
+void Runtime::ResumeReadyFibers(std::size_t max) noexcept {
+    std::size_t to_resume = std::max(max, ready_.Size());
+    for (size_t i = 0; i < to_resume; ++i) {
+        Resume(ready_.PopFront());
+    }
+}
+
 void Runtime::Yield() { todo("Runtime::yield"); }
 
 void Runtime::Resume(Fiber* f) noexcept {
@@ -70,13 +86,12 @@ void Runtime::Suspend() noexcept {
 
 void Runtime::Recycle(Fiber* f) noexcept {
     assert(current_ == nullptr && "Recycle must only be called from the scheduler");
+    assert(!f->fn && "FiberMain must release the captures");
     assert(f != nullptr && f->rt == this);
     assert(f->done && "Cannot recycle a fiber before it finishes");
     assert(f->next == nullptr && "Cannot recycle a fiber still linked in a list");
     assert(live_fibers_ > 0);
 
-    // release any RAII captures immediately
-    f->fn = nullptr;
     f->done = false;
     --live_fibers_;
     // LIFO: keeps the warmest stack pages hot in cache/RAM

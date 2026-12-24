@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <expected>
 #include <functional>
+#include <stop_token>
 #include <system_error>
 #include <vector>
 
@@ -46,7 +47,7 @@ public:
     [[nodiscard]] bool Spawn(std::move_only_function<void()> fn) noexcept;
 
     // Runs until no fiber is alive.
-    void Run();
+    void Run(std::stop_token st);
 
     // Fiber only. Lets the other ready fibers run first.
     void Yield();
@@ -59,6 +60,10 @@ public:
 
 private:
     friend void FiberMain(void*) noexcept;  // calls suspend() one last time
+
+    static constexpr std::size_t k_max_resume_per_tick = 128;
+
+    void ResumeReadyFibers(std::size_t max) noexcept;
 
     void Resume(Fiber* f) noexcept;   // scheduler -> fiber
     void Suspend() noexcept;          // fiber -> scheduler

@@ -10,6 +10,7 @@ void FiberMain(void* arg) noexcept {
     auto* f = static_cast<Fiber*>(arg);
     ContextStarted(f->ctx);
     f->fn();
+    f->fn = nullptr;
     f->done = true;
     ContextEnding(f->ctx);
     f->rt->Suspend();
