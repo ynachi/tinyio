@@ -1,4 +1,4 @@
-#include "stack_arena.hpp"
+#include "tinyio-next/stack_arena.hpp"
 
 #include <sys/mman.h>
 #include <unistd.h>
@@ -26,13 +26,14 @@ StackArena::StackArena(std::size_t count, std::size_t stack_size) : count_(count
     const auto page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
     const std::size_t guard = std::max(page, min_guard);  // both powers of two
     stack_size_ = (stack_size + page - 1) / page * page;
-    slot_size_  = guard + stack_size_;
+    slot_size_ = guard + stack_size_;
 
     // Reserves addresses only; RAM arrives page by page on first touch.
     void* p = mmap(nullptr, count_ * slot_size_, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
-    if (p == MAP_FAILED)
+    if (p == MAP_FAILED) {
         throw std::system_error(errno, std::generic_category(), "mmap stacks");
+    }
     base_ = static_cast<std::byte*>(p);
 
     for (std::size_t i = 0; i < count_; ++i) {

@@ -9,10 +9,6 @@
 //   5. A Runtime never moves: fibers point to it.
 //   6. Reserve every SQE before preparing the first one.
 
-#include "fiber.hpp"
-#include "fiber_list.hpp"
-#include "stack_arena.hpp"
-
 #include <sys/types.h>
 
 #include <cstddef>
@@ -20,6 +16,10 @@
 #include <functional>
 #include <system_error>
 #include <vector>
+
+#include "tinyio-next/fiber.hpp"
+#include "tinyio-next/fiber_list.hpp"
+#include "tinyio-next/stack_arena.hpp"
 
 namespace tinyio::next {
 
@@ -56,7 +56,7 @@ public:
 
     [[nodiscard]] Result<unsigned> read(int fd, void* buf, unsigned len, off_t offset);
     [[nodiscard]] Result<unsigned> write(int fd, const void* buf, unsigned len, off_t offset);
-    [[nodiscard]] Result<void>     fdatasync(int fd);
+    [[nodiscard]] Result<void> fdatasync(int fd);
 
 private:
     friend void fiber_main(void*) noexcept;  // calls suspend() one last time
@@ -65,13 +65,13 @@ private:
     void suspend();          // fiber -> scheduler
     void recycle(Fiber* f);  // done fiber -> pool
 
-    StackArena         stacks_;
+    StackArena stacks_;
     std::vector<Fiber> fibers_;  // fibers_[i] owns stack i; never resized
-    FiberList          pool_;
-    FiberList          ready_;
-    Fiber*             current_     = nullptr;
-    Context            scheduler_;
-    std::size_t        live_fibers_ = 0;
+    FiberList pool_;
+    FiberList ready_;
+    Fiber* current_ = nullptr;
+    Context scheduler_;
+    std::size_t live_fibers_ = 0;
 
     // Step 6: the ring, and reserve_sqes(n).
 };

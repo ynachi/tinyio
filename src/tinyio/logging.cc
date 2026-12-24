@@ -4,7 +4,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <new>
 #include <print>
+
+#include "tinyio/check.hpp"
 
 #if TINYIO_HAVE_STD_STACKTRACE
 #    include <stacktrace>
@@ -118,6 +121,35 @@ void EmitLog(const LogLevel level, const char* file, const int line,
         std::fflush(stderr);
     }
     std::abort();
+}
+
+CheckFailure::CheckFailure(const char* file, const int line, const char* expr) noexcept
+    : file_(file), line_(line) {
+    try {
+        stream_ << "Check failed: " << expr << ' ';
+    } catch (...) {
+    }
+}
+
+CheckFailure& CheckFailure::Create(const char* file, const int line, const char* expr) noexcept {
+    auto* failure = new (std::nothrow) CheckFailure(file, line, expr);
+    if (failure == nullptr) {
+        Fatal(file, line, expr != nullptr ? expr : "Check failed");
+    }
+    return *failure;
+}
+
+void CheckFailure::Abort() noexcept {
+    std::string msg;
+    try {
+        msg = stream_.str();
+    } catch (...) {
+        msg = "Check failed";
+    }
+    const char* file = file_;
+    const int line = line_;
+    delete this;
+    Fatal(file, line, msg);
 }
 
 }  // namespace detail

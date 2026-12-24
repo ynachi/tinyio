@@ -6,9 +6,9 @@
 //
 // It only owns memory. Which stacks are free is the Runtime's business.
 
-#include "stack.hpp"
-
 #include <cstddef>
+
+#include "tinyio-next/stack.hpp"
 
 namespace tinyio::next {
 
@@ -28,7 +28,7 @@ private:
     std::size_t count_;
     std::size_t stack_size_;
     std::size_t slot_size_;  // guard + stack
-    std::byte*  base_;
+    std::byte* base_;
 };
 
 }  // namespace tinyio::next

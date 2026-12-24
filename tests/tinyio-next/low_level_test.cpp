@@ -1,7 +1,4 @@
 // Covers steps 1 and 2 only: no Fiber, no Runtime.
-#include "context.hpp"
-#include "stack_arena.hpp"
-
 #include <sys/resource.h>
 #include <unistd.h>
 
@@ -15,6 +12,9 @@
 
 #include <gtest/gtest.h>
 
+#include "tinyio-next/context.hpp"
+#include "tinyio-next/stack_arena.hpp"
+
 using namespace tinyio::next;
 
 namespace {
@@ -22,7 +22,7 @@ namespace {
 struct PingPong {
     Context main;
     Context other;
-    int     count = 0;
+    int count = 0;
 };
 
 void PingPongEntry(void* arg) {
@@ -55,10 +55,10 @@ void ReuseEntry(void* arg) {
 // Two contexts pause inside a catch block at the same time. Each must still be
 // handling its own exception when it continues.
 struct Catcher {
-    Context*    main;
-    Context     ctx;
+    Context* main;
+    Context ctx;
     const char* text;
-    bool        ok = false;
+    bool ok = false;
 };
 
 void CatchEntry(void* arg) {
@@ -82,7 +82,9 @@ void CatchEntry(void* arg) {
 [[gnu::noinline]] int Recurse(int n) {
     std::array<volatile char, 256> frame;
     frame[0] = static_cast<char>(n);
-    if (n < 0) return 0;  // never; keeps -Winfinite-recursion quiet
+    if (n < 0) {
+        return 0;  // never; keeps -Winfinite-recursion quiet
+    }
     return Recurse(n + 1) + frame[0];
 }
 
@@ -93,7 +95,7 @@ void CatchEntry(void* arg) {
 }
 
 void RunOnOverflowStack(void (*entry)(void*)) {
-    const rlimit no_core{.rlim_cur=0, .rlim_max=0};
+    const rlimit no_core{.rlim_cur = 0, .rlim_max = 0};
     setrlimit(RLIMIT_CORE, &no_core);
     StackArena stacks(3, 64 * 1024);
     PingPong p;
@@ -130,8 +132,8 @@ TEST(LowLevelTest, Reuse) {
 TEST(LowLevelTest, PauseInsideCatch) {
     StackArena stacks(2, 64 * 1024);
     Context main;
-    Catcher a{.main=&main, .ctx={}, .text="a"};
-    Catcher b{.main=&main, .ctx={}, .text="b"};
+    Catcher a{.main = &main, .ctx = {}, .text = "a"};
+    Catcher b{.main = &main, .ctx = {}, .text = "b"};
     a.ctx = ForgeStack(stacks[0], CatchEntry, &a);
     b.ctx = ForgeStack(stacks[1], CatchEntry, &b);
     SwitchContext(main, a.ctx);

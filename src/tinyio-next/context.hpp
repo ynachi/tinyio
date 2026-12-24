@@ -8,42 +8,42 @@
 //   - ThreadSanitizer (TSan): tracks the call stack and history of each thread.
 // The sanitizer parts compile to nothing in normal builds.
 
-#include "stack.hpp"
-
 #include <cxxabi.h>
 
 #include <cstring>
 
+#include "tinyio-next/stack.hpp"
+
 #if defined(__has_feature)  // Clang, and GCC 14+
-#if __has_feature(address_sanitizer)
-#ifndef TINYIO_ASAN_ENABLED
-#define TINYIO_ASAN_ENABLED 1
-#endif
-#endif
-#if __has_feature(thread_sanitizer)
-#ifndef TINYIO_TSAN_ENABLED
-#define TINYIO_TSAN_ENABLED 1
-#endif
-#endif
+#    if __has_feature(address_sanitizer)
+#        ifndef TINYIO_ASAN_ENABLED
+#            define TINYIO_ASAN_ENABLED 1
+#        endif
+#    endif
+#    if __has_feature(thread_sanitizer)
+#        ifndef TINYIO_TSAN_ENABLED
+#            define TINYIO_TSAN_ENABLED 1
+#        endif
+#    endif
 #endif
 #if defined(__SANITIZE_ADDRESS__) && !defined(TINYIO_ASAN_ENABLED)  // GCC
-#define TINYIO_ASAN_ENABLED 1
+#    define TINYIO_ASAN_ENABLED 1
 #endif
 #if defined(__SANITIZE_THREAD__) && !defined(TINYIO_TSAN_ENABLED)
-#define TINYIO_TSAN_ENABLED 1
+#    define TINYIO_TSAN_ENABLED 1
 #endif
 #ifndef TINYIO_ASAN_ENABLED
-#define TINYIO_ASAN_ENABLED 0
+#    define TINYIO_ASAN_ENABLED 0
 #endif
 #ifndef TINYIO_TSAN_ENABLED
-#define TINYIO_TSAN_ENABLED 0
+#    define TINYIO_TSAN_ENABLED 0
 #endif
 
 #if TINYIO_ASAN_ENABLED
-#include <sanitizer/common_interface_defs.h>
+#    include <sanitizer/common_interface_defs.h>
 #endif
 #if TINYIO_TSAN_ENABLED
-#include <sanitizer/tsan_interface.h>
+#    include <sanitizer/tsan_interface.h>
 #endif
 
 namespace tinyio::next {
@@ -51,23 +51,23 @@ namespace tinyio::next {
 // What __cxa_get_globals() points to. The type is opaque in <cxxabi.h>, but the
 // Itanium C++ ABI fixes its layout, for libstdc++ and libc++ alike.
 struct ExceptionState {
-    void*        caught   = nullptr;  // exceptions inside a catch block
-    unsigned int uncaught = 0;        // exceptions still looking for one
+    void* caught = nullptr;     // exceptions inside a catch block
+    unsigned int uncaught = 0;  // exceptions still looking for one
 };
 
 // Something that can be switched to: a fiber, or the scheduler.
 struct Context {
-    void*          sp = nullptr;  // where to continue; valid while not running
-    ExceptionState exceptions;    // likewise
+    void* sp = nullptr;         // where to continue; valid while not running
+    ExceptionState exceptions;  // likewise
 
 #if TINYIO_ASAN_ENABLED || TINYIO_TSAN_ENABLED
     Context* resumed_by = nullptr;
-    bool     ending     = false;
+    bool ending = false;
 #endif
 #if TINYIO_ASAN_ENABLED
-    const void* bottom     = nullptr;  // bounds of the stack it runs on
-    std::size_t size       = 0;
-    void*       fake_stack = nullptr;  // where ASan may keep locals instead
+    const void* bottom = nullptr;  // bounds of the stack it runs on
+    std::size_t size = 0;
+    void* fake_stack = nullptr;  // where ASan may keep locals instead
 #endif
 #if TINYIO_TSAN_ENABLED
     void* tsan_fiber = nullptr;
@@ -93,7 +93,9 @@ inline void ContextStarted([[maybe_unused]] Context& self) noexcept {
 #endif
 #if TINYIO_TSAN_ENABLED
     // A context cannot destroy its own TSan state, so its successor does.
-    if (self.resumed_by->ending) __tsan_destroy_fiber(self.resumed_by->tsan_fiber);
+    if (self.resumed_by->ending) {
+        __tsan_destroy_fiber(self.resumed_by->tsan_fiber);
+    }
 #endif
 }
 

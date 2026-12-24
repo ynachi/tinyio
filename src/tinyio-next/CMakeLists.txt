@@ -10,12 +10,13 @@ target_sources(tinyio_next
         context.S
         context.cpp
         fiber.cpp
+        fiber_list.cpp
         runtime.cpp
         stack_arena.cpp
 
         PUBLIC
         FILE_SET HEADERS
-        BASE_DIRS "${CMAKE_CURRENT_SOURCE_DIR}"
+        BASE_DIRS "${PROJECT_SOURCE_DIR}/src"
         FILES
         context.hpp
         fiber.hpp
