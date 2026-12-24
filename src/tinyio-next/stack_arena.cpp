@@ -1,11 +1,15 @@
 #include "tinyio-next/stack_arena.hpp"
 
 #include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
+#include <cstdint>
 #include <system_error>
 
 namespace tinyio::next {
@@ -19,6 +23,10 @@ constexpr std::size_t min_guard = 64 * 1024;
 #else
 constexpr std::size_t min_guard = 4 * 1024;
 #endif
+
+// PIDFD_SELF_PROCESS on Linux 6.17+ (6.15/6.16 headers defined it as -20000).
+constexpr int k_pidfd_self_process = -10001;
+constexpr std::size_t k_guard_batch = 128;
 
 }  // namespace
 
@@ -36,12 +44,32 @@ StackArena::StackArena(std::size_t count, std::size_t stack_size) : count_(count
     }
     base_ = static_cast<std::byte*>(p);
 
-    for (std::size_t i = 0; i < count_; ++i) {
-        if (madvise(base_ + i * slot_size_, guard, MADV_GUARD_INSTALL) != 0) {
-            const int err = errno;  // EINVAL: old kernel
-            munmap(base_, count_ * slot_size_);
-            throw std::system_error(err, std::generic_category(), "madvise guard");
+    std::array<iovec, k_guard_batch> iovecs{};
+    for (std::size_t i = 0; i < count_;) {
+        const std::size_t batch = std::min(k_guard_batch, count_ - i);
+        for (std::size_t j = 0; j < batch; ++j) {
+            iovecs[j] = {.iov_base = base_ + (i + j) * slot_size_, .iov_len = guard};
         }
+        std::size_t done = 0;
+        while (done < batch) {
+            const int64_t rc = ::syscall(SYS_process_madvise, k_pidfd_self_process,
+                                      iovecs.data() + done, batch - done, MADV_GUARD_INSTALL, 0U);
+            if (rc < 0) {
+                if (errno == EINTR) {
+                    continue;
+                }
+                const int err = errno;
+                munmap(base_, count_ * slot_size_);
+                throw std::system_error(err, std::generic_category(), "process_madvise guard");
+            }
+            const std::size_t advised = static_cast<std::size_t>(rc) / guard;
+            if (advised == 0) {
+                munmap(base_, count_ * slot_size_);
+                throw std::system_error(EIO, std::generic_category(), "process_madvise guard");
+            }
+            done += advised;
+        }
+        i += batch;
     }
 }
 
