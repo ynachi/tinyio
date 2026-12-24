@@ -8,7 +8,7 @@
 #include <sanitizer/asan_interface.h>
 #endif
 
-extern "C" void context_entry();  // context.S; never called directly
+extern "C" void ContextEntry();  // context.S; never called directly
 
 namespace tinyio::next {
 
@@ -44,7 +44,7 @@ Context ForgeStack(Stack stack, void (*entry)(void*), void* arg) {
     std::fill_n(sp, frame_words, 0);
     sp[entry_word]  = reinterpret_cast<std::uintptr_t>(entry);
     sp[arg_word]    = reinterpret_cast<std::uintptr_t>(arg);
-    sp[return_word] = reinterpret_cast<std::uintptr_t>(&context_entry);
+    sp[return_word] = reinterpret_cast<std::uintptr_t>(&ContextEntry);
 
     Context ctx;
     ctx.sp = sp;

@@ -35,17 +35,17 @@ SwitchStack:
 
 // First code to run on a forged stack. forge_stack put arg in r12 and entry
 // in r13. rsp == top here, so it is 16-byte aligned, as `call` requires.
-    .globl context_entry
-    .type  context_entry, @function
+    .globl ContextEntry
+    .type  ContextEntry, @function
     .p2align 4
-context_entry:
+ContextEntry:
     .cfi_startproc
     .cfi_undefined rip      // tells gdb that the backtrace ends here
     mov  rdi, r12
     call r13
     ud2                     // entry returned: crash
     .cfi_endproc
-    .size context_entry, . - context_entry
+    .size ContextEntry, . - ContextEntry
 
 #elif defined(__aarch64__)
 
@@ -96,17 +96,17 @@ SwitchStack:
 
 // First code to run on a forged stack. forge_stack put arg in x19 and entry
 // in x20. sp == top here.
-    .globl context_entry
-    .type  context_entry, %function
+    .globl ContextEntry
+    .type  ContextEntry, %function
     .p2align 4
-context_entry:
+ContextEntry:
     .cfi_startproc
     .cfi_undefined x30          // tells gdb that the backtrace ends here
     mov  x0, x19
     blr  x20
     brk  #1                     // entry returned: crash
     .cfi_endproc
-    .size context_entry, . - context_entry
+    .size ContextEntry, . - ContextEntry
 
 #else
 #error "switch_stack is not implemented for this architecture"

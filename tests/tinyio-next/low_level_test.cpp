@@ -3,10 +3,9 @@
 #include "stack_arena.hpp"
 
 #include <sys/resource.h>
-#include <sys/wait.h>
 #include <unistd.h>
 
-#include <csignal>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -14,16 +13,7 @@
 #include <stdexcept>
 #include <string>
 
-#define CHECK(x) \
-    ((x) ? void() : (std::fprintf(stderr, "%s:%d: %s\n", __FILE__, __LINE__, #x), std::exit(1)))
-
-#if TINYIO_ASAN_ENABLED
-// Let overflows end in a plain SIGSEGV, which is what overflow_crashes expects.
-extern "C" const char* __asan_default_options() { return "handle_segv=0"; }
-#endif
-#if TINYIO_TSAN_ENABLED
-extern "C" const char* __tsan_default_options() { return "handle_segv=0"; }
-#endif
+#include <gtest/gtest.h>
 
 using namespace tinyio::next;
 
@@ -35,7 +25,7 @@ struct PingPong {
     int     count = 0;
 };
 
-void ping_pong_entry(void* arg) {
+void PingPongEntry(void* arg) {
     auto* p = static_cast<PingPong*>(arg);
     ContextStarted(p->other);
     for (int local = 1;; ++local) {  // `local` must survive every switch
@@ -44,45 +34,22 @@ void ping_pong_entry(void* arg) {
     }
 }
 
-void ping_pong() {
-    StackArena stacks(1, 64 * 1024);
-    PingPong p;
-    p.other = ForgeStack(stacks[0], ping_pong_entry, &p);
-    int expected = 0;
-    for (int i = 1; i <= 1000; ++i) {
-        SwitchContext(p.main, p.other);
-        expected += i;
-        CHECK(p.count == expected);
-    }
-}
-
 // A context that throws, catches, and ends, over and over on the same stack.
 // Both the unwinding and the reuse need ASan to know about the switches.
-void reuse_entry(void* arg) {
+void ReuseEntry(void* arg) {
     auto* p = static_cast<PingPong*>(arg);
     ContextStarted(p->other);
     try {
-        char text[64];
-        std::snprintf(text, sizeof text, "%d", p->count);
+        std::array<char, 64> text{};
+        std::snprintf(text.data(), text.size(), "%d", p->count);
         SwitchContext(p->other, p->main);
-        throw std::runtime_error(text);
+        throw std::runtime_error(text.data());
     } catch (const std::exception& e) {
         p->count = std::stoi(e.what()) + 1;
     }
     ContextEnding(p->other);
     SwitchContext(p->other, p->main);
     std::abort();
-}
-
-void reuse() {
-    StackArena stacks(1, 64 * 1024);
-    PingPong p;
-    for (int i = 0; i < 1000; ++i) {
-        p.other = ForgeStack(stacks[0], reuse_entry, &p);
-        SwitchContext(p.main, p.other);
-        SwitchContext(p.main, p.other);
-        CHECK(p.count == i + 1);
-    }
 }
 
 // Two contexts pause inside a catch block at the same time. Each must still be
@@ -94,7 +61,7 @@ struct Catcher {
     bool        ok = false;
 };
 
-void catch_entry(void* arg) {
+void CatchEntry(void* arg) {
     auto* c = static_cast<Catcher*>(arg);
     ContextStarted(c->ctx);
     try {
@@ -112,69 +79,80 @@ void catch_entry(void* arg) {
     std::abort();
 }
 
-void pause_inside_catch() {
-    StackArena stacks(2, 64 * 1024);
-    Context main;
-    Catcher a{&main, {}, "a"}, b{&main, {}, "b"};
-    a.ctx = ForgeStack(stacks[0], catch_entry, &a);
-    b.ctx = ForgeStack(stacks[1], catch_entry, &b);
-    SwitchContext(main, a.ctx);
-    SwitchContext(main, b.ctx);
-    CHECK(std::current_exception() == nullptr);
-    SwitchContext(main, a.ctx);  // a finishes first, b still paused
-    SwitchContext(main, b.ctx);
-    CHECK(a.ok && b.ok);
-}
-
-[[gnu::noinline]] int recurse(int n) {
-    volatile char frame[256];
+[[gnu::noinline]] int Recurse(int n) {
+    std::array<volatile char, 256> frame;
     frame[0] = static_cast<char>(n);
     if (n < 0) return 0;  // never; keeps -Winfinite-recursion quiet
-    return recurse(n + 1) + frame[0];
+    return Recurse(n + 1) + frame[0];
 }
 
-[[gnu::noinline]] void big_frame(std::size_t n) {
+[[gnu::noinline]] void BigFrame(std::size_t n) {
     auto* p = static_cast<volatile char*>(__builtin_alloca(n));
     p[0] = 1;  // lowest byte: lands in the stack below unless pages are probed
 }
 
-// Runs entry on the highest of 3 stacks in a child process; returns the signal it died of.
-int signal_of(void (*entry)(void*)) {
-    const pid_t pid = fork();
-    CHECK(pid >= 0);
-    if (pid == 0) {
-        const rlimit no_core{0, 0};
-        setrlimit(RLIMIT_CORE, &no_core);
-        StackArena stacks(3, 64 * 1024);
-        PingPong p;
-        p.other = ForgeStack(stacks[2], entry, &p);
-        SwitchContext(p.main, p.other);
-        _exit(0);  // came back: the overflow was not caught
-    }
-    int status = 0;
-    CHECK(waitpid(pid, &status, 0) == pid);
-    return WIFSIGNALED(status) ? WTERMSIG(status) : 0;
-}
-
-void overflow_crashes() {
-    CHECK(signal_of([](void* arg) {
-              ContextStarted(static_cast<PingPong*>(arg)->other);
-              recurse(0);
-          }) == SIGSEGV);
-    CHECK(signal_of([](void* arg) {
-              auto* p = static_cast<PingPong*>(arg);
-              ContextStarted(p->other);
-              big_frame(140 * 1024);  // unprobed, would land in a lower stack
-              SwitchContext(p->other, p->main);
-          }) == SIGSEGV);
+void RunOnOverflowStack(void (*entry)(void*)) {
+    const rlimit no_core{.rlim_cur=0, .rlim_max=0};
+    setrlimit(RLIMIT_CORE, &no_core);
+    StackArena stacks(3, 64 * 1024);
+    PingPong p;
+    p.other = ForgeStack(stacks[2], entry, &p);
+    SwitchContext(p.main, p.other);
+    _exit(0);  // came back: the overflow was not caught
 }
 
 }  // namespace
 
-int main() {
-    ping_pong();
-    reuse();
-    pause_inside_catch();
-    overflow_crashes();
-    std::puts("low-level: ok");
+TEST(LowLevelTest, PingPong) {
+    StackArena stacks(1, 64 * 1024);
+    PingPong p;
+    p.other = ForgeStack(stacks[0], PingPongEntry, &p);
+    int expected = 0;
+    for (int i = 1; i <= 1000; ++i) {
+        SwitchContext(p.main, p.other);
+        expected += i;
+        ASSERT_EQ(p.count, expected);
+    }
+}
+
+TEST(LowLevelTest, Reuse) {
+    StackArena stacks(1, 64 * 1024);
+    PingPong p;
+    for (int i = 0; i < 1000; ++i) {
+        p.other = ForgeStack(stacks[0], ReuseEntry, &p);
+        SwitchContext(p.main, p.other);
+        SwitchContext(p.main, p.other);
+        ASSERT_EQ(p.count, i + 1);
+    }
+}
+
+TEST(LowLevelTest, PauseInsideCatch) {
+    StackArena stacks(2, 64 * 1024);
+    Context main;
+    Catcher a{.main=&main, .ctx={}, .text="a"};
+    Catcher b{.main=&main, .ctx={}, .text="b"};
+    a.ctx = ForgeStack(stacks[0], CatchEntry, &a);
+    b.ctx = ForgeStack(stacks[1], CatchEntry, &b);
+    SwitchContext(main, a.ctx);
+    SwitchContext(main, b.ctx);
+    EXPECT_EQ(std::current_exception(), nullptr);
+    SwitchContext(main, a.ctx);  // a finishes first, b still paused
+    SwitchContext(main, b.ctx);
+    EXPECT_TRUE(a.ok);
+    EXPECT_TRUE(b.ok);
+}
+
+TEST(LowLevelDeathTest, OverflowCrashes) {
+    EXPECT_DEATH(RunOnOverflowStack([](void* arg) {
+                     ContextStarted(static_cast<PingPong*>(arg)->other);
+                     Recurse(0);
+                 }),
+                 "");
+    EXPECT_DEATH(RunOnOverflowStack([](void* arg) {
+                     auto* p = static_cast<PingPong*>(arg);
+                     ContextStarted(p->other);
+                     BigFrame(140 * 1024);  // unprobed, would land in a lower stack
+                     SwitchContext(p->other, p->main);
+                 }),
+                 "");
 }

@@ -28,6 +28,9 @@ target_sources(tinyio_next
 
 target_compile_features(tinyio_next PUBLIC cxx_std_23)
 
+target_compile_options(tinyio_next PUBLIC
+        "$<$<COMPILE_LANGUAGE:CXX>:-fstack-clash-protection>")
+
 target_link_libraries(tinyio_next
         PRIVATE
         "$<BUILD_INTERFACE:tinyio::warnings>")

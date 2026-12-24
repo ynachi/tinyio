@@ -1,12 +1,10 @@
-add_executable(tinyio_next_low_level_test
+function(tinyio_next_add_test name)
+    cmake_parse_arguments(ARG "" "" "LIBS" ${ARGN})
+    add_executable(${name} ${ARG_UNPARSED_ARGUMENTS})
+    target_link_libraries(${name} PRIVATE tinyio::next ${ARG_LIBS} GTest::gtest GTest::gtest_main tinyio::warnings)
+    gtest_discover_tests(${name} DISCOVERY_TIMEOUT 60 PROPERTIES TIMEOUT 120)
+endfunction()
+
+tinyio_next_add_test(tinyio_next_low_level_tests
         low_level_test.cpp
 )
-
-target_link_libraries(tinyio_next_low_level_test
-        PRIVATE
-        tinyio::next
-        tinyio::warnings
-)
-
-add_test(NAME tinyio_next_low_level_test COMMAND tinyio_next_low_level_test)
-set_tests_properties(tinyio_next_low_level_test PROPERTIES TIMEOUT 120)
