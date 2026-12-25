@@ -14,7 +14,7 @@ namespace tinyio::next {
 
 namespace {
 
-// Where switch_stack (context.S) leaves things, in 8-byte words from sp.
+// Where SwitchStack (context.S) leaves things, in 8-byte words from sp.
 #if defined(__x86_64__)
 // r15  r14  r13  r12  rbx  rbp  return address
 constexpr int frame_words = 7;

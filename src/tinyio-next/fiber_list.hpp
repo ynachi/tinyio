@@ -22,9 +22,6 @@ public:
     FiberList& operator=(FiberList&&) = delete;
 
     void PushBack(Fiber* f) noexcept {
-        TINYIO_CHECK(f != nullptr && f->next == nullptr)
-            << "Only a detached fiber should be pushed to a new list";
-
         PushFront(f);
         tail_ = f;
     }

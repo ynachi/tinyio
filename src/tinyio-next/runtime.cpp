@@ -2,22 +2,45 @@
 
 #include <algorithm>
 #include <cassert>
+#include <cerrno>
 #include <cstddef>
+#include <cstdio>
 #include <stop_token>
+#include <system_error>
+
 #include <liburing.h>
+#include <liburing/io_uring.h>
 
 #include "tinyio/check.hpp"
 
 #include "tinyio-next/context.hpp"
 #include "tinyio-next/fiber.hpp"
-#include "tinyio-next/todo.hpp"
+#include "tinyio-next/result.hpp"
+#include "tinyio-next/uring.hpp"
 
 namespace tinyio::next {
 
-// Step 5
+namespace {
 
-Runtime::Runtime(RuntimeConfig config)
-    : stacks_(config.max_fibers, config.stack_size), fibers_(config.max_fibers), ring_(config.ring_cfg) {
+int SubmitRing(io_uring& ring, bool blocking) noexcept {
+    if (blocking) {
+        return io_uring_submit_and_wait(&ring, 1);
+    }
+    int rc = 0;
+    do {
+        rc = io_uring_submit_and_get_events(&ring);
+    } while (rc == -EINTR);
+    return rc;
+}
+
+bool IsTransient(int rc) { return rc == -EINTR || rc == -EBUSY || rc == -EAGAIN; }
+
+}  // namespace
+
+Runtime::Runtime(UringID id, RuntimeConfig config)
+    : stacks_(config.max_fibers, config.stack_size),
+      fibers_(config.max_fibers),
+      ring_(config.ring_cfg, id) {
     for (std::size_t i = 0; i < config.max_fibers; ++i) {
         fibers_[i].stack = stacks_[i];
         fibers_[i].rt = this;
@@ -29,6 +52,7 @@ Runtime::Runtime(RuntimeConfig config)
 // TODO: ynachi - come back to this
 Runtime::~Runtime() {
     TINYIO_CHECK(current_ == nullptr) << "Cannot destroy Runtime from inside a running fiber";
+    TINYIO_CHECK(in_flight_io_ == 0) << "Runtime destroyed with in-flight I/O operations";
     TINYIO_CHECK(live_fibers_ == 0)
         << "Runtime destroyed while fibers are still alive (did you forget Run()?)";
 }
@@ -53,48 +77,58 @@ bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
 }
 
 void Runtime::Run(std::stop_token st) {
+    TINYIO_CHECK(current_ == nullptr) << "Cannot call Run() from inside a running fiber";
     // activate the ring first
     ring_.Activate();
 
+    std::stop_callback on_stop(st, [this] { ring_.Wake(); });
+
     // TODO: ynachi - set CPU affinity and ring owner thread here if needed
-    // IO uring, and stop things. TODO later. for now, use wile true
+    for (;;) {
+        ResumeReadyFibers(k_max_resume_per_tick);
 
-    while ((st.stop_possible() && !st.stop_requested()) || live_fibers_ > 0) {
-        // do io uring things
-        assert((live_fibers_ == 0 || !ready_.Empty()) &&
-               "Deadlock: live fibers exist, but none are ready");
-
-        if (!ready_.Empty() or io_uring_cq_ready(&ring_.raw) > 0) {
-            int rc = io_uring_submit_and_get_events(&ring_.raw);
-            if (rc < 0) {
-                // TODO: ynachi - log error
-            } else {
-                // TODO: ynachi - debug log the number of submitted
-            }
-        } else {
-            // wait here
-            if (int rc = io_uring_submit_and_wait(&ring_.raw, 1); rc < 0) {
-                // todo: log error
-            }
+        // Read the stop token once so ther everything bellow agree
+        const bool may_get_work = st.stop_possible() && !st.stop_requested();
+        if (live_fibers_ == 0 && !may_get_work && !ring_.wake_armed) {
+            break;
         }
 
-        struct io_uring_cqe *cqe;
-		unsigned int head;
-		unsigned int count = 0;
+        assert((live_fibers_ == 0 || !ready_.Empty() || in_flight_io_ > 0) &&
+               "Deadlock: live fibers exist, but none are ready and no I/O is in flight");
 
-		io_uring_for_each_cqe(&ring_.raw, head, cqe) {
-		    // TODO: check user data for cancel (I am not sure)
-			// Check event fd for shutdown ? not sure either
-			// TODO: get op from user data and set result ?
-			++count;
-		}
+        const auto nothing_todo = [this] {
+            return ready_.Empty() && io_uring_cq_ready(&ring_.raw) == 0;
+        };
 
-		if (count > 0) {
-			io_uring_cq_advance(&ring_.raw, count);
-		}
+        // Never sleep without a wake read in flight if stop can still arrive
+        bool should_block = nothing_todo();
+        if (should_block and may_get_work) {
+            should_block = ArmWake() && nothing_todo();
+        }
+        const bool needs_submit = should_block || io_uring_sq_ready(&ring_.raw) > 0 ||
+                                  in_flight_io_ > 0 || io_uring_cq_has_overflow(&ring_.raw);
+        const int rc = needs_submit ? SubmitRing(ring_.raw, should_block) : 0;
+        ReapCqes();
 
-        ResumeReadyFibers(k_max_resume_per_tick);
+        TINYIO_CHECK(rc >= 0 || IsTransient(rc))
+            << "io_uring submit failed " << ErrorMessage(static_cast<std::errc>(-rc));
     }
+}
+
+bool Runtime::ArmWake() noexcept {
+    if (ring_.wake_armed) {
+        return true;
+    }
+
+    auto sqes = ReserveSqes<1>();
+    if (!sqes) {
+        return false;  // busy ring: stay awake and retry at the next tick
+    }
+    io_uring_sqe* sqe = (*sqes)[0];
+    io_uring_prep_read(sqe, ring_.wake_fd, &ring_.wake_buf, sizeof(ring_.wake_buf), 0);
+    io_uring_sqe_set_data(sqe, nullptr);
+    ring_.wake_armed = true;
+    return true;
 }
 
 void Runtime::ResumeReadyFibers(std::size_t max) noexcept {
@@ -118,6 +152,7 @@ void Runtime::Resume(Fiber* f) noexcept {
     assert(current_ == nullptr && "Resume must only be called from the scheduler");
     assert(f != nullptr && f->rt == this);
     assert(!f->done && "Cannot resume a completed fiber");
+    assert(f->pending_cqes == 0 && "Cannot resume a fiber with pending CQEs");
     assert(f->next == nullptr && "Cannot resume a fiber still linked in a list");
 
     current_ = f;
@@ -136,9 +171,10 @@ void Runtime::Suspend() noexcept {
 
 void Runtime::Recycle(Fiber* f) noexcept {
     assert(current_ == nullptr && "Recycle must only be called from the scheduler");
-    assert(!f->fn && "FiberMain must release the captures");
     assert(f != nullptr && f->rt == this);
+    assert(!f->fn && "FiberMain must release the captures");
     assert(f->done && "Cannot recycle a fiber before it finishes");
+    assert(f->pending_cqes == 0 && "Cannot recycle a fiber with pending CQEs");
     assert(f->next == nullptr && "Cannot recycle a fiber still linked in a list");
     assert(live_fibers_ > 0);
 
@@ -150,10 +186,63 @@ void Runtime::Recycle(Fiber* f) noexcept {
     assert(pool_.Size() + live_fibers_ == fibers_.size());
 }
 
-// Step 7
+std::size_t Runtime::ReapCqes() noexcept {
+    unsigned head = 0;
+    io_uring_cqe* cqe = nullptr;
+    unsigned reaped = 0;
 
-Result<unsigned> Runtime::Read(int, void*, unsigned, off_t) { todo("Runtime::read"); }
-Result<unsigned> Runtime::Write(int, const void*, unsigned, off_t) { todo("Runtime::write"); }
-Result<void> Runtime::Fdatasync(int) { todo("Runtime::fdatasync"); }
+    io_uring_for_each_cqe(&ring_.raw, head, cqe) {
+        ++reaped;
+
+        auto* waiter = static_cast<IoWaiter*>(io_uring_cqe_get_data(cqe));
+        if (waiter == nullptr) {
+            // Internal runtime wakeup (stop_token eventfd).
+            ring_.wake_armed = false;
+            continue;
+        }
+
+        assert(in_flight_io_ > 0);
+        --in_flight_io_;
+
+        waiter->res = cqe->res;
+        waiter->flags = cqe->flags;
+
+        Fiber* f = waiter->fiber;
+        assert(f != nullptr && f->rt == this);
+        assert(f != current_ && "Rule 2/6 violation: running fiber cannot receive a CQE");
+        assert(f->pending_cqes > 0);
+
+        if (--f->pending_cqes == 0) {
+            ready_.PushBack(f);
+        }
+    }
+
+    io_uring_cq_advance(&ring_.raw, reaped);  // single release-store advances CQ head
+    return reaped;
+}
+
+Result<void> Runtime::EnsureSqSpace(unsigned n) noexcept {
+    assert(n > 0);
+    if (n > ring_.raw.sq.ring_entries) [[unlikely]] {
+        return Err(std::errc::invalid_argument);
+    }
+    if (io_uring_sq_space_left(&ring_.raw) >= n) [[likely]] {
+        return {};
+    }
+
+    int rc = 0;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        do {
+            rc = io_uring_submit(&ring_.raw);
+        } while (rc == -EINTR);
+
+        if (io_uring_sq_space_left(&ring_.raw) >= n) {
+            return {};
+        }
+        ReapCqes();
+    }
+
+    return Errno(rc < 0 ? -rc : EBUSY);
+}
 
 }  // namespace tinyio::next

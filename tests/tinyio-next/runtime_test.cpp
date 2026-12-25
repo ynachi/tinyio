@@ -1,8 +1,12 @@
 #include "tinyio-next/runtime.hpp"
 
+#include <chrono>
 #include <cstddef>
+#include <latch>
 #include <memory>
+#include <stop_token>
 #include <string_view>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -11,7 +15,7 @@
 using namespace tinyio::next;
 
 TEST(RuntimeTest, BasicRunToCompletion) {
-    Runtime rt;
+    Runtime rt(UringID{0});
     int count = 0;
     bool ok = rt.Spawn([&] {
         for (int i = 0; i < 10; ++i) {
@@ -24,7 +28,7 @@ TEST(RuntimeTest, BasicRunToCompletion) {
 }
 
 TEST(RuntimeTest, NestedSpawn) {
-    Runtime rt({.max_fibers = 16});
+    Runtime rt(UringID{0}, {.max_fibers = 16});
     bool a_done = false;
     bool b_done = false;
 
@@ -41,7 +45,7 @@ TEST(RuntimeTest, NestedSpawn) {
 }
 
 TEST(RuntimeTest, YieldFairnessFifo) {
-    Runtime rt({.max_fibers = 16});
+    Runtime rt(UringID{0}, {.max_fibers = 16});
     std::vector<std::string_view> log;
 
     ASSERT_TRUE(rt.Spawn([&] {
@@ -64,7 +68,7 @@ TEST(RuntimeTest, YieldFairnessFifo) {
 TEST(RuntimeTest, FibersExceedingTickBatchAllComplete) {
     // Exceeds k_max_resume_per_tick (256), spanning multiple Run() ticks.
     constexpr std::size_t k_fiber_count = 600;
-    Runtime rt({.max_fibers = k_fiber_count});
+    Runtime rt(UringID{0}, {.max_fibers = k_fiber_count});
     // Per-fiber progress: 0 = never ran, 1 = yielded without resuming, 2 = completed.
     std::vector<int> steps(k_fiber_count, 0);
 
@@ -83,7 +87,7 @@ TEST(RuntimeTest, FibersExceedingTickBatchAllComplete) {
 }
 
 TEST(RuntimeTest, PoolExhaustionAndRecycling) {
-    Runtime rt({.max_fibers = 4});
+    Runtime rt(UringID{0}, {.max_fibers = 4});
 
     int ran = 0;
     for (int i = 0; i < 4; ++i) {
@@ -111,7 +115,7 @@ TEST(RuntimeTest, PoolExhaustionAndRecycling) {
 }
 
 TEST(RuntimeTest, RaiiCaptureRelease) {
-    Runtime rt({.max_fibers = 4});
+    Runtime rt(UringID{0}, {.max_fibers = 4});
 
     auto shared = std::make_shared<int>(42);
     std::weak_ptr<int> weak = shared;
@@ -136,7 +140,95 @@ TEST(RuntimeTest, RaiiCaptureRelease) {
 }
 
 TEST(RuntimeDeathTest, SpawnEmptyFunctionAborts) {
-    Runtime rt({.max_fibers = 4});
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     EXPECT_DEATH((void)rt.Spawn({}), "Cannot spawn an empty function");
     EXPECT_DEATH((void)rt.Spawn(nullptr), "Cannot spawn an empty function");
+}
+
+TEST(RuntimeDeathTest, RunInsideFiberAborts) {
+    EXPECT_DEATH(
+        {
+            Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+            (void)rt.Spawn([&] { rt.Run({}); });
+            rt.Run({});
+        },
+        "Cannot call Run\\(\\) from inside a running fiber");
+}
+
+TEST(RuntimeTest, StopTokenWakesIdleRun) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::stop_source ss;
+
+    std::jthread stopper([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+    });
+
+    rt.Run(ss.get_token());
+    EXPECT_TRUE(ss.stop_requested());
+}
+
+TEST(RuntimeTest, StopTokenAlreadyRequestedReturnsImmediately) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::stop_source ss;
+    ss.request_stop();
+
+    rt.Run(ss.get_token());
+    EXPECT_TRUE(ss.stop_requested());
+}
+
+TEST(RuntimeTest, StopTokenDrainsLiveFibersBeforeExit) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::stop_source ss;
+    int steps = 0;
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        ++steps;
+        ss.request_stop();
+        rt.Yield();
+        ++steps;
+    }));
+
+    rt.Run(ss.get_token());
+    EXPECT_EQ(steps, 2);
+}
+
+TEST(RuntimeTest, StopTokenShutdownDrainsThousandsOfFibers) {
+    constexpr std::size_t k_fiber_count = 4000;
+    Runtime rt(UringID{0}, {.max_fibers = k_fiber_count, .ring_cfg = {.sq_entries = 256}});
+    std::stop_source ss;
+    std::stop_token st = ss.get_token();
+
+    std::latch all_started(static_cast<std::ptrdiff_t>(k_fiber_count));
+    std::vector<int> completed(k_fiber_count, 0);
+    auto live_token = std::make_shared<int>(1);
+    std::weak_ptr<int> weak_token = live_token;
+
+    for (std::size_t i = 0; i < k_fiber_count; ++i) {
+        ASSERT_TRUE(rt.Spawn([&rt, st, &all_started, &completed, i, hold = live_token] {
+            (void)hold;
+            all_started.count_down();
+            while (!st.stop_requested()) {
+                rt.Yield();
+            }
+            // Exercise draining across multiple ticks after stop is requested.
+            rt.Yield();
+            completed[i] = 1;
+        }));
+    }
+    live_token.reset();
+    ASSERT_EQ(weak_token.use_count(), static_cast<long>(k_fiber_count));
+
+    std::jthread stopper([&] {
+        all_started.wait();
+        ss.request_stop();
+    });
+
+    rt.Run(st);
+
+    EXPECT_TRUE(st.stop_requested());
+    EXPECT_EQ(weak_token.use_count(), 0);
+    for (std::size_t i = 0; i < k_fiber_count; ++i) {
+        EXPECT_EQ(completed[i], 1) << "fiber " << i;
+    }
 }

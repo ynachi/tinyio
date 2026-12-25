@@ -75,12 +75,12 @@ struct Context {
 };
 
 // Makes an empty stack look like a suspended context: the first switch to the
-// result calls entry(arg). `entry` must call context_started first, and
-// context_ending before its last switch. It must never return: there is no
+// result calls entry(arg). `entry` must call ContextStarted first, and
+// ContextEnding before its last switch. It must never return: there is no
 // caller below it.
 Context ForgeStack(Stack stack, void (*entry)(void*), void* arg);
 
-// context.S. Call switch_context instead.
+// context.S. Call SwitchContext instead.
 extern "C" void SwitchStack(void** save_sp, void* load_sp) noexcept;
 
 // `self` has just gained control.

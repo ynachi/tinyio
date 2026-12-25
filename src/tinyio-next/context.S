@@ -1,4 +1,4 @@
-// Stack switching, one version per architecture. forge_stack in context.cpp
+// Stack switching, one version per architecture. ForgeStack in context.cpp
 // must match the save layout used here.
 
 #if defined(__x86_64__)
@@ -7,7 +7,7 @@
     .intel_syntax noprefix
     .text
 
-// void switch_stack(void** save_sp /*rdi*/, void* load_sp /*rsi*/)
+// void SwitchStack(void** save_sp /*rdi*/, void* load_sp /*rsi*/)
 //
 // Only callee-saved registers: the compiler already assumes that a call may
 // destroy the others. The floating-point control words (mxcsr, x87) are also
@@ -33,7 +33,7 @@ SwitchStack:
     ret                     // pops the OTHER context's return address
     .size SwitchStack, . - SwitchStack
 
-// First code to run on a forged stack. forge_stack put arg in r12 and entry
+// First code to run on a forged stack. ForgeStack put arg in r12 and entry
 // in r13. rsp == top here, so it is 16-byte aligned, as `call` requires.
     .globl ContextEntry
     .type  ContextEntry, @function
@@ -52,7 +52,7 @@ ContextEntry:
 // ------------------------------------------------------------- AArch64 AAPCS64
     .text
 
-// void switch_stack(void** save_sp /*x0*/, void* load_sp /*x1*/)
+// void SwitchStack(void** save_sp /*x0*/, void* load_sp /*x1*/)
 //
 // Two differences from x86-64:
 //   - The return address is in a register (x30, "lr"), not on the stack, so
@@ -94,7 +94,7 @@ SwitchStack:
     ret                         // jumps to the OTHER context's x30
     .size SwitchStack, . - SwitchStack
 
-// First code to run on a forged stack. forge_stack put arg in x19 and entry
+// First code to run on a forged stack. ForgeStack put arg in x19 and entry
 // in x20. sp == top here.
     .globl ContextEntry
     .type  ContextEntry, %function
@@ -109,7 +109,7 @@ ContextEntry:
     .size ContextEntry, . - ContextEntry
 
 #else
-#error "switch_stack is not implemented for this architecture"
+#error "SwitchStack is not implemented for this architecture"
 #endif
 
     .section .note.GNU-stack, "", %progbits

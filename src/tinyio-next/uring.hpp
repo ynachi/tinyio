@@ -1,96 +1,107 @@
 #pragma once
 
-#include <print>
+#include <sys/eventfd.h>
+#include <unistd.h>
+
+#include <cerrno>
+#include <cstdint>
 #include <system_error>
+#include <thread>
+
 #include <liburing.h>
+#include <liburing/io_uring.h>
+
+#include "tinyio/check.hpp"
+
+#include "tinyio-next/fiber.hpp"
 
 namespace tinyio::next {
-    enum class UringID : std::uint16_t {};
+struct IoWaiter {
+    Fiber* fiber = nullptr;
+    std::int32_t res = 0;
+    std::uint32_t flags = 0;
+};
 
-    /// These are mandatory base flags
-    inline constexpr unsigned k_uring_base_flags = IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED |
-                                                   IORING_SETUP_NO_SQARRAY | IORING_SETUP_SUBMIT_ALL;
+enum class UringID : std::uint16_t {};
 
-    /// Default io uring flag
-    inline constexpr unsigned k_uring_default_additional_flag =
-        IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN | IORING_SETUP_TASKRUN_FLAG;
+/// These are mandatory base flags
+inline constexpr unsigned k_uring_flags = IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED |
+                                          IORING_SETUP_NO_SQARRAY | IORING_SETUP_SUBMIT_ALL |
+                                          IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
+                                          IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
 
-    struct RingConfig {
-        /// Additional flags passed to io_uring
-        unsigned additional_uring_flags = k_uring_default_additional_flag;
+struct RingConfig {
+    std::uint32_t sq_entries = 1024;
+    std::uint32_t cq_entries = 16384;
+};
 
-        /// Number of submission queue entries requested from io_uring. The kernel
-        /// sizes the completion queue to 2x the submission queue automatically.
-        std::uint32_t sq_entries = 16384;
+namespace detail {
+struct Uring {
+    io_uring raw{};
+    // Give an id to the ring
+    UringID id{0};
+    std::thread::id owner_thread{};
+    int wake_fd{-1};
+    std::uint64_t wake_buf{0};
+    bool wake_armed{false};
+    bool activated{false};
 
-        std::uint32_t sq_thread_idle_ms = 2000;
-        // -1 means don't pin to a specific CPU
-        int sq_thread_cpu = -1;
+    Uring(const Uring&) = delete;
+    Uring& operator=(const Uring&) = delete;
+    Uring(Uring&&) = delete;
+    Uring& operator=(Uring&&) = delete;
 
-    };
+    ~Uring() noexcept {
+        io_uring_queue_exit(&raw);
+        if (wake_fd >= 0) {
+            ::close(wake_fd);
+        }
+    }
 
-    namespace detail {
-    struct Uring {
-        io_uring raw{};
-        // Give an id to the ring
-        UringID id{0};
-        bool activated{false};
+    // Create a Ring without enabling it. This allow the ring to be constructed on the main thread
+    // while the event loop can run in a separated thread
+    explicit Uring(const RingConfig& cfg, UringID ring_id) : id(ring_id) {
+        io_uring_params params{};
+        // disable the ring first (kUringBaseFlags already includes IORING_SETUP_R_DISABLED)
+        params.flags |= k_uring_flags;
+        params.cq_entries = cfg.cq_entries;
 
-        Uring(const Uring&) = delete;
-        Uring& operator=(const Uring&) = delete;
-        Uring(Uring&&) = delete;
-        Uring& operator=(Uring&&) = delete;
-
-        ~Uring() noexcept {
-            io_uring_queue_exit(&raw);
+        wake_fd = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+        if (wake_fd < 0) {
+            throw std::system_error(errno, std::generic_category(), "eventfd failed");
         }
 
-        // Create a Ring without enabling it. This allow the ring to be constructed on the main thread
-        // while the event loop can run in a separated thread
-        explicit Uring(const RingConfig& cfg) {
-            io_uring_params params{};
+        if (const int rc = io_uring_queue_init_params(cfg.sq_entries, &raw, &params); rc < 0) {
+            ::close(wake_fd);
+            wake_fd = -1;
+            throw std::system_error(-rc, std::generic_category(),
+                                    "io_uring_queue_init_params failed");
+        }
+    }
 
-            // disable the ring first (kUringBaseFlags already includes IORING_SETUP_R_DISABLED)
-            params.flags |= k_uring_base_flags | cfg.additional_uring_flags;
+    // Thread-safe wakeup for cross-thread stop_token callbacks.
+    void Wake() const noexcept {
+        constexpr std::uint64_t one = 1;
+        ssize_t n = 0;
+        do {
+            n = ::write(wake_fd, &one, sizeof(one));
+        } while (n < 0 && errno == EINTR);
+    }
 
-            // Safely configure SQPOLL if requested
-            if (params.flags & IORING_SETUP_SQPOLL) {
-                params.sq_thread_idle = cfg.sq_thread_idle_ms;
-                if (cfg.sq_thread_cpu >= 0) {
-                    params.flags |= IORING_SETUP_SQ_AFF;
-                    params.sq_thread_cpu = static_cast<std::uint32_t>(cfg.sq_thread_cpu);
-                }
-            }
-
-            // Throw on incompatible things, we allow exceptions on initializations
-            if ((params.flags & IORING_SETUP_SQPOLL) && (params.flags & IORING_SETUP_DEFER_TASKRUN)) {
-	            throw std::system_error(EINVAL, std::generic_category(),
-                                        "IORING_SETUP_DEFER_TASKRUN and IORING_SETUP_SQPOLL are not compatible");
-            }
-
-            if (const int rc = io_uring_queue_init_params(cfg.sq_entries, &raw, &params); rc < 0) {
-                throw std::system_error(-rc, std::generic_category(), "io_uring_queue_init_params faild");
-            }
-
-            // setup the wakep eventfd here (for std::stop_token to properly work)
-
+    void Activate() {
+        if (activated) {
+            TINYIO_CHECK(owner_thread == std::this_thread::get_id())
+                << "Cannot run ring from a different thread than the one that activated it";
+            return;
         }
 
-        void Activate() {
-            if (activated) {
-                std::println("[Warning] the ring is already activated");
-                return;
-            }
-
-            if (const int rc =
-                    io_uring_register(static_cast<unsigned int>(raw.ring_fd),
-                                      static_cast<unsigned int>(IORING_REGISTER_ENABLE_RINGS), nullptr, 0);
-                rc < 0) {
-                throw std::system_error(-rc, std::generic_category(), "failed to activate ring");
-            }
-
-            activated = true;
+        if (const int rc = io_uring_enable_rings(&raw); rc < 0) {
+            throw std::system_error(-rc, std::generic_category(), "failed to activate ring");
         }
-    };
-    }  // namespace detail
+
+        owner_thread = std::this_thread::get_id();
+        activated = true;
+    }
+};
+}  // namespace detail
 }  // namespace tinyio::next
