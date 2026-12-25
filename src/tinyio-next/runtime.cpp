@@ -33,15 +33,15 @@ Runtime::~Runtime() {
 }
 
 bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
-    TINYIO_CHECK(static_cast<bool>(fn)) << "Cannot spawn an empty function";
+    TINYIO_CHECK(fn) << "Cannot spawn an empty function";
     // Get a fiber from the pool, remember stack_[i] is linked to fibers_[i]
     // So no need to separately try to get a stack frame
     Fiber* f = pool_.PopFront();
-    assert(!f->done && "We should not be able to pop a running fiber");
     if (f == nullptr) {
         // the is no more space left in the pool
         return false;
     }
+    assert(!f->done && "We should not be able to pop a running fiber");
 
     f->fn = std::move(fn);
     f->ctx = ForgeStack(f->stack, FiberMain, f);
@@ -115,8 +115,8 @@ void Runtime::Recycle(Fiber* f) noexcept {
 
 // Step 7
 
-Result<unsigned> Runtime::read(int, void*, unsigned, off_t) { todo("Runtime::read"); }
-Result<unsigned> Runtime::write(int, const void*, unsigned, off_t) { todo("Runtime::write"); }
-Result<void> Runtime::fdatasync(int) { todo("Runtime::fdatasync"); }
+Result<unsigned> Runtime::Read(int, void*, unsigned, off_t) { todo("Runtime::read"); }
+Result<unsigned> Runtime::Write(int, const void*, unsigned, off_t) { todo("Runtime::write"); }
+Result<void> Runtime::Fdatasync(int) { todo("Runtime::fdatasync"); }
 
 }  // namespace tinyio::next

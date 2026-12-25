@@ -54,9 +54,9 @@ public:
 
     // --- Step 7: I/O, fiber only. A short read or write is a success. ---
 
-    [[nodiscard]] Result<unsigned> read(int fd, void* buf, unsigned len, off_t offset);
-    [[nodiscard]] Result<unsigned> write(int fd, const void* buf, unsigned len, off_t offset);
-    [[nodiscard]] Result<void> fdatasync(int fd);
+    [[nodiscard]] Result<unsigned> Read(int fd, void* buf, unsigned len, off_t offset);
+    [[nodiscard]] Result<unsigned> Write(int fd, const void* buf, unsigned len, off_t offset);
+    [[nodiscard]] Result<void> Fdatasync(int fd);
 
 private:
     friend void FiberMain(void*) noexcept;  // calls suspend() one last time

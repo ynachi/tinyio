@@ -49,7 +49,6 @@ TEST(FiberListTest, SizeIsCorrect) {
     ASSERT_TRUE(list.Empty());
 }
 
-
 TEST(FiberListTest, PushBackIsFifo) {
     Fiber a{};
     Fiber b{};

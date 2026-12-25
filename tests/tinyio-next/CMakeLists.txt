@@ -6,5 +6,7 @@ function(tinyio_next_add_test name)
 endfunction()
 
 tinyio_next_add_test(tinyio_next_low_level_tests
-        low_level_test.cpp fiber_list_test.cpp
+        low_level_test.cpp
+        fiber_list_test.cpp
+        runtime_test.cpp
 )
