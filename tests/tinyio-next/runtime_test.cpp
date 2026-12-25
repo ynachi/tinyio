@@ -1,11 +1,20 @@
 #include "tinyio-next/runtime.hpp"
 
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
+#include <cstdlib>
 #include <latch>
+#include <limits>
 #include <memory>
 #include <stop_token>
+#include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <utility>
 #include <vector>
@@ -13,6 +22,10 @@
 #include <gtest/gtest.h>
 
 using namespace tinyio::next;
+
+static_assert(noexcept(std::declval<Runtime&>().Read(0, nullptr, 0, std::uint64_t{0})));
+static_assert(noexcept(std::declval<Runtime&>().Write(0, nullptr, 0, std::uint64_t{0})));
+static_assert(noexcept(std::declval<Runtime&>().Fdatasync(0)));
 
 TEST(RuntimeTest, BasicRunToCompletion) {
     Runtime rt(UringID{0});
@@ -231,4 +244,124 @@ TEST(RuntimeTest, StopTokenShutdownDrainsThousandsOfFibers) {
     for (std::size_t i = 0; i < k_fiber_count; ++i) {
         EXPECT_EQ(completed[i], 1) << "fiber " << i;
     }
+}
+
+TEST(RuntimeTest, FileWriteFdatasyncAndReadAtOffset) {
+    std::string tmpl = "/tmp/tinyio_next_io_test_XXXXXX";
+    const int fd = ::mkstemp(tmpl.data());
+    ASSERT_GE(fd, 0);
+    struct TempFileGuard {
+        int fd;
+        std::string path;
+        ~TempFileGuard() {
+            ::close(fd);
+            ::unlink(path.c_str());
+        }
+    } cleanup{.fd = fd, .path = tmpl};
+
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    constexpr std::string_view k_first = "header-block";
+    constexpr std::string_view k_second = "wal-payload-at-4k";
+    constexpr std::uint64_t k_second_offset = 4096;
+
+    std::string read_first(k_first.size(), '\0');
+    std::string read_second(k_second.size(), '\0');
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto w1 = rt.Write(fd, k_first.data(), static_cast<unsigned>(k_first.size()), 0);
+        ASSERT_TRUE(w1.has_value());
+        EXPECT_EQ(*w1, k_first.size());
+
+        auto w2 =
+            rt.Write(fd, k_second.data(), static_cast<unsigned>(k_second.size()), k_second_offset);
+        ASSERT_TRUE(w2.has_value());
+        EXPECT_EQ(*w2, k_second.size());
+
+        auto sync_res = rt.Fdatasync(fd);
+        ASSERT_TRUE(sync_res.has_value());
+
+        auto r1 = rt.Read(fd, read_first.data(), static_cast<unsigned>(read_first.size()), 0);
+        ASSERT_TRUE(r1.has_value());
+        EXPECT_EQ(*r1, read_first.size());
+
+        auto r2 = rt.Read(fd, read_second.data(), static_cast<unsigned>(read_second.size()),
+                          k_second_offset);
+        ASSERT_TRUE(r2.has_value());
+        EXPECT_EQ(*r2, read_second.size());
+    }));
+
+    rt.Run({});
+    EXPECT_EQ(read_first, k_first);
+    EXPECT_EQ(read_second, k_second);
+}
+
+TEST(RuntimeTest, PipeReadWriteWithCurrentOffset) {
+    std::array<int, 2> fds{-1, -1};
+    ASSERT_EQ(::pipe2(fds.data(), O_CLOEXEC), 0);
+    struct PipeGuard {
+        std::array<int, 2> fds;
+        ~PipeGuard() {
+            for (const int fd : fds) {
+                if (fd >= 0) {
+                    ::close(fd);
+                }
+            }
+        }
+    } cleanup{.fds = fds};
+
+    constexpr std::uint64_t k_current_pos = std::numeric_limits<std::uint64_t>::max();
+    constexpr std::string_view k_msg = "pipe-via-uint64-max";
+    std::string received(k_msg.size(), '\0');
+
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto r =
+            rt.Read(fds[0], received.data(), static_cast<unsigned>(received.size()), k_current_pos);
+        ASSERT_TRUE(r.has_value());
+        EXPECT_EQ(*r, k_msg.size());
+    }));
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto w = rt.Write(fds[1], k_msg.data(), static_cast<unsigned>(k_msg.size()), k_current_pos);
+        ASSERT_TRUE(w.has_value());
+        EXPECT_EQ(*w, k_msg.size());
+    }));
+
+    rt.Run({});
+    EXPECT_EQ(received, k_msg);
+}
+
+TEST(RuntimeTest, IoErrorPropagatesErrno) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    bool checked = false;
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        std::array<char, 8> buf{};
+        auto r = rt.Read(-1, buf.data(), static_cast<unsigned>(buf.size()), 0);
+        ASSERT_FALSE(r.has_value());
+        EXPECT_EQ(r.error(), std::errc::bad_file_descriptor);
+
+        auto w = rt.Write(-1, buf.data(), static_cast<unsigned>(buf.size()), 0);
+        ASSERT_FALSE(w.has_value());
+        EXPECT_EQ(w.error(), std::errc::bad_file_descriptor);
+
+        auto s = rt.Fdatasync(-1);
+        ASSERT_FALSE(s.has_value());
+        EXPECT_EQ(s.error(), std::errc::bad_file_descriptor);
+        checked = true;
+    }));
+
+    rt.Run({});
+    EXPECT_TRUE(checked);
+}
+
+TEST(RuntimeDeathTest, IoOutsideFiberAborts) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::array<char, 4> buf{};
+    EXPECT_DEATH((void)rt.Read(0, buf.data(), 4, 0),
+                 "I/O must only be called from a running fiber");
+    EXPECT_DEATH((void)rt.Write(1, buf.data(), 4, 0),
+                 "I/O must only be called from a running fiber");
+    EXPECT_DEATH((void)rt.Fdatasync(1), "I/O must only be called from a running fiber");
 }

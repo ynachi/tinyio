@@ -13,14 +13,7 @@
 
 #include "tinyio/check.hpp"
 
-#include "tinyio-next/fiber.hpp"
-
 namespace tinyio::next {
-struct IoWaiter {
-    Fiber* fiber = nullptr;
-    std::int32_t res = 0;
-    std::uint32_t flags = 0;
-};
 
 enum class UringID : std::uint16_t {};
 

@@ -8,10 +8,7 @@
 //   5. A Runtime never moves: fibers point to it.
 //   6. Reserve every SQE before preparing the first one.
 
-#include <sys/types.h>
-
 #include <array>
-#include <cassert>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -53,21 +50,13 @@ public:
     // Fiber only. Lets the other ready fibers run first.
     void Yield() noexcept;
 
-    Result<unsigned> Read(int fd, void* buf, unsigned len, uint64_t offset) {
-        return DoIo([&](io_uring_sqe* sqe) { io_uring_prep_read(sqe, fd, buf, len, offset); });
-    }
+    [[nodiscard]] Result<unsigned> Read(int fd, void* buf, unsigned len,
+                                        std::uint64_t offset) noexcept;
 
-    Result<unsigned> Write(int fd, const void* buf, unsigned len, uint64_t offset) {
-        return DoIo([&](io_uring_sqe* sqe) { io_uring_prep_write(sqe, fd, buf, len, offset); });
-    }
+    [[nodiscard]] Result<unsigned> Write(int fd, const void* buf, unsigned len,
+                                         std::uint64_t offset) noexcept;
 
-    Result<void> Fdatasync(int fd) {
-        auto r = DoIo([&](io_uring_sqe* sqe) { io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC); });
-        if (!r) {
-            return Err(r.error());
-        }
-        return {};
-    }
+    [[nodiscard]] Result<void> Fdatasync(int fd) noexcept;
 
 private:
     friend void FiberMain(void*) noexcept;  // calls suspend() one last time
@@ -80,46 +69,14 @@ private:
     void Suspend() noexcept;          // fiber -> scheduler
     void Recycle(Fiber* f) noexcept;  // done fiber -> pool
     std::size_t ReapCqes() noexcept;
-    Result<void> EnsureSqSpace(unsigned n) noexcept;
+    [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
 
     template <std::size_t N>
-    Result<std::array<io_uring_sqe*, N>> ReserveSqes() noexcept {
-        static_assert(N > 0);
-        if (auto ok = EnsureSqSpace(N); !ok) [[unlikely]] {
-            return std::unexpected(ok.error());
-        }
-        std::array<io_uring_sqe*, N> sqes{};
-        for (std::size_t i = 0; i < N; ++i) {
-            sqes[i] = io_uring_get_sqe(&ring_.raw);
-            assert(sqes[i] != nullptr);
-        }
-        return sqes;
-    }
+    [[nodiscard]] Result<std::array<io_uring_sqe*, N>> ReserveSqes() noexcept;
 
     template <class Prepare>
-    Result<unsigned> DoIo(Prepare prepare) noexcept {
-        assert(current_ != nullptr && "I/O must only be called from a running fiber");
-        auto sqes = ReserveSqes<1>();
-        if (!sqes) {
-            return Err(sqes.error());
-        }
-
-         // lives on this fiber's stack until the CQE arrives
-        IoWaiter waiter{.fiber = current_};
-        io_uring_sqe* sqe = (*sqes)[0];
-        prepare(sqe);
-        io_uring_sqe_set_data(sqe, &waiter);
-
-        ++in_flight_io_;
-        ++current_->pending_cqes;
-        Suspend();
-
-        if (waiter.res < 0) {
-            return Errno(-waiter.res);
-        }
-        return static_cast<unsigned>(waiter.res);
-    }
+    [[nodiscard]] Result<unsigned> DoIo(Prepare prepare) noexcept;
 
     StackArena stacks_;
     std::vector<Fiber> fibers_;  // fibers_[i] owns stack i; never resized

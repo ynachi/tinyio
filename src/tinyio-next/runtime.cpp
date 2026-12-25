@@ -1,10 +1,11 @@
 #include "tinyio-next/runtime.hpp"
 
 #include <algorithm>
+#include <array>
 #include <cassert>
 #include <cerrno>
 #include <cstddef>
-#include <cstdio>
+#include <cstdint>
 #include <stop_token>
 #include <system_error>
 
@@ -21,6 +22,12 @@
 namespace tinyio::next {
 
 namespace {
+
+struct IoWaiter {
+    Fiber* fiber = nullptr;
+    std::int32_t res = 0;
+    std::uint32_t flags = 0;
+};
 
 int SubmitRing(io_uring& ring, bool blocking) noexcept {
     if (blocking) {
@@ -113,6 +120,63 @@ void Runtime::Run(std::stop_token st) {
         TINYIO_CHECK(rc >= 0 || IsTransient(rc))
             << "io_uring submit failed " << ErrorMessage(static_cast<std::errc>(-rc));
     }
+}
+
+template <std::size_t N>
+Result<std::array<io_uring_sqe*, N>> Runtime::ReserveSqes() noexcept {
+    static_assert(N > 0);
+    if (auto ok = EnsureSqSpace(N); !ok) [[unlikely]] {
+        return Err(ok.error());
+    }
+    std::array<io_uring_sqe*, N> sqes{};
+    for (std::size_t i = 0; i < N; ++i) {
+        sqes[i] = io_uring_get_sqe(&ring_.raw);
+        assert(sqes[i] != nullptr);
+    }
+    return sqes;
+}
+
+template <class Prepare>
+Result<unsigned> Runtime::DoIo(Prepare prepare) noexcept {
+    TINYIO_CHECK(current_ != nullptr) << "I/O must only be called from a running fiber";
+    auto sqes = ReserveSqes<1>();
+    if (!sqes) {
+        return Err(sqes.error());
+    }
+
+    // Lives on this fiber's stack until the CQE arrives.
+    IoWaiter waiter{.fiber = current_};
+    io_uring_sqe* sqe = (*sqes)[0];
+    prepare(sqe);
+    io_uring_sqe_set_data(sqe, &waiter);
+
+    ++in_flight_io_;
+    ++current_->pending_cqes;
+    Suspend();
+
+    if (waiter.res < 0) {
+        return Errno(-waiter.res);
+    }
+    return static_cast<unsigned>(waiter.res);
+}
+
+Result<unsigned> Runtime::Read(int fd, void* buf, unsigned len, std::uint64_t offset) noexcept {
+    return DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_read(sqe, fd, buf, len, offset); });
+}
+
+Result<unsigned> Runtime::Write(int fd, const void* buf, unsigned len,
+                                std::uint64_t offset) noexcept {
+    return DoIo(
+        [&](io_uring_sqe* sqe) noexcept { io_uring_prep_write(sqe, fd, buf, len, offset); });
+}
+
+Result<void> Runtime::Fdatasync(int fd) noexcept {
+    auto r = DoIo(
+        [&](io_uring_sqe* sqe) noexcept { io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC); });
+    if (!r) {
+        return Err(r.error());
+    }
+    return {};
 }
 
 bool Runtime::ArmWake() noexcept {
