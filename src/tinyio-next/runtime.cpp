@@ -4,6 +4,7 @@
 #include <cassert>
 #include <cstddef>
 #include <stop_token>
+#include <liburing.h>
 
 #include "tinyio/check.hpp"
 
@@ -16,7 +17,7 @@ namespace tinyio::next {
 // Step 5
 
 Runtime::Runtime(RuntimeConfig config)
-    : stacks_(config.max_fibers, config.stack_size), fibers_(config.max_fibers) {
+    : stacks_(config.max_fibers, config.stack_size), fibers_(config.max_fibers), ring_(config.ring_cfg) {
     for (std::size_t i = 0; i < config.max_fibers; ++i) {
         fibers_[i].stack = stacks_[i];
         fibers_[i].rt = this;
@@ -52,10 +53,46 @@ bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
 }
 
 void Runtime::Run(std::stop_token st) {
+    // activate the ring first
+    ring_.Activate();
+
+    // TODO: ynachi - set CPU affinity and ring owner thread here if needed
     // IO uring, and stop things. TODO later. for now, use wile true
+
     while ((st.stop_possible() && !st.stop_requested()) || live_fibers_ > 0) {
         // do io uring things
-        assert(!ready_.Empty() && "Deadlock: live fibers exist, but none are ready");
+        assert((live_fibers_ == 0 || !ready_.Empty()) &&
+               "Deadlock: live fibers exist, but none are ready");
+
+        if (!ready_.Empty() or io_uring_cq_ready(&ring_.raw) > 0) {
+            int rc = io_uring_submit_and_get_events(&ring_.raw);
+            if (rc < 0) {
+                // TODO: ynachi - log error
+            } else {
+                // TODO: ynachi - debug log the number of submitted
+            }
+        } else {
+            // wait here
+            if (int rc = io_uring_submit_and_wait(&ring_.raw, 1); rc < 0) {
+                // todo: log error
+            }
+        }
+
+        struct io_uring_cqe *cqe;
+		unsigned int head;
+		unsigned int count = 0;
+
+		io_uring_for_each_cqe(&ring_.raw, head, cqe) {
+		    // TODO: check user data for cancel (I am not sure)
+			// Check event fd for shutdown ? not sure either
+			// TODO: get op from user data and set result ?
+			++count;
+		}
+
+		if (count > 0) {
+			io_uring_cq_advance(&ring_.raw, count);
+		}
+
         ResumeReadyFibers(k_max_resume_per_tick);
     }
 }

@@ -18,6 +18,8 @@ public:
     FiberList() = default;
     FiberList(const FiberList&) = delete;
     FiberList& operator=(const FiberList&) = delete;
+    FiberList(FiberList&&) = delete;
+    FiberList& operator=(FiberList&&) = delete;
 
     void PushBack(Fiber* f) noexcept {
         TINYIO_CHECK(f != nullptr && f->next == nullptr)

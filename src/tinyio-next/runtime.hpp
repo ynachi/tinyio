@@ -12,25 +12,22 @@
 #include <sys/types.h>
 
 #include <cstddef>
-#include <expected>
 #include <functional>
 #include <stop_token>
-#include <system_error>
 #include <vector>
 
 #include "tinyio-next/fiber.hpp"
 #include "tinyio-next/fiber_list.hpp"
+#include "tinyio-next/result.hpp"
 #include "tinyio-next/stack_arena.hpp"
+#include "tinyio-next/uring.hpp"
 
 namespace tinyio::next {
-
-template <class T>
-using Result = std::expected<T, std::errc>;
 
 struct RuntimeConfig {
     std::size_t max_fibers = 10'000;
     std::size_t stack_size = 64 * 1024;
-    // Step 6: SQ and CQ sizes.
+    RingConfig ring_cfg{};
 };
 
 class Runtime {
@@ -40,6 +37,8 @@ public:
 
     Runtime(const Runtime&) = delete;
     Runtime& operator=(const Runtime&) = delete;
+    Runtime(Runtime&&) = delete;
+    Runtime& operator=(Runtime&&) = delete;
 
     // --- Step 5: scheduling ---
 
@@ -77,6 +76,7 @@ private:
     Fiber* current_ = nullptr;
     Context scheduler_;
     std::size_t live_fibers_ = 0;
+    detail::Uring ring_;
 
     // Step 6: the ring, and reserve_sqes(n).
 };

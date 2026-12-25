@@ -20,6 +20,8 @@ target_sources(tinyio_next
         context.hpp
         fiber.hpp
         fiber_list.hpp
+        result.hpp
+        uring.hpp
         runtime.hpp
         stack.hpp
         stack_arena.hpp

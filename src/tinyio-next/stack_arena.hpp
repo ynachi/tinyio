@@ -22,6 +22,8 @@ public:
 
     StackArena(const StackArena&) = delete;
     StackArena& operator=(const StackArena&) = delete;
+    StackArena(StackArena&&) = delete;
+    StackArena& operator=(StackArena&&) = delete;
 
     Stack operator[](std::size_t i) const noexcept;
 
