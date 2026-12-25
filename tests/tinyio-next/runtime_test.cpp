@@ -365,3 +365,67 @@ TEST(RuntimeDeathTest, IoOutsideFiberAborts) {
                  "I/O must only be called from a running fiber");
     EXPECT_DEATH((void)rt.Fdatasync(1), "I/O must only be called from a running fiber");
 }
+
+TEST(RuntimeTest, DroppedStopSourceWithArmedWakeExits) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::stop_source ss;
+    std::stop_token st = ss.get_token();
+    std::latch parked(1);
+    char ch = '\0';
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        parked.count_down();
+        ASSERT_TRUE(rt.Read(p[0], &ch, 1, static_cast<std::uint64_t>(-1)).has_value());
+    }));
+
+    std::jthread writer([&parked, w = p[1], owned = std::move(ss)]() mutable {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));  // let Run() arm wake_fd
+        {
+            const auto drop = std::move(owned);  // ~stop_source() without request_stop()
+        }
+        ASSERT_EQ(::write(w, "x", 1), 1);
+    });
+
+    rt.Run(st);
+    writer.join();
+    ::close(p[0]);
+    ::close(p[1]);
+    EXPECT_EQ(ch, 'x');
+}
+
+TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::latch parked(1);
+    bool io_done = false;
+    char ch = '\0';
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        parked.count_down();
+        ASSERT_TRUE(rt.Read(p[0], &ch, 1, static_cast<std::uint64_t>(-1)).has_value());
+        io_done = true;
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        while (!io_done) {
+            rt.Yield();
+        }
+    }));
+
+    std::jthread writer([&parked, w = p[1]] {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_EQ(::write(w, "z", 1), 1);
+    });
+
+    rt.Run({});
+    writer.join();
+    ::close(p[0]);
+    ::close(p[1]);
+    EXPECT_EQ(ch, 'z');
+}

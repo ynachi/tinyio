@@ -44,7 +44,10 @@ public:
     // Schedule this function. It will actually run inside the Run() method
     [[nodiscard]] bool Spawn(std::move_only_function<void()> fn) noexcept;
 
-    // Runs until no fiber is alive and, if st can be stopped, a stop was requested.
+    // Runs until no fiber is alive and st can no longer request a stop (empty token,
+    // stop requested, or all stop_sources destroyed). If Run() is already parked idle
+    // with no live fibers, the caller must call request_stop() before destroying the
+    // last stop_source (~stop_source() does not invoke std::stop_callback).
     void Run(std::stop_token st);
 
     // Fiber only. Lets the other ready fibers run first.

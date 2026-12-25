@@ -35,7 +35,8 @@ int SubmitRing(io_uring& ring, bool blocking) noexcept {
     }
     int rc = 0;
     do {
-        rc = io_uring_submit_and_get_events(&ring);
+        rc = io_uring_sq_ready(&ring) > 0 ? io_uring_submit_and_get_events(&ring)
+                                          : io_uring_submit(&ring);
     } while (rc == -EINTR);
     return rc;
 }
@@ -94,10 +95,16 @@ void Runtime::Run(std::stop_token st) {
     for (;;) {
         ResumeReadyFibers(k_max_resume_per_tick);
 
-        // Read the stop token once so ther everything bellow agree
+        // Read the stop token once so that everything below agrees.
         const bool may_get_work = st.stop_possible() && !st.stop_requested();
-        if (live_fibers_ == 0 && !may_get_work && !ring_.wake_armed) {
-            break;
+        if (live_fibers_ == 0 && !may_get_work) {
+            if (ring_.wake_armed) {
+                ReapCqes();
+            }
+            if (!ring_.wake_armed) {
+                break;
+            }
+            ring_.Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
         }
 
         assert((live_fibers_ == 0 || !ready_.Empty() || in_flight_io_ > 0) &&
@@ -107,14 +114,12 @@ void Runtime::Run(std::stop_token st) {
             return ready_.Empty() && io_uring_cq_ready(&ring_.raw) == 0;
         };
 
-        // Never sleep without a wake read in flight if stop can still arrive
+        // Never sleep without a wake read in flight if stop can still arrive.
         bool should_block = nothing_todo();
-        if (should_block and may_get_work) {
+        if (should_block && may_get_work) {
             should_block = ArmWake() && nothing_todo();
         }
-        const bool needs_submit = should_block || io_uring_sq_ready(&ring_.raw) > 0 ||
-                                  in_flight_io_ > 0 || io_uring_cq_has_overflow(&ring_.raw);
-        const int rc = needs_submit ? SubmitRing(ring_.raw, should_block) : 0;
+        const int rc = SubmitRing(ring_.raw, should_block);
         ReapCqes();
 
         TINYIO_CHECK(rc >= 0 || IsTransient(rc))
