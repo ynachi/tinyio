@@ -11,6 +11,7 @@ target_sources(tinyio_next
         context.cpp
         fiber.cpp
         fixed_buffer.cpp
+        logging.cpp
         net.cpp
         runtime.cpp
         stack_arena.cpp
@@ -19,11 +20,13 @@ target_sources(tinyio_next
         FILE_SET HEADERS
         BASE_DIRS "${PROJECT_SOURCE_DIR}/src"
         FILES
+        check.hpp
         context.hpp
         fd.hpp
         fiber.hpp
         fiber_list.hpp
         fixed_buffer.hpp
+        logging.hpp
         net.hpp
         result.hpp
         uring.hpp
@@ -39,6 +42,9 @@ target_compile_options(tinyio_next PUBLIC
 
 target_link_libraries(tinyio_next
         PUBLIC
-        tinyio::tinyio
+        tinyio::liburing
+        Threads::Threads
         PRIVATE
         "$<BUILD_INTERFACE:tinyio::warnings>")
+
+tinyio_configure_stacktrace(tinyio_next)

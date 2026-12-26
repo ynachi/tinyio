@@ -12,7 +12,7 @@
 #include <cstdint>
 #include <system_error>
 
-#include "tinyio/check.hpp"
+#include "tinyio-next/check.hpp"
 
 namespace tinyio::next {
 
