@@ -12,11 +12,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
+#include <optional>
 #include <stop_token>
 #include <vector>
 
 #include "tinyio-next/fiber.hpp"
 #include "tinyio-next/fiber_list.hpp"
+#include "tinyio-next/fixed_buffer.hpp"
 #include "tinyio-next/result.hpp"
 #include "tinyio-next/stack_arena.hpp"
 #include "tinyio-next/uring.hpp"
@@ -27,6 +30,7 @@ struct RuntimeConfig {
     std::size_t max_fibers = 10'000;
     std::size_t stack_size = 64 * 1024;
     RingConfig ring_cfg{};
+    BufferPoolConfig buffer_pools{};
 };
 
 class Runtime {
@@ -53,16 +57,32 @@ public:
     // Fiber only. Lets the other ready fibers run first.
     void Yield() noexcept;
 
-    [[nodiscard]] Result<unsigned> Read(int fd, void* buf, unsigned len,
+    // Fiber only. Like Read/Write, into/from the start of a registered slot owned
+    // by this Runtime. len must not exceed buf.Size().
+    [[nodiscard]] Result<unsigned> Read(int fd, FixedBuffer& buf, unsigned len,
                                         std::uint64_t offset) noexcept;
 
-    [[nodiscard]] Result<unsigned> Write(int fd, const void* buf, unsigned len,
+    [[nodiscard]] Result<unsigned> Write(int fd, const FixedBuffer& buf, unsigned len,
                                          std::uint64_t offset) noexcept;
 
     [[nodiscard]] Result<void> Fdatasync(int fd) noexcept;
 
+    // --- Fixed buffers ---
+
+    // Non-blocking O(1) LIFO pop from `cls`; returns std::nullopt when that class
+    // is empty or unconfigured. Not thread-safe: call on the loop thread (or before Run()).
+    [[nodiscard]] std::optional<FixedBuffer> GetBuffer(SizeClass cls) noexcept;
+
 private:
     friend void FiberMain(void*) noexcept;  // calls suspend() one last time
+    friend class FixedBuffer;               // calls ReleaseBuffer() in ~FixedBuffer()
+
+    struct BufferSlots {
+        std::size_t arena_offset = 0;
+        std::unique_ptr<std::uint32_t[]> free;
+        std::uint32_t capacity = 0;
+        std::uint32_t free_top = 0;
+    };
 
     static constexpr std::size_t k_max_resume_per_tick = 256;
 
@@ -74,6 +94,8 @@ private:
     std::size_t ReapCqes() noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
+    void ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept;
+    void CheckFixed(const FixedBuffer& buf, unsigned len) const noexcept;
 
     template <std::size_t N>
     [[nodiscard]] Result<std::array<io_uring_sqe*, N>> ReserveSqes() noexcept;
@@ -90,6 +112,10 @@ private:
     Context scheduler_;
     std::size_t live_fibers_ = 0;
     std::size_t in_flight_io_ = 0;
+    // Declared before ring_ on purpose: members die in reverse order, so the ring
+    // exits first (dropping kernel pins) and BufferArena unmaps afterwards.
+    BufferArena buffers_;
+    std::array<BufferSlots, k_num_classes> buffer_slots_{};
     detail::Uring ring_;
 };
 

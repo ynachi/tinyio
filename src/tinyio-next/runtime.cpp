@@ -6,8 +6,12 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <optional>
 #include <stop_token>
 #include <system_error>
+#include <utility>
+#include <vector>
 
 #include <liburing.h>
 #include <liburing/io_uring.h>
@@ -16,6 +20,7 @@
 
 #include "tinyio-next/context.hpp"
 #include "tinyio-next/fiber.hpp"
+#include "tinyio-next/fixed_buffer.hpp"
 #include "tinyio-next/result.hpp"
 #include "tinyio-next/uring.hpp"
 
@@ -48,11 +53,37 @@ bool IsTransient(int rc) { return rc == -EINTR || rc == -EBUSY || rc == -EAGAIN;
 Runtime::Runtime(UringID id, RuntimeConfig config)
     : stacks_(config.max_fibers, config.stack_size),
       fibers_(config.max_fibers),
+      buffers_(config.buffer_pools),
       ring_(config.ring_cfg, id) {
     for (std::size_t i = 0; i < config.max_fibers; ++i) {
         fibers_[i].stack = stacks_[i];
         fibers_[i].rt = this;
         pool_.PushBack(&fibers_[i]);
+    }
+
+    if (buffers_.TotalBytes() > 0) {
+        const auto iovs = buffers_.Chunks();
+        if (const int rc = io_uring_register_buffers(&ring_.raw, iovs.data(),
+                                                     static_cast<unsigned>(iovs.size()));
+            rc < 0) {
+            throw std::system_error(-rc, std::generic_category(),
+                                    "io_uring_register_buffers failed (ENOMEM: check ulimit -l)");
+        }
+
+        for (std::size_t i = 0; i < k_num_classes; ++i) {
+            const std::uint32_t count = config.buffer_pools.counts[i];
+            if (count == 0) {
+                continue;
+            }
+            BufferSlots& s = buffer_slots_[i];
+            s.arena_offset = buffers_.ClassOffset(static_cast<SizeClass>(i));
+            s.free = std::make_unique_for_overwrite<std::uint32_t[]>(count);
+            for (std::uint32_t j = 0; j < count; ++j) {
+                s.free[j] = count - 1U - j;  // first pops hand out 0, 1, 2, ...
+            }
+            s.capacity = count;
+            s.free_top = count;
+        }
     }
 }
 
@@ -63,6 +94,10 @@ Runtime::~Runtime() {
     TINYIO_CHECK(in_flight_io_ == 0) << "Runtime destroyed with in-flight I/O operations";
     TINYIO_CHECK(live_fibers_ == 0)
         << "Runtime destroyed while fibers are still alive (did you forget Run()?)";
+    for (const auto& s : buffer_slots_) {
+        TINYIO_CHECK(s.free_top == s.capacity)
+            << (s.capacity - s.free_top) << " FixedBuffer(s) outlive their Runtime";
+    }
 }
 
 bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
@@ -165,14 +200,20 @@ Result<unsigned> Runtime::DoIo(Prepare prepare) noexcept {
     return static_cast<unsigned>(waiter.res);
 }
 
-Result<unsigned> Runtime::Read(int fd, void* buf, unsigned len, std::uint64_t offset) noexcept {
-    return DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_read(sqe, fd, buf, len, offset); });
+Result<unsigned> Runtime::Read(int fd, FixedBuffer& buf, unsigned len,
+                               std::uint64_t offset) noexcept {
+    CheckFixed(buf, len);
+    return DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_read_fixed(sqe, fd, buf.data_, len, offset, buf.buf_index_);
+    });
 }
 
-Result<unsigned> Runtime::Write(int fd, const void* buf, unsigned len,
+Result<unsigned> Runtime::Write(int fd, const FixedBuffer& buf, unsigned len,
                                 std::uint64_t offset) noexcept {
-    return DoIo(
-        [&](io_uring_sqe* sqe) noexcept { io_uring_prep_write(sqe, fd, buf, len, offset); });
+    CheckFixed(buf, len);
+    return DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_write_fixed(sqe, fd, buf.data_, len, offset, buf.buf_index_);
+    });
 }
 
 Result<void> Runtime::Fdatasync(int fd) noexcept {
@@ -182,6 +223,39 @@ Result<void> Runtime::Fdatasync(int fd) noexcept {
         return Err(r.error());
     }
     return {};
+}
+
+void FixedBuffer::Reset() noexcept {
+    if (rt_ != nullptr) {
+        data_ = nullptr;
+        std::exchange(rt_, nullptr)->ReleaseBuffer(cls_, slot_);
+    }
+}
+
+std::optional<FixedBuffer> Runtime::GetBuffer(SizeClass cls) noexcept {
+    const std::size_t idx = ClassIndex(cls);
+    assert(idx < k_num_classes);
+
+    BufferSlots& s = buffer_slots_[idx];
+    if (s.free_top == 0) [[unlikely]] {
+        return std::nullopt;
+    }
+    const std::uint32_t slot = s.free[--s.free_top];
+    const std::size_t byte_off = s.arena_offset + (std::size_t{slot} << k_class_shifts[idx]);
+    return FixedBuffer(this, buffers_.Base() + byte_off, slot,
+                       static_cast<std::uint16_t>(byte_off >> k_reg_chunk_shift), cls);
+}
+
+void Runtime::ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept {
+    BufferSlots& s = buffer_slots_[ClassIndex(cls)];
+    assert(slot < s.capacity && s.free_top < s.capacity);
+    s.free[s.free_top++] = slot;
+}
+
+void Runtime::CheckFixed([[maybe_unused]] const FixedBuffer& buf,
+                         [[maybe_unused]] unsigned len) const noexcept {
+    assert(buf.rt_ == this && "FixedBuffer is empty or belongs to another Runtime");
+    assert(len <= ClassBytes(buf.cls_) && "len exceeds FixedBuffer slot size");
 }
 
 bool Runtime::ArmWake() noexcept {

@@ -10,6 +10,7 @@ target_sources(tinyio_next
         context.S
         context.cpp
         fiber.cpp
+        fixed_buffer.cpp
         runtime.cpp
         stack_arena.cpp
 
@@ -20,6 +21,7 @@ target_sources(tinyio_next
         context.hpp
         fiber.hpp
         fiber_list.hpp
+        fixed_buffer.hpp
         result.hpp
         uring.hpp
         runtime.hpp

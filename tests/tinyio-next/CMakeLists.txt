@@ -8,5 +8,6 @@ endfunction()
 tinyio_next_add_test(tinyio_next_low_level_tests
         low_level_test.cpp
         fiber_list_test.cpp
+        fixed_buffer_test.cpp
         runtime_test.cpp
 )
