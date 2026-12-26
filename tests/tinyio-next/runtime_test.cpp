@@ -251,7 +251,7 @@ TEST(RuntimeDeathTest, IoOutsideFiberAborts) {
     ASSERT_TRUE(buf.has_value());
     EXPECT_DEATH((void)rt.Read(rfd, *buf, 4, 0), "I/O must only be called from a running fiber");
     EXPECT_DEATH((void)rt.Write(wfd, *buf, 4, 0), "I/O must only be called from a running fiber");
-    EXPECT_DEATH((void)rt.Fdatasync(wfd), "I/O must only be called from a running fiber");
+    EXPECT_DEATH((void)rt.Fsync(wfd), "I/O must only be called from a running fiber");
 }
 
 TEST(RuntimeTest, DroppedStopSourceWithArmedWakeExits) {

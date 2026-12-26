@@ -11,11 +11,12 @@
 #include <sys/types.h>
 
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
-#include <memory>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <vector>
 
@@ -47,8 +48,6 @@ public:
     Runtime(Runtime&&) = delete;
     Runtime& operator=(Runtime&&) = delete;
 
-    // --- Step 5: scheduling ---
-
     // Schedule this function. It will actually run inside the Run() method
     [[nodiscard]] bool Spawn(std::move_only_function<void()> fn) noexcept;
 
@@ -78,23 +77,39 @@ public:
     [[nodiscard]] Result<unsigned> Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
                                          std::uint64_t offset, unsigned buf_off = 0) noexcept;
 
-    [[nodiscard]] Result<void> Fdatasync(const UniqueFd& fd) noexcept;
+    [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false) noexcept;
 
-    // --- Fixed buffers ---
+    [[nodiscard]] Result<void> Ftruncate(const UniqueFd& fd, std::uint64_t length) noexcept;
+
+    // Socket I/O using caller-owned spans (not registered fixed buffers).
+    // Send always adds MSG_NOSIGNAL.
+    [[nodiscard]] Result<std::size_t> Send(const UniqueFd& fd, std::span<const std::byte> buf,
+                                           int flags = 0) noexcept;
+
+    [[nodiscard]] Result<std::size_t> Recv(const UniqueFd& fd, std::span<std::byte> buf,
+                                           int flags = 0) noexcept;
+
+    // Removes a file or empty directory (POSIX remove(3) semantics).
+    [[nodiscard]] Result<void> Remove(const char* path) noexcept;
+
+    [[nodiscard]] Result<void> Rename(const char* old_path, const char* new_path,
+                                      unsigned flags = 0) noexcept;
+
+    [[nodiscard]] Result<void> Sleep(std::chrono::nanoseconds duration) noexcept;
 
     // Non-blocking O(1) LIFO pop from `cls`; returns std::nullopt when that class
     // is empty or unconfigured. Not thread-safe: call on the loop thread (or before Run()).
     [[nodiscard]] std::optional<FixedBuffer> GetBuffer(SizeClass cls) noexcept;
 
 private:
-    friend void FiberMain(void*) noexcept;  // calls suspend() one last time
-    friend class FixedBuffer;               // calls ReleaseBuffer() in ~FixedBuffer()
+    friend void FiberMain(void*) noexcept;
+    friend class FixedBuffer;
 
     struct BufferSlots {
         std::size_t arena_offset = 0;
-        std::unique_ptr<std::uint32_t[]> free;
         std::uint32_t capacity = 0;
         std::uint32_t free_top = 0;
+        std::vector<std::uint32_t> free;  // fixed-size LIFO stack indexed by free_top
     };
 
     static constexpr std::size_t k_max_resume_per_tick = 256;
@@ -125,8 +140,6 @@ private:
     Context scheduler_;
     std::size_t live_fibers_ = 0;
     std::size_t in_flight_io_ = 0;
-    // Declared before ring_ on purpose: members die in reverse order, so the ring
-    // exits first (dropping kernel pins) and BufferArena unmaps afterwards.
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
     detail::Uring ring_;

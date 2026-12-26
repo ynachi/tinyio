@@ -9,10 +9,12 @@
 #include <array>
 #include <cassert>
 #include <cerrno>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
-#include <memory>
+#include <limits>
 #include <optional>
+#include <span>
 #include <stop_token>
 #include <system_error>
 #include <utility>
@@ -82,12 +84,13 @@ Runtime::Runtime(UringID id, RuntimeConfig config)
             }
             BufferSlots& s = buffer_slots_[i];
             s.arena_offset = buffers_.ClassOffset(static_cast<SizeClass>(i));
-            s.free = std::make_unique_for_overwrite<std::uint32_t[]>(count);
+            s.capacity = count;
+            s.free_top = count;
+
+            s.free.resize(count);
             for (std::uint32_t j = 0; j < count; ++j) {
                 s.free[j] = count - 1U - j;  // first pops hand out 0, 1, 2, ...
             }
-            s.capacity = count;
-            s.free_top = count;
         }
     }
 }
@@ -284,10 +287,91 @@ Result<unsigned> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, unsi
     });
 }
 
-Result<void> Runtime::Fdatasync(const UniqueFd& fd) noexcept {
+Result<void> Runtime::Fsync(const UniqueFd& fd, bool datasync) noexcept {
+    assert(fd.Valid());
+    const unsigned flags = datasync ? IORING_FSYNC_DATASYNC : 0U;
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_fsync(sqe, fd.Get(), flags); });
+    if (!r) {
+        return Err(r.error());
+    }
+    return {};
+}
+
+Result<void> Runtime::Ftruncate(const UniqueFd& fd, std::uint64_t length) noexcept {
     assert(fd.Valid());
     auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
-        io_uring_prep_fsync(sqe, fd.Get(), IORING_FSYNC_DATASYNC);
+        io_uring_prep_ftruncate(sqe, fd.Get(), static_cast<loff_t>(length));
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return {};
+}
+
+Result<std::size_t> Runtime::Send(const UniqueFd& fd, std::span<const std::byte> buf,
+                                  int flags) noexcept {
+    assert(fd.Valid());
+    const std::size_t len =
+        std::min<std::size_t>(buf.size(), std::numeric_limits<std::int32_t>::max());
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_send(sqe, fd.Get(), buf.data(), len, flags | MSG_NOSIGNAL);
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return std::size_t{*r};
+}
+
+Result<std::size_t> Runtime::Recv(const UniqueFd& fd, std::span<std::byte> buf,
+                                  int flags) noexcept {
+    assert(fd.Valid());
+    const std::size_t len =
+        std::min<std::size_t>(buf.size(), std::numeric_limits<std::int32_t>::max());
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_recv(sqe, fd.Get(), buf.data(), len, flags);
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return std::size_t{*r};
+}
+
+Result<void> Runtime::Remove(const char* path) noexcept {
+    assert(path != nullptr);
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_unlink(sqe, path, 0); });
+    if (!r && r.error() == std::errc::is_a_directory) {
+        r = DoIo(
+            [&](io_uring_sqe* sqe) noexcept { io_uring_prep_unlink(sqe, path, AT_REMOVEDIR); });
+    }
+    if (!r) {
+        return Err(r.error());
+    }
+    return {};
+}
+
+Result<void> Runtime::Rename(const char* old_path, const char* new_path, unsigned flags) noexcept {
+    assert(old_path != nullptr && new_path != nullptr);
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_renameat(sqe, AT_FDCWD, old_path, AT_FDCWD, new_path, flags);
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return {};
+}
+
+Result<void> Runtime::Sleep(std::chrono::nanoseconds duration) noexcept {
+    if (duration <= std::chrono::nanoseconds::zero()) {
+        Yield();
+        return {};
+    }
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration);
+    const auto nsecs = duration - secs;
+    __kernel_timespec ts{};
+    ts.tv_sec = static_cast<decltype(ts.tv_sec)>(secs.count());
+    ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(nsecs.count());
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_timeout(sqe, &ts, 0, IORING_TIMEOUT_ETIME_SUCCESS);
     });
     if (!r) {
         return Err(r.error());
@@ -310,6 +394,7 @@ std::optional<FixedBuffer> Runtime::GetBuffer(SizeClass cls) noexcept {
     if (s.free_top == 0) [[unlikely]] {
         return std::nullopt;
     }
+
     const std::uint32_t slot = s.free[--s.free_top];
     const std::size_t byte_off = s.arena_offset + (std::size_t{slot} << k_class_shifts[idx]);
     return FixedBuffer(this, buffers_.Base() + byte_off, slot,
@@ -317,7 +402,10 @@ std::optional<FixedBuffer> Runtime::GetBuffer(SizeClass cls) noexcept {
 }
 
 void Runtime::ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept {
-    BufferSlots& s = buffer_slots_[ClassIndex(cls)];
+    const std::size_t idx = ClassIndex(cls);
+    assert(idx < k_num_classes);
+
+    BufferSlots& s = buffer_slots_[idx];
     assert(slot < s.capacity && s.free_top < s.capacity);
     s.free[s.free_top++] = slot;
 }
