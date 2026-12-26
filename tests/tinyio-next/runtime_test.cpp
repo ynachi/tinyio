@@ -239,19 +239,26 @@ TEST(RuntimeTest, StopTokenShutdownDrainsThousandsOfFibers) {
 }
 
 TEST(RuntimeDeathTest, IoOutsideFiberAborts) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
     Runtime rt(UringID{0}, {.max_fibers = 4,
                             .ring_cfg = {.sq_entries = 64},
                             .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     auto buf = rt.GetBuffer(SizeClass::K4);
     ASSERT_TRUE(buf.has_value());
-    EXPECT_DEATH((void)rt.Read(0, *buf, 4, 0), "I/O must only be called from a running fiber");
-    EXPECT_DEATH((void)rt.Write(1, *buf, 4, 0), "I/O must only be called from a running fiber");
-    EXPECT_DEATH((void)rt.Fdatasync(1), "I/O must only be called from a running fiber");
+    EXPECT_DEATH((void)rt.Read(rfd, *buf, 4, 0), "I/O must only be called from a running fiber");
+    EXPECT_DEATH((void)rt.Write(wfd, *buf, 4, 0), "I/O must only be called from a running fiber");
+    EXPECT_DEATH((void)rt.Fdatasync(wfd), "I/O must only be called from a running fiber");
 }
 
 TEST(RuntimeTest, DroppedStopSourceWithArmedWakeExits) {
     std::array<int, 2> p{-1, -1};
     ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
 
     Runtime rt(UringID{0}, {.max_fibers = 4,
                             .ring_cfg = {.sq_entries = 64},
@@ -265,11 +272,11 @@ TEST(RuntimeTest, DroppedStopSourceWithArmedWakeExits) {
         auto buf = rt.GetBuffer(SizeClass::K4);
         ASSERT_TRUE(buf.has_value());
         parked.count_down();
-        ASSERT_TRUE(rt.Read(p[0], *buf, 1, static_cast<std::uint64_t>(-1)).has_value());
+        ASSERT_TRUE(rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1)).has_value());
         ch = static_cast<char>(*buf->Data());
     }));
 
-    std::jthread writer([&parked, w = p[1], owned = std::move(ss)]() mutable {
+    std::jthread writer([&parked, w = wfd.Get(), owned = std::move(ss)]() mutable {
         parked.wait();
         std::this_thread::sleep_for(std::chrono::milliseconds(10));  // let Run() arm wake_fd
         {
@@ -280,14 +287,14 @@ TEST(RuntimeTest, DroppedStopSourceWithArmedWakeExits) {
 
     rt.Run(st);
     writer.join();
-    ::close(p[0]);
-    ::close(p[1]);
     EXPECT_EQ(ch, 'x');
 }
 
 TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
     std::array<int, 2> p{-1, -1};
     ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
 
     Runtime rt(UringID{0}, {.max_fibers = 4,
                             .ring_cfg = {.sq_entries = 64},
@@ -300,7 +307,7 @@ TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
         auto buf = rt.GetBuffer(SizeClass::K4);
         ASSERT_TRUE(buf.has_value());
         parked.count_down();
-        ASSERT_TRUE(rt.Read(p[0], *buf, 1, static_cast<std::uint64_t>(-1)).has_value());
+        ASSERT_TRUE(rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1)).has_value());
         ch = static_cast<char>(*buf->Data());
         io_done = true;
     }));
@@ -310,7 +317,7 @@ TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
         }
     }));
 
-    std::jthread writer([&parked, w = p[1]] {
+    std::jthread writer([&parked, w = wfd.Get()] {
         parked.wait();
         std::this_thread::sleep_for(std::chrono::milliseconds(5));
         ASSERT_EQ(::write(w, "z", 1), 1);
@@ -318,7 +325,5 @@ TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
 
     rt.Run({});
     writer.join();
-    ::close(p[0]);
-    ::close(p[1]);
     EXPECT_EQ(ch, 'z');
 }

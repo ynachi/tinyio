@@ -8,6 +8,8 @@
 //   5. A Runtime never moves: fibers point to it.
 //   6. Reserve every SQE before preparing the first one.
 
+#include <sys/types.h>
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -17,9 +19,11 @@
 #include <stop_token>
 #include <vector>
 
+#include "tinyio-next/fd.hpp"
 #include "tinyio-next/fiber.hpp"
 #include "tinyio-next/fiber_list.hpp"
 #include "tinyio-next/fixed_buffer.hpp"
+#include "tinyio-next/net.hpp"
 #include "tinyio-next/result.hpp"
 #include "tinyio-next/stack_arena.hpp"
 #include "tinyio-next/uring.hpp"
@@ -57,15 +61,24 @@ public:
     // Fiber only. Lets the other ready fibers run first.
     void Yield() noexcept;
 
-    // Fiber only. Like Read/Write, into/from the start of a registered slot owned
-    // by this Runtime. len must not exceed buf.Size().
-    [[nodiscard]] Result<unsigned> Read(int fd, FixedBuffer& buf, unsigned len,
-                                        std::uint64_t offset) noexcept;
+    // Fiber only. All I/O takes UniqueFd; Read/Write transfer `len` bytes at file
+    // `offset` into/from `buf` starting at `buf_off` (`buf_off + len <= buf.Size()`).
+    [[nodiscard]] Result<UniqueFd> Open(const char* path, int flags, mode_t mode = 0) noexcept;
 
-    [[nodiscard]] Result<unsigned> Write(int fd, const FixedBuffer& buf, unsigned len,
-                                         std::uint64_t offset) noexcept;
+    [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& listener,
+                                          SocketAddress* peer = nullptr) noexcept;
 
-    [[nodiscard]] Result<void> Fdatasync(int fd) noexcept;
+    [[nodiscard]] Result<UniqueFd> Connect(const SocketAddress& addr) noexcept;
+
+    [[nodiscard]] Result<void> Close(UniqueFd fd) noexcept;
+
+    [[nodiscard]] Result<unsigned> Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
+                                        std::uint64_t offset, unsigned buf_off = 0) noexcept;
+
+    [[nodiscard]] Result<unsigned> Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
+                                         std::uint64_t offset, unsigned buf_off = 0) noexcept;
+
+    [[nodiscard]] Result<void> Fdatasync(const UniqueFd& fd) noexcept;
 
     // --- Fixed buffers ---
 
@@ -95,7 +108,7 @@ private:
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
     void ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept;
-    void CheckFixed(const FixedBuffer& buf, unsigned len) const noexcept;
+    void CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off) const noexcept;
 
     template <std::size_t N>
     [[nodiscard]] Result<std::array<io_uring_sqe*, N>> ReserveSqes() noexcept;

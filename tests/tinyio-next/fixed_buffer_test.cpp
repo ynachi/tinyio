@@ -1,7 +1,14 @@
 #include "tinyio-next/fixed_buffer.hpp"
 
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <optional>
+#include <string_view>
 #include <utility>
 
 #include <gtest/gtest.h>
@@ -64,6 +71,55 @@ TEST(FixedBufferTest, ArenaLayoutAndTwoMiBAlignment) {
     EXPECT_EQ(s1->Data() - s0->Data(), static_cast<std::ptrdiff_t>(ClassBytes(SizeClass::K4)));
 }
 
+TEST(FixedBufferTest, ReadAndWriteAtBufferOffset) {
+    UniqueFd fd{::memfd_create("fixed_buf_off", MFD_CLOEXEC)};
+    ASSERT_TRUE(fd.Valid());
+
+    Runtime rt(UringID{0}, {.max_fibers = 4,
+                            .ring_cfg = {.sq_entries = 64},
+                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 2)});
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto src = rt.GetBuffer(SizeClass::K4);
+        auto dst = rt.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(src && dst);
+
+        std::memset(src->Data(), 'x', src->Size());
+        std::memset(dst->Data(), '.', dst->Size());
+
+        constexpr std::string_view k_msg = "hello world!";
+        constexpr unsigned k_src_off = 4096U - static_cast<unsigned>(k_msg.size());
+        std::memcpy(src->Data() + k_src_off, k_msg.data(), k_msg.size());
+
+        // Write from two sub-slices reaching the exact end of `src`.
+        auto w1 = rt.Write(fd, *src, 6U, 0, k_src_off);
+        ASSERT_TRUE(w1.has_value());
+        EXPECT_EQ(*w1, 6U);
+
+        auto w2 = rt.Write(fd, *src, 6U, 6, k_src_off + 6U);
+        ASSERT_TRUE(w2.has_value());
+        EXPECT_EQ(*w2, 6U);
+
+        // Read back into the middle of `dst` in two chunks; surrounding bytes stay untouched.
+        constexpr unsigned k_dst_off = 128U;
+        auto r1 = rt.Read(fd, *dst, 5U, 0, k_dst_off);
+        ASSERT_TRUE(r1.has_value());
+        EXPECT_EQ(*r1, 5U);
+
+        auto r2 = rt.Read(fd, *dst, 7U, 5, k_dst_off + 5U);
+        ASSERT_TRUE(r2.has_value());
+        EXPECT_EQ(*r2, 7U);
+
+        EXPECT_EQ(
+            std::string_view(reinterpret_cast<const char*>(dst->Data() + k_dst_off), k_msg.size()),
+            k_msg);
+        EXPECT_EQ(dst->Data()[k_dst_off - 1U], std::byte{'.'});
+        EXPECT_EQ(dst->Data()[k_dst_off + k_msg.size()], std::byte{'.'});
+    }));
+
+    rt.Run({});
+}
+
 TEST(FixedBufferDeathTest, LeakedBufferAborts) {
     EXPECT_DEATH(
         {
@@ -74,3 +130,21 @@ TEST(FixedBufferDeathTest, LeakedBufferAborts) {
         },
         "outlive their Runtime");
 }
+
+#ifndef NDEBUG
+TEST(FixedBufferDeathTest, BufferOffsetOutOfBoundsAborts) {
+    EXPECT_DEATH(
+        {
+            Runtime rt(UringID{0}, {.max_fibers = 4,
+                                    .ring_cfg = {.sq_entries = 64},
+                                    .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+            (void)rt.Spawn([&] {
+                UniqueFd fd{::memfd_create("death", MFD_CLOEXEC)};
+                auto buf = rt.GetBuffer(SizeClass::K4);
+                (void)rt.Write(fd, *buf, 2U, 0, buf->Size() - 1U);
+            });
+            rt.Run({});
+        },
+        "buf_off \\+ len exceeds FixedBuffer slot size");
+}
+#endif

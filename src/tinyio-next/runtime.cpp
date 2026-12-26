@@ -1,5 +1,10 @@
 #include "tinyio-next/runtime.hpp"
 
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
+#include <sys/socket.h>
+
 #include <algorithm>
 #include <array>
 #include <cassert>
@@ -200,25 +205,90 @@ Result<unsigned> Runtime::DoIo(Prepare prepare) noexcept {
     return static_cast<unsigned>(waiter.res);
 }
 
-Result<unsigned> Runtime::Read(int fd, FixedBuffer& buf, unsigned len,
-                               std::uint64_t offset) noexcept {
-    CheckFixed(buf, len);
+Result<UniqueFd> Runtime::Open(const char* path, int flags, mode_t mode) noexcept {
+    assert(path != nullptr);
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_openat(sqe, AT_FDCWD, path, flags | O_CLOEXEC, mode);
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return UniqueFd{static_cast<int>(*r)};
+}
+
+Result<UniqueFd> Runtime::Accept(const UniqueFd& listener, SocketAddress* peer) noexcept {
+    assert(listener.Valid());
+    sockaddr* addr = nullptr;
+    socklen_t* len = nullptr;
+    if (peer != nullptr) {
+        *peer = SocketAddress{};
+        peer->len = sizeof(peer->raw);
+        addr = peer->MutableData();
+        len = &peer->len;
+    }
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_accept(sqe, listener.Get(), addr, len, SOCK_CLOEXEC);
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return UniqueFd{static_cast<int>(*r)};
+}
+
+Result<UniqueFd> Runtime::Connect(const SocketAddress& addr) noexcept {
+    assert(addr.Len() > 0);
+    const int raw_fd = ::socket(addr.Family(), SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (raw_fd < 0) {
+        return Errno(errno);
+    }
+    UniqueFd sock{raw_fd};
+    constexpr int k_one = 1;
+    if (::setsockopt(sock.Get(), IPPROTO_TCP, TCP_NODELAY, &k_one, sizeof(k_one)) < 0) {
+        return Errno(errno);
+    }
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_connect(sqe, sock.Get(), addr.Data(), addr.Len());
+    });
+    if (!r) {
+        return Err(r.error());
+    }
+    return sock;
+}
+
+Result<void> Runtime::Close(UniqueFd fd) noexcept {
+    if (!fd.Valid()) {
+        return {};
+    }
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_close(sqe, fd.Release()); });
+    if (!r) {
+        return Err(r.error());
+    }
+    return {};
+}
+
+Result<unsigned> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
+                               std::uint64_t offset, unsigned buf_off) noexcept {
+    assert(fd.Valid());
+    CheckFixed(buf, len, buf_off);
     return DoIo([&](io_uring_sqe* sqe) noexcept {
-        io_uring_prep_read_fixed(sqe, fd, buf.data_, len, offset, buf.buf_index_);
+        io_uring_prep_read_fixed(sqe, fd.Get(), buf.data_ + buf_off, len, offset, buf.buf_index_);
     });
 }
 
-Result<unsigned> Runtime::Write(int fd, const FixedBuffer& buf, unsigned len,
-                                std::uint64_t offset) noexcept {
-    CheckFixed(buf, len);
+Result<unsigned> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
+                                std::uint64_t offset, unsigned buf_off) noexcept {
+    assert(fd.Valid());
+    CheckFixed(buf, len, buf_off);
     return DoIo([&](io_uring_sqe* sqe) noexcept {
-        io_uring_prep_write_fixed(sqe, fd, buf.data_, len, offset, buf.buf_index_);
+        io_uring_prep_write_fixed(sqe, fd.Get(), buf.data_ + buf_off, len, offset, buf.buf_index_);
     });
 }
 
-Result<void> Runtime::Fdatasync(int fd) noexcept {
-    auto r = DoIo(
-        [&](io_uring_sqe* sqe) noexcept { io_uring_prep_fsync(sqe, fd, IORING_FSYNC_DATASYNC); });
+Result<void> Runtime::Fdatasync(const UniqueFd& fd) noexcept {
+    assert(fd.Valid());
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_fsync(sqe, fd.Get(), IORING_FSYNC_DATASYNC);
+    });
     if (!r) {
         return Err(r.error());
     }
@@ -252,10 +322,11 @@ void Runtime::ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept {
     s.free[s.free_top++] = slot;
 }
 
-void Runtime::CheckFixed([[maybe_unused]] const FixedBuffer& buf,
-                         [[maybe_unused]] unsigned len) const noexcept {
+void Runtime::CheckFixed([[maybe_unused]] const FixedBuffer& buf, [[maybe_unused]] unsigned len,
+                         [[maybe_unused]] unsigned buf_off) const noexcept {
     assert(buf.rt_ == this && "FixedBuffer is empty or belongs to another Runtime");
-    assert(len <= ClassBytes(buf.cls_) && "len exceeds FixedBuffer slot size");
+    assert(buf_off <= ClassBytes(buf.cls_) && len <= ClassBytes(buf.cls_) - buf_off &&
+           "buf_off + len exceeds FixedBuffer slot size");
 }
 
 bool Runtime::ArmWake() noexcept {

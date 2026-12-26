@@ -11,6 +11,7 @@ target_sources(tinyio_next
         context.cpp
         fiber.cpp
         fixed_buffer.cpp
+        net.cpp
         runtime.cpp
         stack_arena.cpp
 
@@ -19,9 +20,11 @@ target_sources(tinyio_next
         BASE_DIRS "${PROJECT_SOURCE_DIR}/src"
         FILES
         context.hpp
+        fd.hpp
         fiber.hpp
         fiber_list.hpp
         fixed_buffer.hpp
+        net.hpp
         result.hpp
         uring.hpp
         runtime.hpp
