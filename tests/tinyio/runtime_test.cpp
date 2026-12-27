@@ -144,7 +144,6 @@ TEST(RuntimeTest, RaiiCaptureRelease) {
     EXPECT_TRUE(guard_destroyed);
 }
 
-
 TEST(RuntimeDeathTest, SpawnEmptyFunctionAborts) {
     Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     EXPECT_DEATH((void)rt.Spawn({}), "Cannot spawn an empty function");

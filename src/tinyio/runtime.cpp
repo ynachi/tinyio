@@ -40,7 +40,6 @@ struct IoWaiter {
     std::uint32_t flags = 0;
 };
 
-
 __kernel_timespec ToKernelTimespec(std::chrono::nanoseconds duration) noexcept {
     duration =
         std::max(duration, std::chrono::nanoseconds::zero());  // the kernel rejects negatives

@@ -120,6 +120,7 @@ public:
 private:
     friend void FiberMain(void*) noexcept;
     friend class FixedBuffer;
+    friend class Event;
 
     struct BufferSlots {
         std::size_t arena_offset = 0;

@@ -5,6 +5,7 @@ tinyio_add_test(tinyio_tests
         logging_test.cpp
         net_test.cpp
         runtime_test.cpp
+        event_test.cpp
 )
 
 tinyio_add_test(argparse_tests
