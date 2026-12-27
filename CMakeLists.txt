@@ -54,7 +54,6 @@ endif ()
 #----------------------------------------
 # The library, tinyio::tinyio, and its install/export rules.
 add_subdirectory(src/tinyio)
-add_subdirectory(src/tinyio-next)
 
 # Header-only helpers (argparse.hpp) shared by the examples, benchmarks and tests.
 # Never installed or exported: not part of the library's public surface.
@@ -78,7 +77,6 @@ if (TINYIO_BUILD_TESTS)
     # GTest:: targets, so without this the call in tinyio_add_test is unknown.
     include(GoogleTest)
     add_subdirectory(tests/tinyio)
-    add_subdirectory(tests/tinyio-next)
 endif ()
 
 install(FILES LICENCE DESTINATION "${CMAKE_INSTALL_DOCDIR}")
