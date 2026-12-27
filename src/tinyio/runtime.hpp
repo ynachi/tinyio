@@ -31,6 +31,9 @@
 
 namespace tinyio {
 
+// Default timeout of every I/O call: wait as long as it takes.
+inline constexpr std::chrono::nanoseconds k_no_timeout = std::chrono::nanoseconds::max();
+
 struct RuntimeConfig {
     std::size_t max_fibers = 10'000;
     std::size_t stack_size = 64 * 1024;
@@ -52,9 +55,8 @@ public:
     [[nodiscard]] bool Spawn(std::move_only_function<void()> fn) noexcept;
 
     // Runs until no fiber is alive and st can no longer request a stop (empty token,
-    // stop requested, or all stop_sources destroyed). When stop is requested, cancels
-    // all in-flight I/O operations with ECANCELED and drains live fibers before exiting.
     // If Run() is already parked idle with no live fibers, the caller must call
+    // // stop requested, or all stop_sources destroyed).
     // request_stop() before destroying the last stop_source (~stop_source() does not
     // invoke std::stop_callback).
     void Run(std::stop_token st);
@@ -64,58 +66,50 @@ public:
 
     // Fiber only. All I/O takes UniqueFd; Read/Write transfer `len` bytes at file
     // `offset` into/from `buf` starting at `buf_off` (`buf_off + len <= buf.Size()`).
-    // If `deadline` is set, links a CLOCK_MONOTONIC timeout and fails with
-    // `std::errc::timed_out` when it expires first.
-    [[nodiscard]] Result<UniqueFd> Open(
-        const char* path, int flags, mode_t mode = 0,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    // `timeout` covers one call and fails it with `std::errc::timed_out`; zero or
+    // less means "only if it can complete right away".
+    [[nodiscard]] Result<UniqueFd> Open(const char* path, int flags, mode_t mode = 0,
+                                        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
-    [[nodiscard]] Result<UniqueFd> Accept(
-        const UniqueFd& listener, SocketAddress* peer = nullptr,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<UniqueFd> Accept(const UniqueFd& listener, SocketAddress* peer = nullptr,
+                                          std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<UniqueFd> Connect(
-        const SocketAddress& addr,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+        const SocketAddress& addr, std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<void> Close(UniqueFd fd) noexcept;
 
-    [[nodiscard]] Result<unsigned> Read(
-        const UniqueFd& fd, FixedBuffer& buf, unsigned len, std::uint64_t offset,
-        unsigned buf_off = 0,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<unsigned> Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
+                                        std::uint64_t offset, unsigned buf_off = 0,
+                                        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
-    [[nodiscard]] Result<unsigned> Write(
-        const UniqueFd& fd, const FixedBuffer& buf, unsigned len, std::uint64_t offset,
-        unsigned buf_off = 0,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<unsigned> Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
+                                         std::uint64_t offset, unsigned buf_off = 0,
+                                         std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
-    [[nodiscard]] Result<void> Fsync(
-        const UniqueFd& fd, bool datasync = false,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false,
+                                     std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
-    [[nodiscard]] Result<void> Ftruncate(
-        const UniqueFd& fd, std::uint64_t length,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<void> Ftruncate(const UniqueFd& fd, std::uint64_t length,
+                                         std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     // Socket I/O using caller-owned spans (not registered fixed buffers).
     // Send always adds MSG_NOSIGNAL.
     [[nodiscard]] Result<std::size_t> Send(
         const UniqueFd& fd, std::span<const std::byte> buf, int flags = 0,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<std::size_t> Recv(
         const UniqueFd& fd, std::span<std::byte> buf, int flags = 0,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     // Removes a file or empty directory (POSIX remove(3) semantics).
-    [[nodiscard]] Result<void> Remove(
-        const char* path,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<void> Remove(const char* path,
+                                      std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
-    [[nodiscard]] Result<void> Rename(
-        const char* old_path, const char* new_path, unsigned flags = 0,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<void> Rename(const char* old_path, const char* new_path,
+                                      unsigned flags = 0,
+                                      std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<void> Sleep(std::chrono::nanoseconds duration) noexcept;
 
@@ -144,7 +138,6 @@ private:
     std::size_t ReapCqes() noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
-    bool CancelAllInFlight() noexcept;
     void ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept;
     void CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off) const noexcept;
 
@@ -152,9 +145,8 @@ private:
     [[nodiscard]] Result<std::array<io_uring_sqe*, N>> ReserveSqes() noexcept;
 
     template <class Prepare>
-    [[nodiscard]] Result<unsigned> DoIo(
-        Prepare prepare,
-        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt) noexcept;
+    [[nodiscard]] Result<unsigned> DoIo(Prepare prepare,
+                                        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     StackArena stacks_;
     std::vector<Fiber> fibers_;  // fibers_[i] owns stack i; never resized
@@ -165,8 +157,6 @@ private:
     Context scheduler_;
     std::size_t live_fibers_ = 0;
     std::size_t in_flight_io_ = 0;
-    bool stopping_ = false;
-    bool cancel_in_flight_ = false;
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
     detail::Uring ring_;

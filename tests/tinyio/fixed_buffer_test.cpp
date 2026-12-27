@@ -147,4 +147,18 @@ TEST(FixedBufferDeathTest, BufferOffsetOutOfBoundsAborts) {
         },
         "buf_off \\+ len exceeds FixedBuffer slot size");
 }
+
+TEST(FixedBufferDeathTest, EmptyOrForeignBufferAborts) {
+    EXPECT_DEATH(
+        {
+            Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+            (void)rt.Spawn([&] {
+                UniqueFd fd{::memfd_create("death_empty", MFD_CLOEXEC)};
+                FixedBuffer empty;
+                (void)rt.Write(fd, empty, 0U, 0);
+            });
+            rt.Run({});
+        },
+        "FixedBuffer is empty or belongs to another Runtime");
+}
 #endif

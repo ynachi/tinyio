@@ -34,27 +34,20 @@ namespace tinyio {
 
 namespace {
 
-using SteadyTimePoint = std::chrono::steady_clock::time_point;
-
 struct IoWaiter {
     Fiber* fiber = nullptr;
     std::int32_t res = 0;
     std::uint32_t flags = 0;
 };
 
-// Distinct non-null CQE tag for the shutdown IORING_ASYNC_CANCEL_ALL SQE.
-const std::byte k_cancel_tag{0};
 
-__kernel_timespec ToKernelTimespec(SteadyTimePoint deadline) noexcept {
+__kernel_timespec ToKernelTimespec(std::chrono::nanoseconds duration) noexcept {
+    duration =
+        std::max(duration, std::chrono::nanoseconds::zero());  // the kernel rejects negatives
+    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration);
     __kernel_timespec ts{};
-    const auto since_epoch = deadline.time_since_epoch();
-    if (since_epoch <= std::chrono::steady_clock::duration::zero()) {
-        return ts;
-    }
-    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(since_epoch);
-    const auto nsecs = std::chrono::duration_cast<std::chrono::nanoseconds>(since_epoch - secs);
     ts.tv_sec = static_cast<decltype(ts.tv_sec)>(secs.count());
-    ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(nsecs.count());
+    ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>((duration - secs).count());
     return ts;
 }
 
@@ -117,7 +110,6 @@ Runtime::Runtime(UringID id, RuntimeConfig config)
 Runtime::~Runtime() {
     TINYIO_CHECK(current_ == nullptr) << "Cannot destroy Runtime from inside a running fiber";
     TINYIO_CHECK(in_flight_io_ == 0) << "Runtime destroyed with in-flight I/O operations";
-    TINYIO_CHECK(!cancel_in_flight_) << "Runtime destroyed with cancellation still in flight";
     TINYIO_CHECK(live_fibers_ == 0)
         << "Runtime destroyed while fibers are still alive (did you forget Run()?)";
     for (const auto& s : buffer_slots_) {
@@ -150,45 +142,21 @@ void Runtime::Run(std::stop_token st) {
     // activate the ring first
     ring_.Activate();
 
-    struct StopReset {
-        bool& flag;
-        ~StopReset() { flag = false; }
-    } stop_reset{stopping_};
-
     std::stop_callback on_stop(st, [this] { ring_.Wake(); });
-    bool cancel_issued = false;
 
     // TODO: ynachi - set CPU affinity and ring owner thread here if needed
     for (;;) {
-        if (st.stop_requested()) {
-            stopping_ = true;
-        }
-
         ResumeReadyFibers(k_max_resume_per_tick);
 
-        if (st.stop_requested()) {
-            stopping_ = true;
-        }
-
-        if (stopping_ && !cancel_issued) {
-            if (in_flight_io_ == 0) {
-                cancel_issued = true;
-            } else if (CancelAllInFlight()) {
-                cancel_issued = true;
-            }
-        }
-
-        const bool may_get_work = st.stop_possible() && !stopping_;
+        const bool may_get_work = st.stop_possible() && !st.stop_requested();
         if (live_fibers_ == 0 && !may_get_work) {
-            if (ring_.wake_armed || cancel_in_flight_) {
+            if (ring_.wake_armed) {
                 ReapCqes();
             }
-            if (!ring_.wake_armed && !cancel_in_flight_) {
+            if (!ring_.wake_armed) {
                 break;
             }
-            if (ring_.wake_armed && !cancel_in_flight_) {
-                ring_.Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
-            }
+            ring_.Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
         }
 
         assert((live_fibers_ == 0 || !ready_.Empty() || in_flight_io_ > 0) &&
@@ -226,13 +194,10 @@ Result<std::array<io_uring_sqe*, N>> Runtime::ReserveSqes() noexcept {
 }
 
 template <class Prepare>
-Result<unsigned> Runtime::DoIo(Prepare prepare, std::optional<SteadyTimePoint> deadline) noexcept {
+Result<unsigned> Runtime::DoIo(Prepare prepare, std::chrono::nanoseconds timeout) noexcept {
     TINYIO_CHECK(current_ != nullptr) << "I/O must only be called from a running fiber";
-    if (stopping_) [[unlikely]] {
-        return Err(std::errc::operation_canceled);
-    }
 
-    if (!deadline.has_value()) {
+    if (timeout == k_no_timeout) {
         auto sqes = ReserveSqes<1>();
         if (!sqes) {
             return Err(sqes.error());
@@ -262,7 +227,7 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::optional<SteadyTimePoint> d
     // All three live on this fiber's stack until both CQEs arrive (Rule 2).
     IoWaiter op_waiter{.fiber = current_};
     IoWaiter timeout_waiter{.fiber = current_};
-    __kernel_timespec ts = ToKernelTimespec(*deadline);
+    __kernel_timespec ts = ToKernelTimespec(timeout);
 
     io_uring_sqe* op_sqe = (*sqes)[0];
     prepare(op_sqe);
@@ -270,7 +235,7 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::optional<SteadyTimePoint> d
     io_uring_sqe_set_data(op_sqe, &op_waiter);
 
     io_uring_sqe* timeout_sqe = (*sqes)[1];
-    io_uring_prep_link_timeout(timeout_sqe, &ts, IORING_TIMEOUT_ABS);
+    io_uring_prep_link_timeout(timeout_sqe, &ts, 0);
     io_uring_sqe_set_data(timeout_sqe, &timeout_waiter);
 
     in_flight_io_ += 2;
@@ -278,7 +243,7 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::optional<SteadyTimePoint> d
     Suspend();
 
     if (op_waiter.res < 0) {
-        if (op_waiter.res == -ECANCELED && timeout_waiter.res == -ETIME) {
+        if (op_waiter.res == -ECANCELED || timeout_waiter.res == -ETIME) {
             return Err(std::errc::timed_out);
         }
         return Errno(-op_waiter.res);
@@ -287,13 +252,13 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::optional<SteadyTimePoint> d
 }
 
 Result<UniqueFd> Runtime::Open(const char* path, int flags, mode_t mode,
-                               std::optional<SteadyTimePoint> deadline) noexcept {
+                               std::chrono::nanoseconds timeout) noexcept {
     assert(path != nullptr);
     auto r = DoIo(
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_openat(sqe, AT_FDCWD, path, flags | O_CLOEXEC, mode);
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -301,7 +266,7 @@ Result<UniqueFd> Runtime::Open(const char* path, int flags, mode_t mode,
 }
 
 Result<UniqueFd> Runtime::Accept(const UniqueFd& listener, SocketAddress* peer,
-                                 std::optional<SteadyTimePoint> deadline) noexcept {
+                                 std::chrono::nanoseconds timeout) noexcept {
     assert(listener.Valid());
     sockaddr* addr = nullptr;
     socklen_t* len = nullptr;
@@ -315,7 +280,7 @@ Result<UniqueFd> Runtime::Accept(const UniqueFd& listener, SocketAddress* peer,
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_accept(sqe, listener.Get(), addr, len, SOCK_CLOEXEC);
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -323,12 +288,9 @@ Result<UniqueFd> Runtime::Accept(const UniqueFd& listener, SocketAddress* peer,
 }
 
 Result<UniqueFd> Runtime::Connect(const SocketAddress& addr,
-                                  std::optional<SteadyTimePoint> deadline) noexcept {
+                                  std::chrono::nanoseconds timeout) noexcept {
     TINYIO_CHECK(current_ != nullptr) << "I/O must only be called from a running fiber";
     assert(addr.Len() > 0);
-    if (stopping_) [[unlikely]] {
-        return Err(std::errc::operation_canceled);
-    }
     const int raw_fd = ::socket(addr.Family(), SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (raw_fd < 0) {
         return Errno(errno);
@@ -342,7 +304,7 @@ Result<UniqueFd> Runtime::Connect(const SocketAddress& addr,
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_connect(sqe, sock.Get(), addr.Data(), addr.Len());
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -362,7 +324,7 @@ Result<void> Runtime::Close(UniqueFd fd) noexcept {
 
 Result<unsigned> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
                                std::uint64_t offset, unsigned buf_off,
-                               std::optional<SteadyTimePoint> deadline) noexcept {
+                               std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     CheckFixed(buf, len, buf_off);
     return DoIo(
@@ -370,12 +332,12 @@ Result<unsigned> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, unsigned le
             io_uring_prep_read_fixed(sqe, fd.Get(), buf.data_ + buf_off, len, offset,
                                      buf.buf_index_);
         },
-        deadline);
+        timeout);
 }
 
 Result<unsigned> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
                                 std::uint64_t offset, unsigned buf_off,
-                                std::optional<SteadyTimePoint> deadline) noexcept {
+                                std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     CheckFixed(buf, len, buf_off);
     return DoIo(
@@ -383,15 +345,15 @@ Result<unsigned> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, unsi
             io_uring_prep_write_fixed(sqe, fd.Get(), buf.data_ + buf_off, len, offset,
                                       buf.buf_index_);
         },
-        deadline);
+        timeout);
 }
 
 Result<void> Runtime::Fsync(const UniqueFd& fd, bool datasync,
-                            std::optional<SteadyTimePoint> deadline) noexcept {
+                            std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     const unsigned flags = datasync ? IORING_FSYNC_DATASYNC : 0U;
     auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_fsync(sqe, fd.Get(), flags); },
-                  deadline);
+                  timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -399,13 +361,13 @@ Result<void> Runtime::Fsync(const UniqueFd& fd, bool datasync,
 }
 
 Result<void> Runtime::Ftruncate(const UniqueFd& fd, std::uint64_t length,
-                                std::optional<SteadyTimePoint> deadline) noexcept {
+                                std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     auto r = DoIo(
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_ftruncate(sqe, fd.Get(), static_cast<loff_t>(length));
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -413,7 +375,7 @@ Result<void> Runtime::Ftruncate(const UniqueFd& fd, std::uint64_t length,
 }
 
 Result<std::size_t> Runtime::Send(const UniqueFd& fd, std::span<const std::byte> buf, int flags,
-                                  std::optional<SteadyTimePoint> deadline) noexcept {
+                                  std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     const std::size_t len =
         std::min<std::size_t>(buf.size(), std::numeric_limits<std::int32_t>::max());
@@ -421,7 +383,7 @@ Result<std::size_t> Runtime::Send(const UniqueFd& fd, std::span<const std::byte>
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_send(sqe, fd.Get(), buf.data(), len, flags | MSG_NOSIGNAL);
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -429,7 +391,7 @@ Result<std::size_t> Runtime::Send(const UniqueFd& fd, std::span<const std::byte>
 }
 
 Result<std::size_t> Runtime::Recv(const UniqueFd& fd, std::span<std::byte> buf, int flags,
-                                  std::optional<SteadyTimePoint> deadline) noexcept {
+                                  std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     const std::size_t len =
         std::min<std::size_t>(buf.size(), std::numeric_limits<std::int32_t>::max());
@@ -437,20 +399,19 @@ Result<std::size_t> Runtime::Recv(const UniqueFd& fd, std::span<std::byte> buf, 
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_recv(sqe, fd.Get(), buf.data(), len, flags);
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
     return std::size_t{*r};
 }
 
-Result<void> Runtime::Remove(const char* path, std::optional<SteadyTimePoint> deadline) noexcept {
+Result<void> Runtime::Remove(const char* path, std::chrono::nanoseconds timeout) noexcept {
     assert(path != nullptr);
-    auto r =
-        DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_unlink(sqe, path, 0); }, deadline);
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_unlink(sqe, path, 0); }, timeout);
     if (!r && r.error() == std::errc::is_a_directory) {
         r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_unlink(sqe, path, AT_REMOVEDIR); },
-                 deadline);
+                 timeout);
     }
     if (!r) {
         return Err(r.error());
@@ -459,13 +420,13 @@ Result<void> Runtime::Remove(const char* path, std::optional<SteadyTimePoint> de
 }
 
 Result<void> Runtime::Rename(const char* old_path, const char* new_path, unsigned flags,
-                             std::optional<SteadyTimePoint> deadline) noexcept {
+                             std::chrono::nanoseconds timeout) noexcept {
     assert(old_path != nullptr && new_path != nullptr);
     auto r = DoIo(
         [&](io_uring_sqe* sqe) noexcept {
             io_uring_prep_renameat(sqe, AT_FDCWD, old_path, AT_FDCWD, new_path, flags);
         },
-        deadline);
+        timeout);
     if (!r) {
         return Err(r.error());
     }
@@ -474,18 +435,11 @@ Result<void> Runtime::Rename(const char* old_path, const char* new_path, unsigne
 
 Result<void> Runtime::Sleep(std::chrono::nanoseconds duration) noexcept {
     TINYIO_CHECK(current_ != nullptr) << "I/O must only be called from a running fiber";
-    if (stopping_) [[unlikely]] {
-        return Err(std::errc::operation_canceled);
-    }
     if (duration <= std::chrono::nanoseconds::zero()) {
         Yield();
         return {};
     }
-    const auto secs = std::chrono::duration_cast<std::chrono::seconds>(duration);
-    const auto nsecs = duration - secs;
-    __kernel_timespec ts{};
-    ts.tv_sec = static_cast<decltype(ts.tv_sec)>(secs.count());
-    ts.tv_nsec = static_cast<decltype(ts.tv_nsec)>(nsecs.count());
+    __kernel_timespec ts = ToKernelTimespec(duration);
     auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_timeout(sqe, &ts, 0, 0); });
     if (!r && r.error() != std::errc::stream_timeout) {
         return Err(r.error());
@@ -524,11 +478,10 @@ void Runtime::ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept {
     s.free[s.free_top++] = slot;
 }
 
-void Runtime::CheckFixed([[maybe_unused]] const FixedBuffer& buf, [[maybe_unused]] unsigned len,
-                         [[maybe_unused]] unsigned buf_off) const noexcept {
-    assert(buf.rt_ == this && "FixedBuffer is empty or belongs to another Runtime");
-    assert(buf_off <= ClassBytes(buf.cls_) && len <= ClassBytes(buf.cls_) - buf_off &&
-           "buf_off + len exceeds FixedBuffer slot size");
+void Runtime::CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off) const noexcept {
+    TINYIO_CHECK(buf.rt_ == this) << "FixedBuffer is empty or belongs to another Runtime";
+    TINYIO_CHECK(buf_off <= ClassBytes(buf.cls_) && len <= ClassBytes(buf.cls_) - buf_off)
+        << "buf_off + len exceeds FixedBuffer slot size";
 }
 
 bool Runtime::ArmWake() noexcept {
@@ -544,28 +497,6 @@ bool Runtime::ArmWake() noexcept {
     io_uring_prep_read(sqe, ring_.wake_fd, &ring_.wake_buf, sizeof(ring_.wake_buf), 0);
     io_uring_sqe_set_data(sqe, nullptr);
     ring_.wake_armed = true;
-    return true;
-}
-
-bool Runtime::CancelAllInFlight() noexcept {
-    if (io_uring_sq_ready(&ring_.raw) > 0) {
-        int rc = 0;
-        do {
-            rc = io_uring_submit(&ring_.raw);
-        } while (rc == -EINTR);
-        if (rc < 0 && !IsTransient(rc)) {
-            return false;
-        }
-    }
-
-    auto sqes = ReserveSqes<1>();
-    if (!sqes) {
-        return false;
-    }
-    io_uring_sqe* sqe = (*sqes)[0];
-    io_uring_prep_cancel64(sqe, 0, IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY);
-    io_uring_sqe_set_data(sqe, const_cast<std::byte*>(&k_cancel_tag));
-    cancel_in_flight_ = true;
     return true;
 }
 
@@ -632,19 +563,12 @@ std::size_t Runtime::ReapCqes() noexcept {
     io_uring_for_each_cqe(&ring_.raw, head, cqe) {
         ++reaped;
 
-        void* const raw_data = io_uring_cqe_get_data(cqe);
-        if (raw_data == nullptr) {
+        auto* waiter = static_cast<IoWaiter*>(io_uring_cqe_get_data(cqe));
+        if (waiter == nullptr) {
             // Internal runtime wakeup (stop_token eventfd).
             ring_.wake_armed = false;
             continue;
         }
-        if (raw_data == &k_cancel_tag) {
-            assert(cancel_in_flight_);
-            cancel_in_flight_ = false;
-            continue;
-        }
-
-        auto* waiter = static_cast<IoWaiter*>(raw_data);
 
         assert(in_flight_io_ > 0);
         --in_flight_io_;

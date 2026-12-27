@@ -190,7 +190,7 @@ Invariants worth knowing before touching this code:
   unmaps.
 - **`Read`/`Write` only take `const UniqueFd&` and registered `FixedBuffer`
   slots** (`IORING_OP_READ_FIXED` / `IORING_OP_WRITE_FIXED`), with an optional
-  `buf_off` parameter (`buf_off + len <= buf.Size()`, asserted in debug).
+  `buf_off` parameter (`buf_off + len <= buf.Size()`, TINYIO_CHECK in debug).
 
 ## Known knobs
 

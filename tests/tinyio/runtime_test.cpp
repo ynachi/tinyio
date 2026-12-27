@@ -144,6 +144,7 @@ TEST(RuntimeTest, RaiiCaptureRelease) {
     EXPECT_TRUE(guard_destroyed);
 }
 
+
 TEST(RuntimeDeathTest, SpawnEmptyFunctionAborts) {
     Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     EXPECT_DEATH((void)rt.Spawn({}), "Cannot spawn an empty function");
@@ -328,64 +329,10 @@ TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
     EXPECT_EQ(ch, 'z');
 }
 
-TEST(RuntimeTest, StopTokenCancelsParkedAccept) {
-    auto listener = TcpListen(*SocketAddress::V4(0, "127.0.0.1"));
-    ASSERT_TRUE(listener.has_value());
-
+TEST(RuntimeTest, SleepZeroAndPositiveDurationComplete) {
     Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
-    std::stop_source ss;
-    std::stop_token st = ss.get_token();
-    std::latch accepting(1);
-    Result<UniqueFd> accept_res = Err(std::errc::invalid_argument);
-
-    ASSERT_TRUE(rt.Spawn([&] {
-        accepting.count_down();
-        accept_res = rt.Accept(*listener);
-    }));
-
-    std::jthread stopper([&] {
-        accepting.wait();
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        ss.request_stop();
-    });
-
-    rt.Run(st);
-    EXPECT_FALSE(accept_res.has_value());
-    EXPECT_EQ(accept_res.error(), std::errc::operation_canceled);
-}
-
-TEST(RuntimeTest, StopTokenCancelsSleepAndResetsForNextRun) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
-    std::stop_source ss;
-    std::latch sleeping(1);
-    Result<void> first_sleep{};
-    Result<void> during_stop_sleep{};
-    Result<void> during_stop_zero_sleep{};
-
-    ASSERT_TRUE(rt.Spawn([&] {
-        sleeping.count_down();
-        first_sleep = rt.Sleep(std::chrono::seconds(10));
-        during_stop_sleep = rt.Sleep(std::chrono::seconds(10));
-        during_stop_zero_sleep = rt.Sleep(std::chrono::nanoseconds::zero());
-    }));
-
-    std::jthread stopper([&] {
-        sleeping.wait();
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
-        ss.request_stop();
-    });
-
-    rt.Run(ss.get_token());
-    ASSERT_FALSE(first_sleep.has_value());
-    EXPECT_EQ(first_sleep.error(), std::errc::operation_canceled);
-    ASSERT_FALSE(during_stop_sleep.has_value());
-    EXPECT_EQ(during_stop_sleep.error(), std::errc::operation_canceled);
-    ASSERT_FALSE(during_stop_zero_sleep.has_value());
-    EXPECT_EQ(during_stop_zero_sleep.error(), std::errc::operation_canceled);
-
-    // Stopping state resets when Run() exits; normal Sleep(-ETIME) succeeds.
-    Result<void> normal_sleep = Err(std::errc::invalid_argument);
     Result<void> zero_sleep = Err(std::errc::invalid_argument);
+    Result<void> normal_sleep = Err(std::errc::invalid_argument);
     ASSERT_TRUE(rt.Spawn([&] {
         zero_sleep = rt.Sleep(std::chrono::nanoseconds::zero());
         normal_sleep = rt.Sleep(std::chrono::milliseconds(5));
@@ -395,7 +342,7 @@ TEST(RuntimeTest, StopTokenCancelsSleepAndResetsForNextRun) {
     EXPECT_TRUE(normal_sleep.has_value());
 }
 
-TEST(RuntimeTest, SameTickIoAndStopCancelsUnsubmittedSqe) {
+TEST(RuntimeTest, StopTokenDrainsInFlightAndCleanupIo) {
     std::array<int, 2> p{-1, -1};
     ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
     UniqueFd rfd{p[0]};
@@ -405,55 +352,39 @@ TEST(RuntimeTest, SameTickIoAndStopCancelsUnsubmittedSqe) {
                             .ring_cfg = {.sq_entries = 64},
                             .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::stop_source ss;
-    Result<unsigned> read_res = 0U;
 
-    // Fiber 1 queues a pipe Read SQE; Fiber 2 requests stop in the same tick
-    // before Run() reaches SubmitRing().
-    ASSERT_TRUE(rt.Spawn([&] {
-        auto buf = rt.GetBuffer(SizeClass::K4);
-        ASSERT_TRUE(buf.has_value());
-        read_res = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1));
-    }));
-    ASSERT_TRUE(rt.Spawn([&] { ss.request_stop(); }));
-
-    rt.Run(ss.get_token());
-    ASSERT_FALSE(read_res.has_value());
-    EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
-}
-
-TEST(RuntimeTest, StopTokenCancelsInFlightOpWithDeadline) {
-    std::array<int, 2> p{-1, -1};
-    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
-    UniqueFd rfd{p[0]};
-    UniqueFd wfd{p[1]};
-
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
-    std::stop_source ss;
     std::latch parked(1);
-    Result<unsigned> read_res = 0U;
+    char got = '\0';
+    Result<void> close_res = Err(std::errc::invalid_argument);
 
     ASSERT_TRUE(rt.Spawn([&] {
         auto buf = rt.GetBuffer(SizeClass::K4);
         ASSERT_TRUE(buf.has_value());
         parked.count_down();
-        read_res = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0,
-                           std::chrono::steady_clock::now() + std::chrono::seconds(10));
+        // In-flight Read completes normally even after stop is requested.
+        auto r = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1));
+        ASSERT_TRUE(r.has_value());
+        EXPECT_EQ(*r, 1U);
+        got = static_cast<char>(*buf->Data());
+        // Post-stop cleanup I/O (e.g. Close) still executes through io_uring.
+        close_res = rt.Close(std::move(rfd));
     }));
 
-    std::jthread stopper([&] {
+    std::jthread driver([&parked, &ss, w = wfd.Get()] {
         parked.wait();
-        std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
         ss.request_stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        ASSERT_EQ(::write(w, "d", 1), 1);
     });
 
     rt.Run(ss.get_token());
-    ASSERT_FALSE(read_res.has_value());
-    EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
+    driver.join();
+    EXPECT_EQ(got, 'd');
+    EXPECT_TRUE(close_res.has_value());
 }
 
-TEST(RuntimeTest, PerOpDeadlineTimeoutAndCompletionBeforeExpiry) {
+TEST(RuntimeTest, PerOpTimeoutAndCompletionBeforeExpiry) {
     std::array<int, 2> p{-1, -1};
     ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
     UniqueFd rfd{p[0]};
@@ -469,27 +400,26 @@ TEST(RuntimeTest, PerOpDeadlineTimeoutAndCompletionBeforeExpiry) {
         auto buf = rt.GetBuffer(SizeClass::K4);
         ASSERT_TRUE(buf.has_value());
 
-        // 1. Future deadline expires -> timed_out.
-        auto r1 = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0,
-                          std::chrono::steady_clock::now() + std::chrono::milliseconds(15));
+        // 1. Timeout expires -> timed_out.
+        auto r1 =
+            rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0, std::chrono::milliseconds(15));
         ASSERT_FALSE(r1.has_value());
         EXPECT_EQ(r1.error(), std::errc::timed_out);
 
-        // 2. Past and epoch-zero deadlines clamp cleanly -> timed_out (never EINVAL).
+        // 2. Negative and zero timeouts expire at once -> timed_out (never EINVAL).
         auto r2 = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0,
-                          std::chrono::steady_clock::now() - std::chrono::milliseconds(10));
+                          -std::chrono::milliseconds(10));
         ASSERT_FALSE(r2.has_value());
         EXPECT_EQ(r2.error(), std::errc::timed_out);
 
         auto r3 = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0,
-                          std::chrono::steady_clock::time_point{});
+                          std::chrono::nanoseconds::zero());
         ASSERT_FALSE(r3.has_value());
         EXPECT_EQ(r3.error(), std::errc::timed_out);
 
-        // 3. Data arrives before deadline -> succeeds and cancels linked timeout.
+        // 3. Data arrives before the timeout -> succeeds and cancels linked timeout.
         ready_for_write.count_down();
-        auto r4 = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0,
-                          std::chrono::steady_clock::now() + std::chrono::seconds(5));
+        auto r4 = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0, std::chrono::seconds(5));
         ASSERT_TRUE(r4.has_value());
         EXPECT_EQ(*r4, 1U);
         got = static_cast<char>(*buf->Data());
