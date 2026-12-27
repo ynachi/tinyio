@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.28)
 project(tinyio
         VERSION 0.1.0
         DESCRIPTION "Tinyio blazing fast IO lib"
-        LANGUAGES C CXX
+        LANGUAGES C CXX ASM
 )
 
 set(CMAKE_CXX_STANDARD 23)

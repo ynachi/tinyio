@@ -1,13 +1,14 @@
-/// \file logging.hpp
-/// \brief Zero-dependency logging and fatal abort utilities for tinyio.
 #pragma once
+// Zero-dependency std::format logger and fatal abort for tinyio.
+// Formatting is type-erased to VLog/VFatal in logging.cpp and written into a
+// stack buffer so call sites stay small and logging allocates zero heap memory.
 
 #include <atomic>
 #include <cstdint>
 #include <format>
-#include <string>
 #include <string_view>
-#include <utility>
+
+#include "tinyio/check.hpp"  // IWYU pragma: keep
 
 namespace tinyio {
 
@@ -20,64 +21,56 @@ enum class LogLevel : std::uint8_t {
     off = 5,
 };
 
+// Callback for custom log sinks. `message` borrows a stack buffer (not guaranteed
+// null-terminated; copy if retained past the call). Must be thread-safe, noexcept,
+// and must not suspend a fiber; recursive TINYIO_LOG calls from inside a handler
+// are dropped.
 using LogHandler = void (*)(LogLevel level, const char* file, int line,
                             std::string_view message) noexcept;
 
-/// Sets the global minimum severity emitted by TINYIO_LOG (default: LogLevel::warn).
 void SetLogLevel(LogLevel level) noexcept;
-
-/// Returns the current global minimum log severity.
 [[nodiscard]] LogLevel GetLogLevel() noexcept;
-
-/// Installs a custom log handler. Passing nullptr restores the default stderr handler.
-void SetLogHandler(LogHandler handler) noexcept;
+void SetLogHandler(LogHandler handler) noexcept;  // nullptr restores default stderr writer
 
 namespace detail {
 
 extern std::atomic<LogLevel> g_log_level;
 
-void EmitLog(LogLevel level, const char* file, int line, std::string_view message) noexcept;
+[[gnu::cold, gnu::noinline]] void VLog(LogLevel level, const char* file, int line,
+                                       std::string_view fmt, std::format_args args) noexcept;
 
-[[noreturn]] void Fatal(const char* file, int line, std::string_view message) noexcept;
+[[noreturn, gnu::cold, gnu::noinline]] void VFatal(const char* file, int line, std::string_view fmt,
+                                                   std::format_args args) noexcept;
 
-template <typename... Args>
-void LogFmt(const LogLevel level, const char* file, const int line, std::format_string<Args...> fmt,
+template <class... Args>
+void LogFmt(LogLevel level, const char* file, int line, std::format_string<Args...> fmt,
             Args&&... args) noexcept {
-    try {
-        const std::string msg = std::format(fmt, std::forward<Args>(args)...);
-        EmitLog(level, file, line, msg);
-    } catch (...) {
-        EmitLog(level, file, line, "<log formatting failed>");
-    }
+    VLog(level, file, line, fmt.get(), std::make_format_args(args...));
 }
 
-template <typename... Args>
-[[noreturn]] void FatalFmt(const char* file, const int line, std::format_string<Args...> fmt,
+template <class... Args>
+[[noreturn]] void FatalFmt(const char* file, int line, std::format_string<Args...> fmt,
                            Args&&... args) noexcept {
-    std::string msg;
-    try {
-        msg = std::format(fmt, std::forward<Args>(args)...);
-    } catch (...) {
-        msg = "<fatal log formatting failed>";
-    }
-    Fatal(file, line, msg);
+    VFatal(file, line, fmt.get(), std::make_format_args(args...));
 }
 
 }  // namespace detail
 }  // namespace tinyio
 
-#define TINYIO_LOG(level, fmt, ...)                                                 \
-    do {                                                                            \
-        static_assert(::tinyio::LogLevel::level != ::tinyio::LogLevel::fatal,       \
-                      "use TINYIO_FATAL(...) for fatal errors");                    \
-        static_assert(::tinyio::LogLevel::level != ::tinyio::LogLevel::off,         \
-                      "LogLevel::off is not a log severity");                       \
-        if (::tinyio::LogLevel::level >=                                            \
-            ::tinyio::detail::g_log_level.load(std::memory_order_relaxed)) {        \
-            ::tinyio::detail::LogFmt(::tinyio::LogLevel::level, __FILE__, __LINE__, \
-                                     fmt __VA_OPT__(, ) __VA_ARGS__);               \
-        }                                                                           \
+#define TINYIO_LOG(level, fmt, ...)                                                       \
+    do {                                                                                  \
+        static_assert(::tinyio::LogLevel::level != ::tinyio::LogLevel::fatal,             \
+                      "use TINYIO_FATAL(...) for fatal errors");                          \
+        static_assert(::tinyio::LogLevel::level != ::tinyio::LogLevel::off,               \
+                      "LogLevel::off is not a log severity");                             \
+        if (::tinyio::LogLevel::level >=                                                  \
+            ::tinyio::detail::g_log_level.load(std::memory_order_relaxed)) [[unlikely]] { \
+            ::tinyio::detail::LogFmt(::tinyio::LogLevel::level,                           \
+                                     ::tinyio::detail::BaseName(__FILE__), __LINE__,      \
+                                     fmt __VA_OPT__(, ) __VA_ARGS__);                     \
+        }                                                                                 \
     } while (false)
 
-#define TINYIO_FATAL(fmt, ...) \
-    ::tinyio::detail::FatalFmt(__FILE__, __LINE__, fmt __VA_OPT__(, ) __VA_ARGS__)
+#define TINYIO_FATAL(fmt, ...)                                                 \
+    ::tinyio::detail::FatalFmt(::tinyio::detail::BaseName(__FILE__), __LINE__, \
+                               fmt __VA_OPT__(, ) __VA_ARGS__)
