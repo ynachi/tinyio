@@ -1,6 +1,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <span>
 #include <stop_token>
 #include <string>
 
@@ -11,15 +12,22 @@
 
 void HandleClient(tinyio::Runtime& rt, tinyio::UniqueFd fd) {
     std::array<std::byte, 4096> buf;
-    auto n = rt.Recv(fd, buf);
-    if (!n) {
-        if (n.error() != std::errc::timed_out) {
-                 TINYIO_LOG(error, "failed to read from client: {}", tinyio::ErrorMessage(n.error()));
-                 (void)rt.Close(std::move(fd));
-                 return;
-             }
+    auto recv = rt.Recv(fd, buf);
+    if (!recv) {
+        if (recv.error() != std::errc::timed_out) {
+            TINYIO_LOG(error, "failed to read from client: {}", tinyio::ErrorMessage(recv.error()));
+            (void)rt.Close(std::move(fd));
+            return;
+        }
     }
 
+    // write back
+    auto sent = rt.Send(fd, std::span{buf}.first(*recv));
+    if (!sent) {
+        TINYIO_LOG(error, "failed to send to the client: {}", tinyio::ErrorMessage(sent.error()));
+    }
+
+    (void)rt.Close(std::move(fd));
 }
 
 void Server(tinyio::Runtime& rt, std::stop_token st, std::string ip, uint16_t port) {
@@ -31,7 +39,8 @@ void Server(tinyio::Runtime& rt, std::stop_token st, std::string ip, uint16_t po
 
     auto listener = tinyio::TcpListen(*addr, 4096, true);
     if (!listener) {
-        TINYIO_LOG(error, "failed to listen on '{}': {}", ip, tinyio::ErrorMessage(listener.error()));
+        TINYIO_LOG(error, "failed to listen on '{}': {}", ip,
+                   tinyio::ErrorMessage(listener.error()));
         return;
     }
 
@@ -39,16 +48,17 @@ void Server(tinyio::Runtime& rt, std::stop_token st, std::string ip, uint16_t po
         auto client = rt.Accept(*listener);
         if (!client) {
             if (client.error() == std::errc::timed_out) {
-                     continue;
-                 }
-                 TINYIO_LOG(error, "client accept error: {}", tinyio::ErrorMessage(client.error()));
-                 continue;
+                continue;
+            }
+            TINYIO_LOG(error, "client accept error: {}", tinyio::ErrorMessage(client.error()));
+            continue;
         }
 
-        if (!rt.Spawn([&rt, fd = std::move(*client)]() mutable { HandleClient(rt, std::move(fd));})) {
-             TINYIO_LOG(warn, "max_fibers reached, dropping client");
-         }
+        if (!rt.Spawn(
+                [&rt, fd = std::move(*client)]() mutable { HandleClient(rt, std::move(fd)); })) {
+            TINYIO_LOG(warn, "max_fibers reached, dropping client");
+        }
     }
-
-
 }
+
+int main() {}
