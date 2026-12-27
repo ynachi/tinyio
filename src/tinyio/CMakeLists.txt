@@ -40,6 +40,7 @@ target_sources(tinyio
         stack_arena.hpp
         tinyio.hpp
         uring.hpp
+        event.hpp
         "${PROJECT_BINARY_DIR}/src/tinyio/version.h"
 )
 

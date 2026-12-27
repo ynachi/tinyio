@@ -8,4 +8,5 @@
 #include "tinyio/result.hpp"        // IWYU pragma: keep
 #include "tinyio/runtime.hpp"       // IWYU pragma: keep
 #include "tinyio/uring.hpp"         // IWYU pragma: keep
+#include "tinyio/event.hpp"         // IWYU pragma: keep
 #include "tinyio/version.h"         // IWYU pragma: keep
