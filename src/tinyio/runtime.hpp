@@ -1,7 +1,7 @@
 #pragma once
 //
 // Rules:
-//   1. Only resume() writes current_.
+//   1. Only Resume() and Yield() write current_.
 //   2. A fiber never leaves an I/O call before its CQE arrives.
 //   3. Only the scheduler recycles a stack, after `done`.
 //   4. A fiber is in at most one list at a time.
@@ -174,6 +174,7 @@ private:
     Context scheduler_;
     std::size_t live_fibers_ = 0;
     std::size_t in_flight_io_ = 0;
+    std::size_t tick_budget_ = 0;
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
     detail::Uring ring_;

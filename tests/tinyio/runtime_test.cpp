@@ -569,3 +569,37 @@ TEST(RuntimeTest, CancelAllReportsCanceledForTimedOp) {
     ASSERT_FALSE(read_res.has_value());
     EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
 }
+
+TEST(RuntimeTest, DirectYieldToFinishingFiberRecyclesTarget) {
+    struct OnExit {
+        bool* flag;
+        explicit OnExit(bool* f) : flag(f) {}
+        ~OnExit() {
+            if (flag != nullptr) {
+                *flag = true;
+            }
+        }
+        OnExit(OnExit&& o) noexcept : flag(std::exchange(o.flag, nullptr)) {}
+        OnExit& operator=(OnExit&&) = delete;
+    };
+
+    Runtime rt(UringID{0}, {.max_fibers = 4});
+    bool a_done = false;
+    bool b_destroyed = false;
+    bool c_ran = false;
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        rt.Yield();  // switches directly to B; B finishes and suspends to scheduler
+        EXPECT_TRUE(b_destroyed);
+        // Pool slot freed by B must be reusable without disturbing live A.
+        EXPECT_TRUE(rt.Spawn([&] { c_ran = true; }));
+        rt.Yield();
+        a_done = true;
+    }));
+    ASSERT_TRUE(rt.Spawn([guard = OnExit(&b_destroyed)] { (void)guard; }));
+
+    rt.Run({});
+    EXPECT_TRUE(b_destroyed);
+    EXPECT_TRUE(c_ran);
+    EXPECT_TRUE(a_done);
+}
