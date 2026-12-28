@@ -4,6 +4,7 @@
 #include <span>
 #include <stop_token>
 #include <string>
+#include <string_view>
 #include <deque>
 #include "argparse.hpp"
 #include <csignal>
@@ -14,36 +15,46 @@
 #include "tinyio/net.hpp"
 #include "tinyio/runtime.hpp"
 
-void HandleClient(tinyio::Runtime& rt, tinyio::UniqueFd fd) {
-    std::array<std::byte, 4096> buf;
-    auto recv = rt.Recv(fd, buf);
-    if (!recv) {
-        if (recv.error() != std::errc::timed_out) {
-            TINYIO_LOG(error, "failed to read from client: {}", tinyio::ErrorMessage(recv.error()));
-            (void)rt.Close(std::move(fd));
-            return;
-        }
-    }
+// A static, valid HTTP/1.1 response with keep-alive
+constexpr std::string_view k_http_response =
+    "HTTP/1.1 200 OK\r\n"
+    "Content-Type: text/plain\r\n"
+    "Content-Length: 16\r\n"
+    "Connection: keep-alive\r\n"
+    "\r\n"
+    "Hello, io_uring!";
 
-    // write back
-    auto sent = rt.Send(fd, std::span{buf}.first(*recv));
-    if (!sent) {
-        TINYIO_LOG(error, "failed to send to the client: {}", tinyio::ErrorMessage(sent.error()));
+void HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyio::UniqueFd fd) {
+    const auto response = std::as_bytes(std::span{k_http_response});
+    std::array<std::byte, 4096> buf;
+
+    while (!st.stop_requested()) {
+        auto recv = rt.Recv(fd, buf);
+        if (!recv || *recv == 0) {
+            if (!recv && recv.error() != std::errc::operation_canceled) {
+                TINYIO_LOG(error, "failed to read from client: {}",
+                           tinyio::ErrorMessage(recv.error()));
+            }
+            break;
+        }
+
+        auto sent = rt.Send(fd, response);
+        if (!sent) {
+            if (sent.error() != std::errc::operation_canceled) {
+                TINYIO_LOG(error, "failed to send to the client: {}",
+                           tinyio::ErrorMessage(sent.error()));
+            }
+            break;
+        }
     }
 
     (void)rt.Close(std::move(fd));
 }
 
-void Server(tinyio::Runtime& rt, std::stop_token st, std::string ip, uint16_t port) {
-    auto addr = tinyio::SocketAddress::Parse(port, ip.c_str());
-    if (!addr) {
-        TINYIO_LOG(error, "invalid address '{}': {}", ip, tinyio::ErrorMessage(addr.error()));
-        return;
-    }
-
-    auto listener = tinyio::TcpListen(*addr, 4096, true);
+void Server(tinyio::Runtime& rt, std::stop_token st, tinyio::SocketAddress addr) {
+    auto listener = tinyio::TcpListen(addr, 4096, true);
     if (!listener) {
-        TINYIO_LOG(error, "failed to listen on '{}': {}", ip,
+        TINYIO_LOG(error, "failed to listen on '{}:{}': {}", addr.Ip(), addr.Port(),
                    tinyio::ErrorMessage(listener.error()));
         return;
     }
@@ -51,15 +62,19 @@ void Server(tinyio::Runtime& rt, std::stop_token st, std::string ip, uint16_t po
     while (!st.stop_requested()) {
         auto client = rt.Accept(*listener);
         if (!client) {
-            if (client.error() == std::errc::timed_out) {
-                continue;
+            if (client.error() == std::errc::operation_canceled) {
+                break;
             }
             TINYIO_LOG(error, "client accept error: {}", tinyio::ErrorMessage(client.error()));
             continue;
         }
+        if (st.stop_requested()) {
+            break;
+        }
 
-        if (!rt.Spawn(
-                [&rt, fd = std::move(*client)]() mutable { HandleClient(rt, std::move(fd)); })) {
+        if (!rt.Spawn([&rt, st, fd = std::move(*client)]() mutable {
+                HandleClient(rt, st, std::move(fd));
+            })) {
             TINYIO_LOG(warn, "max_fibers reached, dropping client");
         }
     }
@@ -91,7 +106,8 @@ int main(int argc, char* argv[]) {
         tinyio::SetLogLevel(tinyio::LogLevel::debug);
     }
 
-    if (const auto addr = tinyio::SocketAddress::Parse(port, ip.c_str()); !addr) {
+    const auto addr = tinyio::SocketAddress::Parse(port, ip.c_str());
+    if (!addr) {
         TINYIO_LOG(error, "invalid address '{}': {}", ip, tinyio::ErrorMessage(addr.error()));
         return 1;
     }
@@ -119,7 +135,12 @@ int main(int argc, char* argv[]) {
         tinyio::Runtime& rt = runtimes[i];
         std::stop_token st = stop.get_token();
 
-        TINYIO_CHECK(rt.Spawn([&rt, st, ip, port] { Server(rt, st, ip, port); }));
+        TINYIO_CHECK(rt.Spawn([&rt] {
+            if (rt.WaitForStop()) {
+                (void)rt.CancelAll();
+            }
+        }));
+        TINYIO_CHECK(rt.Spawn([&rt, st, target = *addr] { Server(rt, st, target); }));
         workers.emplace_back([&rt, st] { rt.Run(st); });
     }
 

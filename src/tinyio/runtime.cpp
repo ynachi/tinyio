@@ -140,6 +140,7 @@ void Runtime::Run(std::stop_token st) {
     TINYIO_CHECK(current_ == nullptr) << "Cannot call Run() from inside a running fiber";
     // activate the ring first
     ring_.Activate();
+    current_stop_ = st;
 
     std::stop_callback on_stop(st, [this] { ring_.Wake(); });
 
@@ -148,6 +149,11 @@ void Runtime::Run(std::stop_token st) {
         ResumeReadyFibers(k_max_resume_per_tick);
 
         const bool may_get_work = st.stop_possible() && !st.stop_requested();
+        if (!may_get_work && !stop_waiters_.Empty()) {
+            while (Fiber* f = stop_waiters_.PopFront()) {
+                ready_.PushBack(f);
+            }
+        }
         if (live_fibers_ == 0 && !may_get_work) {
             if (ring_.wake_armed) {
                 ReapCqes();
@@ -158,7 +164,9 @@ void Runtime::Run(std::stop_token st) {
             ring_.Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
         }
 
-        assert((live_fibers_ == 0 || !ready_.Empty() || in_flight_io_ > 0) &&
+        // A fiber parked in WaitForStop() is not deadlocked while stop can still arrive.
+        assert((live_fibers_ == 0 || !ready_.Empty() || in_flight_io_ > 0 ||
+                (may_get_work && !stop_waiters_.Empty())) &&
                "Deadlock: live fibers exist, but none are ready and no I/O is in flight");
 
         const auto nothing_todo = [this] {
@@ -176,6 +184,8 @@ void Runtime::Run(std::stop_token st) {
         TINYIO_CHECK(rc >= 0 || IsTransient(rc))
             << "io_uring submit failed " << ErrorMessage(static_cast<std::errc>(-rc));
     }
+
+    current_stop_ = {};
 }
 
 template <std::size_t N>
@@ -319,6 +329,28 @@ Result<void> Runtime::Close(UniqueFd fd) noexcept {
         return Err(r.error());
     }
     return {};
+}
+
+Result<unsigned> Runtime::CancelAll() noexcept {
+    auto r = DoIo([](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_cancel(sqe, nullptr, 0);
+        sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+    });
+    if (!r && (r.error() == std::errc::no_such_file_or_directory ||
+               r.error() == std::errc::connection_already_in_progress)) {
+        return 0U;
+    }
+    return r;
+}
+
+bool Runtime::WaitForStop() noexcept {
+    TINYIO_CHECK(current_ != nullptr) << "WaitForStop must only be called from a running fiber";
+    if (!current_stop_.stop_possible() || current_stop_.stop_requested()) {
+        return current_stop_.stop_requested();
+    }
+    stop_waiters_.PushBack(current_);
+    Suspend();
+    return current_stop_.stop_requested();
 }
 
 Result<unsigned> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,

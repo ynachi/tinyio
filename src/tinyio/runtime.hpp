@@ -79,6 +79,15 @@ public:
 
     [[nodiscard]] Result<void> Close(UniqueFd fd) noexcept;
 
+    // Fiber only. Cancels all in-flight operations on this runtime's ring
+    // (they complete with std::errc::operation_canceled). Returns the number of
+    // canceled requests (0 if none were active or already completing).
+    [[nodiscard]] Result<unsigned> CancelAll() noexcept;
+
+    // Fiber only. Suspends until the current Run()'s stop_token is requested
+    // (or can no longer be stopped). Returns true if stop was requested.
+    bool WaitForStop() noexcept;
+
     [[nodiscard]] Result<unsigned> Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
                                         std::uint64_t offset, unsigned buf_off = 0,
                                         std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
@@ -154,6 +163,8 @@ private:
     // Fiber Pool: PushFront + PopFront (LIFO). Use the warm stacks first
     FiberList pool_;
     FiberList ready_;
+    FiberList stop_waiters_;
+    std::stop_token current_stop_;
     Fiber* current_ = nullptr;
     Context scheduler_;
     std::size_t live_fibers_ = 0;
