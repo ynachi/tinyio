@@ -435,6 +435,141 @@ TEST(RuntimeTest, PerOpTimeoutAndCompletionBeforeExpiry) {
     EXPECT_EQ(got, 'k');
 }
 
+TEST(RuntimeTest, WaitForStopReturnsImmediatelyWhenEmptyOrStopped) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    bool empty_res = true;
+    ASSERT_TRUE(rt.Spawn([&] { empty_res = rt.WaitForStop(); }));
+    rt.Run({});
+    EXPECT_FALSE(empty_res);
+
+    std::stop_source ss;
+    ss.request_stop();
+    bool stopped_res = false;
+    ASSERT_TRUE(rt.Spawn([&] { stopped_res = rt.WaitForStop(); }));
+    rt.Run(ss.get_token());
+    EXPECT_TRUE(stopped_res);
+}
+
+TEST(RuntimeTest, WaitForStopWakesWithoutInFlightIo) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    std::stop_source ss;
+    std::latch started(1);
+    bool stopped = false;
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        started.count_down();
+        stopped = rt.WaitForStop();
+    }));
+
+    std::jthread stopper([&] {
+        started.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+    });
+
+    rt.Run(ss.get_token());
+    EXPECT_TRUE(stopped);
+}
+
+TEST(RuntimeTest, CancelAllWithNoInFlightIoReturnsZero) {
+    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Result<unsigned> res = Err(std::errc::invalid_argument);
+    ASSERT_TRUE(rt.Spawn([&] { res = rt.CancelAll(); }));
+    rt.Run({});
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, 0U);
+}
+
+TEST(RuntimeTest, WaitForStopAndCancelAllUnblocksParkedAcceptAndRead) {
+    auto addr = SocketAddress::V4(0, "127.0.0.1");
+    ASSERT_TRUE(addr.has_value());
+    auto listener = TcpListen(*addr, 16, false);
+    ASSERT_TRUE(listener.has_value());
+
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime rt(UringID{0}, {.max_fibers = 8,
+                            .ring_cfg = {.sq_entries = 64},
+                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    std::stop_source ss;
+    std::latch parked(2);
+    Result<UniqueFd> accept_res = Err(std::errc::invalid_argument);
+    Result<unsigned> read_res = Err(std::errc::invalid_argument);
+    Result<unsigned> cancel_res = Err(std::errc::invalid_argument);
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        if (rt.WaitForStop()) {
+            cancel_res = rt.CancelAll();
+        }
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        parked.count_down();
+        accept_res = rt.Accept(*listener);
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto buf = rt.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        parked.count_down();
+        read_res = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1));
+    }));
+
+    std::jthread stopper([&] {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+    });
+
+    rt.Run(ss.get_token());
+
+    ASSERT_TRUE(cancel_res.has_value());
+    EXPECT_GE(*cancel_res, 2U);
+    ASSERT_FALSE(accept_res.has_value());
+    EXPECT_EQ(accept_res.error(), std::errc::operation_canceled);
+    ASSERT_FALSE(read_res.has_value());
+    EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
+}
+
+TEST(RuntimeTest, CancelAllReportsCanceledForTimedOp) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime rt(UringID{0}, {.max_fibers = 4,
+                            .ring_cfg = {.sq_entries = 64},
+                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    std::stop_source ss;
+    std::latch parked(1);
+    Result<unsigned> read_res = Err(std::errc::invalid_argument);
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        if (rt.WaitForStop()) {
+            (void)rt.CancelAll();
+        }
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto buf = rt.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        parked.count_down();
+        read_res =
+            rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0, std::chrono::seconds(30));
+    }));
+
+    std::jthread stopper([&] {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+    });
+
+    rt.Run(ss.get_token());
+
+    ASSERT_FALSE(read_res.has_value());
+    EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
+}
+
 TEST(RuntimeTest, DirectYieldToFinishingFiberRecyclesTarget) {
     struct OnExit {
         bool* flag;

@@ -1,4 +1,4 @@
-#include "tinyio/Event.hpp"
+#include "tinyio/event.hpp"
 
 #include <chrono>
 #include <cstddef>
