@@ -502,16 +502,30 @@ bool Runtime::ArmWake() noexcept {
 void Runtime::ResumeReadyFibers(std::size_t max) noexcept {
     assert(current_ == nullptr);
 
-    const std::size_t to_resume = std::min(max, ready_.Size());
-    for (std::size_t i = 0; i < to_resume; ++i) {
+    tick_budget_ = std::min(max, ready_.Size());
+    while (tick_budget_ > 0 && !ready_.Empty()) {
         Fiber* f = ready_.PopFront();
         assert(f != nullptr);
+        --tick_budget_;
         Resume(f);
     }
 }
 
 void Runtime::Yield() noexcept {
     TINYIO_CHECK(current_ != nullptr) << "Yield must only be called from a running fiber";
+    // Fall back to the scheduler when ready_ is empty or the tick budget is
+    // spent so SubmitRing()/ReapCqes() still run and I/O cannot starve.
+    if (tick_budget_ > 0 && !ready_.Empty()) {
+        Fiber* const from = current_;
+        Fiber* const to = ready_.PopFront();
+        assert(to != nullptr && to->rt == this && !to->done && to->pending_cqes == 0 &&
+               to->next == nullptr);
+        --tick_budget_;
+        ready_.PushBack(from);
+        current_ = to;
+        SwitchContext(from->ctx, to->ctx);
+        return;
+    }
     ready_.PushBack(current_);
     Suspend();
 }
@@ -525,10 +539,13 @@ void Runtime::Resume(Fiber* f) noexcept {
 
     current_ = f;
     SwitchContext(scheduler_, f->ctx);
-    current_ = nullptr;
+    // Direct Yield() switches may transfer control to another fiber before
+    // returning to the scheduler, so recycle whichever fiber actually suspended.
+    Fiber* const exited = std::exchange(current_, nullptr);
+    assert(exited != nullptr && exited->rt == this);
 
-    if (f->done) {
-        Recycle(f);
+    if (exited->done) {
+        Recycle(exited);
     }
 }
 
