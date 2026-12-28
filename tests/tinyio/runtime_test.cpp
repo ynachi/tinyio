@@ -531,3 +531,41 @@ TEST(RuntimeTest, WaitForStopAndCancelAllUnblocksParkedAcceptAndRead) {
     ASSERT_FALSE(read_res.has_value());
     EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
 }
+
+TEST(RuntimeTest, CancelAllReportsCanceledForTimedOp) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime rt(UringID{0}, {.max_fibers = 4,
+                            .ring_cfg = {.sq_entries = 64},
+                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    std::stop_source ss;
+    std::latch parked(1);
+    Result<unsigned> read_res = Err(std::errc::invalid_argument);
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        if (rt.WaitForStop()) {
+            (void)rt.CancelAll();
+        }
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto buf = rt.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        parked.count_down();
+        read_res =
+            rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0, std::chrono::seconds(30));
+    }));
+
+    std::jthread stopper([&] {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+    });
+
+    rt.Run(ss.get_token());
+
+    ASSERT_FALSE(read_res.has_value());
+    EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
+}

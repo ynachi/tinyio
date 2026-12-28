@@ -252,7 +252,7 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::chrono::nanoseconds timeout
     Suspend();
 
     if (op_waiter.res < 0) {
-        if (op_waiter.res == -ECANCELED || timeout_waiter.res == -ETIME) {
+        if (timeout_waiter.res == -ETIME) {
             return Err(std::errc::timed_out);
         }
         return Errno(-op_waiter.res);
@@ -333,8 +333,8 @@ Result<void> Runtime::Close(UniqueFd fd) noexcept {
 
 Result<unsigned> Runtime::CancelAll() noexcept {
     auto r = DoIo([](io_uring_sqe* sqe) noexcept {
-        io_uring_prep_cancel(sqe, nullptr, 0);
-        sqe->cancel_flags = IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY;
+        io_uring_prep_cancel(sqe, nullptr,
+                             static_cast<int>(IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY));
     });
     if (!r && (r.error() == std::errc::no_such_file_or_directory ||
                r.error() == std::errc::connection_already_in_progress)) {

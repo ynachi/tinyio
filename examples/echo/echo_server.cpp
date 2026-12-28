@@ -1,19 +1,20 @@
 #include <array>
+#include <csignal>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
-#include <deque>
-#include "argparse.hpp"
-#include <csignal>
 #include <thread>
 
 #include "tinyio/fd.hpp"
 #include "tinyio/logging.hpp"
 #include "tinyio/net.hpp"
 #include "tinyio/runtime.hpp"
+
+#include "argparse.hpp"
 
 // A static, valid HTTP/1.1 response with keep-alive
 constexpr std::string_view k_http_response =
@@ -122,10 +123,9 @@ int main(int argc, char* argv[]) {
 
     // Construct disabled rings up front; each worker activates its ring in Run().
     std::deque<tinyio::Runtime> runtimes;
-        for (std::uint16_t i = 0; i < threads; ++i) {
-            runtimes.emplace_back(static_cast<tinyio::UringID>(i), cfg);
+    for (std::uint16_t i = 0; i < threads; ++i) {
+        runtimes.emplace_back(static_cast<tinyio::UringID>(i), cfg);
     }
-
 
     std::stop_source stop;
     std::vector<std::jthread> workers;
