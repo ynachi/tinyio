@@ -112,6 +112,9 @@ Runtime::Runtime(RuntimeConfig config)
 // TODO: ynachi - come back to this
 Runtime::~Runtime() {
     TINYIO_CHECK(current_ == nullptr) << "Cannot destroy Runtime from inside a running fiber";
+    while ((inbox_.state.load(std::memory_order_acquire) & ~Inbox::k_sleeping) != 0U) {
+        std::this_thread::yield();
+    }
     TINYIO_CHECK(in_flight_io_ == 0) << "Runtime destroyed with in-flight I/O operations";
     TINYIO_CHECK(in_flight_remote_ == 0) << "Runtime destroyed with in-flight remote calls";
     TINYIO_CHECK(pending_remote_ == nullptr &&
@@ -180,7 +183,7 @@ void Runtime::Run(std::stop_token st) {
             ring_->Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
         }
 
-        // A fiber parked in WaitForStop() or Call() is not deadlocked.
+        // A fiber parked in WaitForStop() or Promise::Wait() is not deadlocked.
         assert((live_fibers_ == 0 || !ready_.Empty() || !inbox_empty() || in_flight_io_ > 0 ||
                 in_flight_remote_ > 0 || (may_get_work && !stop_waiters_.Empty())) &&
                "Deadlock: live fibers exist, but none are ready and no I/O is in flight");
@@ -193,12 +196,12 @@ void Runtime::Run(std::stop_token st) {
         bool should_block = nothing_todo();
         if (should_block) {
             if (ArmWake()) {
-                inbox_.sleeping.store(true, std::memory_order_seq_cst);
+                inbox_.state.fetch_or(Inbox::k_sleeping, std::memory_order_seq_cst);
                 should_block = ready_.Empty() &&
                                inbox_.head.load(std::memory_order_seq_cst) == nullptr &&
                                io_uring_cq_ready(&ring_->raw) == 0;
                 if (!should_block) {
-                    inbox_.sleeping.store(false, std::memory_order_relaxed);
+                    inbox_.state.fetch_and(~Inbox::k_sleeping, std::memory_order_relaxed);
                 }
             } else {
                 should_block = false;
@@ -206,7 +209,7 @@ void Runtime::Run(std::stop_token st) {
         }
         const int rc = SubmitRing(ring_->raw, should_block);
         if (should_block) {
-            inbox_.sleeping.store(false, std::memory_order_relaxed);
+            inbox_.state.fetch_and(~Inbox::k_sleeping, std::memory_order_relaxed);
         }
         ReapCqes();
 
@@ -649,17 +652,24 @@ void Runtime::Recycle(Fiber* f) noexcept {
 }
 
 void Runtime::EnqueueRemote(RemoteTask* task) noexcept {
+    std::atomic<std::uint32_t>& state = inbox_.state;
+    state.fetch_add(Inbox::k_enqueuer, std::memory_order_relaxed);
+
     RemoteTask* old = inbox_.head.load(std::memory_order_relaxed);
     do {
         task->next = old;
     } while (!inbox_.head.compare_exchange_weak(old, task, std::memory_order_seq_cst,
                                                 std::memory_order_relaxed));
 
-    // Coalesce wakeups: only write eventfd when transitioning sleeping true -> false.
-    if (inbox_.sleeping.load(std::memory_order_seq_cst) &&
-        inbox_.sleeping.exchange(false, std::memory_order_acq_rel)) {
+    // Coalesce wakeups: only write eventfd when clearing k_sleeping 1 -> 0.
+    if ((state.load(std::memory_order_seq_cst) & Inbox::k_sleeping) != 0U &&
+        (state.fetch_and(~Inbox::k_sleeping, std::memory_order_acq_rel) & Inbox::k_sleeping) !=
+            0U) {
         ring_->Wake();
     }
+
+    // Must be the last access to *this: ~Runtime() waits for enqueuer count == 0.
+    state.fetch_sub(Inbox::k_enqueuer, std::memory_order_release);
 }
 
 void Runtime::DrainInbox(std::size_t max) noexcept {
@@ -693,52 +703,6 @@ void Runtime::DrainInbox(std::size_t max) noexcept {
         --budget;
         task->run(*this, task);
     }
-}
-
-Result<void> Runtime::CallImpl(Runtime& dst, void (*invoke)(void*) noexcept, void* ctx) noexcept {
-    TINYIO_CHECK(current_ != nullptr) << "Call() must only be called from a running fiber";
-    TINYIO_CHECK(IsOnOwnerThread()) << "Call() must be called on this Runtime's thread";
-    if (&dst == this) {
-        invoke(ctx);
-        return {};
-    }
-
-    struct CallFrame {
-        struct Node : RemoteTask {
-            CallFrame* frame = nullptr;
-        };
-
-        Node req{};
-        Node reply{};
-        void (*invoke)(void*) noexcept = nullptr;
-        void* ctx = nullptr;
-        Runtime* src_rt = nullptr;
-        Fiber* caller = nullptr;
-    };
-
-    CallFrame frame{};
-    frame.invoke = invoke;
-    frame.ctx = ctx;
-    frame.src_rt = this;
-    frame.caller = current_;
-    frame.req.frame = &frame;
-    frame.req.run = [](Runtime&, RemoteTask* self) noexcept {
-        auto* f = static_cast<CallFrame::Node*>(self)->frame;
-        f->invoke(f->ctx);
-        f->src_rt->EnqueueRemote(&f->reply);
-    };
-    frame.reply.frame = &frame;
-    frame.reply.run = [](Runtime& rt, RemoteTask* self) noexcept {
-        auto* f = static_cast<CallFrame::Node*>(self)->frame;
-        assert(rt.in_flight_remote_ > 0);
-        --rt.in_flight_remote_;
-        rt.ready_.PushBack(f->caller);
-    };
-
-    ++in_flight_remote_;
-    dst.EnqueueRemote(&frame.req);
-    Suspend();
-    return {};
 }
 
 bool Runtime::Post(std::move_only_function<void()> fn) noexcept {

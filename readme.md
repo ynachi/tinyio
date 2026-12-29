@@ -27,7 +27,7 @@ OS thread
 Each `Runtime` instance is **single-threaded** — only the thread that starts it in `Run()` may drive it or submit I/O.
 Scaling is done horizontally by running one `Runtime` per thread; for network traffic, multiple listeners can share one
 port via `SO_REUSEPORT` (`TcpListen(addr, backlog, /*reuse_port=*/true)`). Cross-thread work submission goes through
-each `Runtime`'s lock-free MPSC inbox (`Post` / `Call`, with coalesced `eventfd` wakeups when idle), while
+each `Runtime`'s lock-free MPSC inbox (`Post` + `Promise<T>`, with coalesced `eventfd` wakeups when idle), while
 `std::stop_token` is used to signal shutdown.
 
 ---
@@ -241,10 +241,6 @@ void rt.Yield() noexcept;
 // with std::errc::operation_canceled). Returns the count of canceled requests.
 [[nodiscard]] Result<unsigned> rt.CancelAll() noexcept;
 
-// Fiber only. Runs `fn()` synchronously on `dst`'s scheduler loop (no active fiber
-// on `dst`) and suspends the caller until `fn()` completes.
-[[nodiscard]] Result<void> rt.Call(Runtime& dst, Fn&& fn) noexcept;
-
 // Thread-safe. Enqueues `fn` to run on this Runtime's scheduler loop (no active
 // fiber). Returns false if allocation fails.
 [[nodiscard]] bool rt.Post(std::move_only_function<void()> fn) noexcept;
@@ -399,6 +395,26 @@ int result = 0;
     done.Set();
 });
 done.Wait();  // suspends this fiber until Set() runs
+```
+
+### Cross-thread promise (`Promise<T>`)
+
+`"tinyio/promise.hpp"` provides `Promise<T>` (and `Promise<void>`), a single-shot, single-waiter promise for awaiting
+results from another `Runtime` or an external OS thread without allocating on the reply path:
+
+- `Promise<T>(Runtime& rt)` — bound to one `Runtime`.
+- `Set(value)` / `Set()` — thread-safe, infallible, callable at most once (reuses an embedded `RemoteTask` node).
+- `Wait()` — fiber only on `rt`, callable at most once; returns `T` (or `void`).
+- `IsReady()` — returns whether `Set()` has completed.
+- Must not be destroyed while a fiber is waiting on it.
+
+```cpp
+tinyio::Promise<int> p(rt_a);
+TINYIO_CHECK(rt_b.Post([&] {
+    // Runs on rt_b's loop; can also rt_b.Spawn(...) and call p.Set(...) from a fiber.
+    p.Set(42);
+}));
+int value = p.Wait();  // suspends this fiber on rt_a until p.Set(...) runs
 ```
 
 ---

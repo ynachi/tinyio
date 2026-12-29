@@ -35,6 +35,7 @@ target_sources(tinyio
         fixed_buffer.hpp
         logging.hpp
         net.hpp
+        promise.hpp
         result.hpp
         runtime.hpp
         stack.hpp

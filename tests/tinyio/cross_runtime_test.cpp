@@ -6,26 +6,45 @@
 #include <chrono>
 #include <cstdint>
 #include <latch>
+#include <memory>
+#include <optional>
 #include <stop_token>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include <gtest/gtest.h>
 
+#include "tinyio/promise.hpp"
+#include "tinyio/result.hpp"
 #include "tinyio/runtime.hpp"
 
 namespace tinyio {
 namespace {
 
-TEST(CrossRuntimeTest, SelfCall) {
+TEST(CrossRuntimeTest, PromiseSetBeforeWaitDoesNotSuspend) {
     Runtime rt;
-    int x = 0;
+    Promise<std::unique_ptr<int>> p_val(rt);
+    Promise<void> p_void(rt);
+
+    EXPECT_FALSE(p_val.IsReady());
+    EXPECT_FALSE(p_void.IsReady());
+    p_val.Set(std::make_unique<int>(42));
+    p_void.Set();
+    EXPECT_TRUE(p_val.IsReady());
+    EXPECT_TRUE(p_void.IsReady());
+
+    std::vector<int> order;
     EXPECT_TRUE(rt.Spawn([&] {
-        auto r = rt.Call(rt, [&] { x = 42; });
-        EXPECT_TRUE(r.has_value());
+        auto v = p_val.Wait();
+        p_void.Wait();
+        EXPECT_EQ(*v, 42);
+        order.push_back(1);
     }));
+    EXPECT_TRUE(rt.Spawn([&] { order.push_back(2); }));
+
     rt.Run({});
-    EXPECT_EQ(x, 42);
+    EXPECT_EQ(order, (std::vector<int>{1, 2}));
 }
 
 TEST(CrossRuntimeTest, PingPongSequentialWithEmptyStopToken) {
@@ -40,15 +59,15 @@ TEST(CrossRuntimeTest, PingPongSequentialWithEmptyStopToken) {
     int ok = 0;
     EXPECT_TRUE(src.Spawn([&] {
         for (int i = 0; i < k_iters; ++i) {
-            std::uint64_t seen = 0;
-            auto r = src.Call(dst, [&] { seen = ++dst_counter; });
-            ASSERT_TRUE(r.has_value());
+            Promise<std::uint64_t> p(src);
+            ASSERT_TRUE(dst.Post([&] { p.Set(++dst_counter); }));
+            const std::uint64_t seen = p.Wait();
             EXPECT_EQ(seen, static_cast<std::uint64_t>(i + 1));
             ++ok;
         }
         stop_dst.request_stop();
     }));
-    // Empty stop_token on src verifies in_flight_remote_ > 0 arms wake_fd and prevents exit.
+    // Empty stop_token on src verifies in_flight_remote_ > 0 prevents exit and deadlock assert.
     src.Run({});
     dst_thread.join();
 
@@ -56,7 +75,7 @@ TEST(CrossRuntimeTest, PingPongSequentialWithEmptyStopToken) {
     EXPECT_EQ(dst_counter, static_cast<std::uint64_t>(k_iters));
 }
 
-TEST(CrossRuntimeTest, FanInConcurrentCalls) {
+TEST(CrossRuntimeTest, FanInConcurrentPromises) {
     constexpr int k_producers = 3;
     constexpr int k_fibers_per_producer = 16;
     constexpr int k_calls_per_fiber = 300;
@@ -76,8 +95,9 @@ TEST(CrossRuntimeTest, FanInConcurrentCalls) {
             for (int f = 0; f < k_fibers_per_producer; ++f) {
                 EXPECT_TRUE(src.Spawn([&] {
                     for (int i = 0; i < k_calls_per_fiber; ++i) {
-                        auto r = src.Call(dst, [&] { ++dst_sum; });
-                        ASSERT_TRUE(r.has_value());
+                        Promise<std::uint64_t> prom(src);
+                        ASSERT_TRUE(dst.Post([&] { prom.Set(++dst_sum); }));
+                        (void)prom.Wait();
                     }
                 }));
             }
@@ -93,7 +113,7 @@ TEST(CrossRuntimeTest, FanInConcurrentCalls) {
     EXPECT_EQ(dst_sum, k_expected);
 }
 
-TEST(CrossRuntimeTest, BidirectionalConcurrentCalls) {
+TEST(CrossRuntimeTest, BidirectionalConcurrentPromises) {
     constexpr int k_fibers = 32;
     constexpr int k_calls = 300;
     constexpr std::uint64_t k_expected = static_cast<std::uint64_t>(k_fibers * k_calls);
@@ -112,8 +132,12 @@ TEST(CrossRuntimeTest, BidirectionalConcurrentCalls) {
         for (int f = 0; f < k_fibers; ++f) {
             EXPECT_TRUE(self.Spawn([&] {
                 for (int i = 0; i < k_calls; ++i) {
-                    auto r = self.Call(peer, [&] { ++peer_count; });
-                    ASSERT_TRUE(r.has_value());
+                    Promise<void> prom(self);
+                    ASSERT_TRUE(peer.Post([&] {
+                        ++peer_count;
+                        prom.Set();
+                    }));
+                    prom.Wait();
                 }
                 if (local_done.fetch_add(1, std::memory_order_acq_rel) + 1 == k_fibers) {
                     if (done_senders.fetch_add(1, std::memory_order_acq_rel) + 1 == 2) {
@@ -133,6 +157,113 @@ TEST(CrossRuntimeTest, BidirectionalConcurrentCalls) {
 
     EXPECT_EQ(count_on_a, k_expected);
     EXPECT_EQ(count_on_b, k_expected);
+}
+
+TEST(CrossRuntimeTest, ParallelFanOutAcrossRuntimesAndLocalIo) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime dst_a;
+    Runtime dst_b;
+    std::stop_source stop_a;
+    std::stop_source stop_b;
+    std::jthread ta([&] { dst_a.Run(stop_a.get_token()); });
+    std::jthread tb([&] { dst_b.Run(stop_b.get_token()); });
+
+    Runtime src({.max_fibers = 4,
+                 .ring_cfg = {.sq_entries = 64},
+                 .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    int a_res = 0;
+    int b_res = 0;
+    char ch = '\0';
+
+    EXPECT_TRUE(src.Spawn([&] {
+        Promise<int> pa(src);
+        Promise<int> pb(src);
+        ASSERT_TRUE(dst_a.Post([&] { pa.Set(10); }));
+        ASSERT_TRUE(dst_b.Post([&] {
+            pb.Set(32);
+            ASSERT_EQ(::write(wfd.Get(), "f", 1), 1);
+        }));
+
+        auto buf = src.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        auto n = src.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1));
+        ASSERT_TRUE(n.has_value());
+        EXPECT_EQ(*n, 1U);
+        ch = static_cast<char>(*buf->Data());
+
+        a_res = pa.Wait();
+        b_res = pb.Wait();
+        stop_a.request_stop();
+        stop_b.request_stop();
+    }));
+
+    src.Run({});
+    ta.join();
+    tb.join();
+
+    EXPECT_EQ(a_res + b_res, 42);
+    EXPECT_EQ(ch, 'f');
+}
+
+TEST(CrossRuntimeTest, PromiseResolvedBySpawnedRemoteIoFiber) {
+    Runtime dst;
+    Runtime src;
+    std::stop_source stop_dst;
+    std::jthread dst_thread([&] { dst.Run(stop_dst.get_token()); });
+
+    auto run_remote_io = [&]() -> Result<int> {
+        Promise<Result<int>> p(src);
+        EXPECT_TRUE(dst.Post([&] {
+            if (!dst.Spawn([&] {
+                    auto slept = dst.Sleep(std::chrono::milliseconds(2));
+                    if (!slept) {
+                        p.Set(Err(slept.error()));
+                        return;
+                    }
+                    p.Set(42);
+                })) {
+                p.Set(Err(std::errc::resource_unavailable_try_again));
+            }
+        }));
+        const int v = TINYIO_TRY(p.Wait());
+        stop_dst.request_stop();
+        return v;
+    };
+
+    Result<int> res = Err(std::errc::invalid_argument);
+    EXPECT_TRUE(src.Spawn([&] { res = run_remote_io(); }));
+    src.Run({});
+    dst_thread.join();
+
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, 42);
+}
+
+TEST(CrossRuntimeTest, PromiseResolvedFromExternalStdThread) {
+    Runtime rt;
+    std::unique_ptr<int> got;
+    std::jthread worker;
+
+    EXPECT_TRUE(rt.Spawn([&] {
+        Promise<std::unique_ptr<int>> p(rt);
+        worker = std::jthread([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            p.Set(std::make_unique<int>(99));
+        });
+        got = p.Wait();
+    }));
+
+    // Empty stop_token verifies waiting on a Promise from an external std::thread
+    // neither trips the deadlock assert nor loses its wakeup.
+    rt.Run({});
+    worker.join();
+
+    ASSERT_NE(got, nullptr);
+    EXPECT_EQ(*got, 99);
 }
 
 TEST(CrossRuntimeTest, PostBeforeRunDrainsInFifoOrder) {
@@ -241,29 +372,6 @@ TEST(CrossRuntimeTest, ExternalStdThreadsPost) {
     EXPECT_EQ(received, k_expected);
 }
 
-TEST(CrossRuntimeTest, CallCanSpawnFiberOnDestination) {
-    Runtime dst;
-    Runtime src;
-    std::stop_source stop_dst;
-    bool fiber_ran = false;
-    std::jthread dst_thread([&] { dst.Run(stop_dst.get_token()); });
-
-    EXPECT_TRUE(src.Spawn([&] {
-        bool spawned = false;
-        auto r = src.Call(dst, [&] {
-            spawned = dst.Spawn([&] {
-                fiber_ran = true;
-                stop_dst.request_stop();
-            });
-        });
-        ASSERT_TRUE(r.has_value());
-        EXPECT_TRUE(spawned);
-    }));
-    src.Run({});
-    dst_thread.join();
-    EXPECT_TRUE(fiber_ran);
-}
-
 TEST(CrossRuntimeTest, WakeFromParkedSleep) {
     Runtime dst;
     Runtime src;
@@ -274,8 +382,12 @@ TEST(CrossRuntimeTest, WakeFromParkedSleep) {
     EXPECT_TRUE(src.Spawn([&] {
         for (int i = 0; i < 50; ++i) {
             std::this_thread::sleep_for(std::chrono::microseconds(200));
-            auto r = src.Call(dst, [&] { ++count; });
-            ASSERT_TRUE(r.has_value());
+            Promise<void> p(src);
+            ASSERT_TRUE(dst.Post([&] {
+                ++count;
+                p.Set();
+            }));
+            p.Wait();
         }
         stop_dst.request_stop();
     }));
@@ -284,7 +396,7 @@ TEST(CrossRuntimeTest, WakeFromParkedSleep) {
     EXPECT_EQ(count, 50U);
 }
 
-TEST(CrossRuntimeTest, CallAndPostWakeRuntimeParkedOnLocalIoWithEmptyStopToken) {
+TEST(CrossRuntimeTest, PostWakesRuntimeParkedOnLocalIoWithEmptyStopToken) {
     std::array<int, 2> p{-1, -1};
     ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
     UniqueFd rfd{p[0]};
@@ -307,19 +419,24 @@ TEST(CrossRuntimeTest, CallAndPostWakeRuntimeParkedOnLocalIoWithEmptyStopToken) 
     }));
 
     // Empty stop_token on dst: wake_fd and inbox_.sleeping must still be armed when
-    // dst blocks on local I/O so incoming Call()/Post() do not lose wakeups.
+    // dst blocks on local I/O so incoming Post() does not lose wakeups.
     std::jthread dst_thread([&] { dst.Run({}); });
 
     parked.wait();
     std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
     Runtime src;
-    int call_count = 0;
+    int ping_count = 0;
     bool post_ran = false;
     EXPECT_TRUE(src.Spawn([&] {
-        auto r = src.Call(dst, [&] { ++call_count; });
-        ASSERT_TRUE(r.has_value());
-        EXPECT_TRUE(dst.Post([&] {
+        Promise<void> ping(src);
+        ASSERT_TRUE(dst.Post([&] {
+            ++ping_count;
+            ping.Set();
+        }));
+        ping.Wait();
+
+        ASSERT_TRUE(dst.Post([&] {
             post_ran = true;
             ASSERT_EQ(::write(wfd.Get(), "w", 1), 1);
         }));
@@ -327,7 +444,7 @@ TEST(CrossRuntimeTest, CallAndPostWakeRuntimeParkedOnLocalIoWithEmptyStopToken) 
     src.Run({});
     dst_thread.join();
 
-    EXPECT_EQ(call_count, 1);
+    EXPECT_EQ(ping_count, 1);
     EXPECT_TRUE(post_ran);
     EXPECT_EQ(ch, 'w');
 }
@@ -339,6 +456,31 @@ TEST(CrossRuntimeDeathTest, DestroyedWithUndrainedPostAborts) {
             (void)dst.Post([] {});
         },
         "Runtime destroyed with undrained inbox tasks");
+}
+
+TEST(PromiseDeathTest, WaitOutsideFiberAborts) {
+    Runtime rt;
+    Promise<int> p(rt);
+    EXPECT_DEATH((void)p.Wait(), "MUST be called only from a running fiber");
+}
+
+TEST(PromiseDeathTest, DoubleSetAborts) {
+    Runtime rt;
+    Promise<int> p(rt);
+    p.Set(1);
+    EXPECT_DEATH(p.Set(2), "Promise::Set MUST be called at most once");
+}
+
+TEST(PromiseDeathTest, DestroyedWhileWaitingAborts) {
+    EXPECT_DEATH(
+        {
+            Runtime rt;
+            std::optional<Promise<void>> p(std::in_place, rt);
+            (void)rt.Spawn([&] { p->Wait(); });
+            (void)rt.Spawn([&] { p.reset(); });
+            rt.Run({});
+        },
+        "Promise destroyed while a fiber is waiting on it");
 }
 
 }  // namespace

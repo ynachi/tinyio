@@ -20,7 +20,6 @@
 #include <optional>
 #include <span>
 #include <stop_token>
-#include <type_traits>
 #include <vector>
 
 #include "tinyio/fd.hpp"
@@ -36,6 +35,7 @@ struct io_uring_sqe;
 namespace tinyio {
 
 namespace detail {
+class PromiseBase;
 struct Uring;
 }  // namespace detail
 
@@ -145,18 +145,6 @@ public:
 
     [[nodiscard]] Result<void> Sleep(std::chrono::nanoseconds duration) noexcept;
 
-    // Fiber only. Runs `fn()` synchronously on `dst`'s scheduler loop (with no active
-    // fiber on `dst`, so `fn` must not block or call fiber-only I/O directly; call
-    // `dst.Spawn(...)` from inside `fn` if fiber work is needed). Suspends the calling
-    // fiber on `*this` until `fn()` completes. An exception escaping `fn` terminates.
-    // `dst` must outlive in-flight calls and run its loop to drain them.
-    template <class Fn>
-        requires std::is_invocable_r_v<void, Fn&>
-    [[nodiscard]] Result<void> Call(Runtime& dst, Fn&& fn) noexcept {
-        using F = std::remove_reference_t<Fn>;
-        return CallImpl(dst, [](void* p) noexcept { (*static_cast<F*>(p))(); }, std::addressof(fn));
-    }
-
     // Thread-safe (callable from any fiber or external thread). Enqueues `fn` to run
     // on this Runtime's scheduler loop (with no active fiber, so `fn` must not block
     // or call fiber-only I/O directly). An exception escaping `fn` terminates. Returns
@@ -172,6 +160,7 @@ private:
     friend void FiberMain(void*) noexcept;
     friend class FixedBuffer;
     friend class Event;
+    friend class detail::PromiseBase;
 
     struct RemoteTask {
         RemoteTask* next = nullptr;
@@ -179,8 +168,11 @@ private:
     };
 
     struct alignas(64) Inbox {
+        static constexpr std::uint32_t k_sleeping = 1U;
+        static constexpr std::uint32_t k_enqueuer = 2U;
+
         std::atomic<RemoteTask*> head{nullptr};
-        std::atomic<bool> sleeping{false};
+        std::atomic<std::uint32_t> state{0};
     };
 
     struct BufferSlots {
@@ -201,8 +193,6 @@ private:
     std::size_t ReapCqes() noexcept;
     void EnqueueRemote(RemoteTask* task) noexcept;
     void DrainInbox(std::size_t max) noexcept;
-    [[nodiscard]] Result<void> CallImpl(Runtime& dst, void (*invoke)(void*) noexcept,
-                                        void* ctx) noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
     [[nodiscard]] bool IsOnOwnerThread() const noexcept;
