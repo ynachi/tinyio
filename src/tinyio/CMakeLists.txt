@@ -21,6 +21,7 @@ target_sources(tinyio
         net.cpp
         runtime.cpp
         stack_arena.cpp
+        uring.hpp
 
         PUBLIC
         FILE_SET HEADERS
@@ -39,7 +40,6 @@ target_sources(tinyio
         stack.hpp
         stack_arena.hpp
         tinyio.hpp
-        uring.hpp
         event.hpp
         "${PROJECT_BINARY_DIR}/src/tinyio/version.h"
 )
@@ -64,13 +64,19 @@ endif ()
 
 target_link_libraries(tinyio
         PUBLIC
-        tinyio::liburing
         Threads::Threads
         PRIVATE
         # The strict warning set applies to tinyio's own sources only. Kept out
         # of the export: a static library records its private dependencies in
         # the link interface, and the flags would reach consumers.
         "$<BUILD_INTERFACE:tinyio::warnings>")
+
+if (TINYIO_FETCH_LIBURING AND TINYIO_BUILD_SHARED)
+    target_link_libraries(tinyio PRIVATE "$<BUILD_INTERFACE:tinyio::liburing>")
+    target_link_options(tinyio PRIVATE "-Wl,--exclude-libs,liburing.a")
+else ()
+    target_link_libraries(tinyio PRIVATE tinyio::liburing)
+endif ()
 
 # mimalloc is optional: TINYIO_USE_MIMALLOC turns it on, and the release
 # preset does. It replaces the global allocator of everything that links
@@ -93,13 +99,20 @@ set(TINYIO_INSTALL_CMAKEDIR "${CMAKE_INSTALL_LIBDIR}/cmake/tinyio")
 install(TARGETS tinyio
         EXPORT tinyio-targets
         FILE_SET HEADERS)
+if (TINYIO_FETCH_LIBURING AND NOT TINYIO_BUILD_SHARED)
+    get_target_property(_tinyio_liburing_archive tinyio::liburing IMPORTED_LOCATION)
+    install(FILES "${_tinyio_liburing_archive}"
+            DESTINATION "${CMAKE_INSTALL_LIBDIR}"
+            RENAME "libtinyio_uring.a")
+endif ()
 install(EXPORT tinyio-targets
         NAMESPACE tinyio::
         DESTINATION "${TINYIO_INSTALL_CMAKEDIR}")
 
 configure_package_config_file(tinyio-config.cmake.in
         "${CMAKE_CURRENT_BINARY_DIR}/tinyio-config.cmake"
-        INSTALL_DESTINATION "${TINYIO_INSTALL_CMAKEDIR}")
+        INSTALL_DESTINATION "${TINYIO_INSTALL_CMAKEDIR}"
+        PATH_VARS CMAKE_INSTALL_LIBDIR)
 write_basic_package_version_file("${CMAKE_CURRENT_BINARY_DIR}/tinyio-config-version.cmake"
         COMPATIBILITY SameMajorVersion)
 install(FILES

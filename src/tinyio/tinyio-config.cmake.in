@@ -1,18 +1,23 @@
 @PACKAGE_INIT@
 
-# tinyio depends only on Threads and liburing (>= 2.9).
 include(CMakeFindDependencyMacro)
 
 find_dependency(Threads)
 
-# The exported target links tinyio::liburing. The build tree points it at the
-# pinned liburing it compiles in place; installed, it is the system liburing,
-# found through pkg-config.
 if (NOT TARGET tinyio::liburing)
-    find_dependency(PkgConfig)
-    pkg_check_modules(LibUring REQUIRED IMPORTED_TARGET liburing>=2.9)
-    add_library(tinyio::liburing INTERFACE IMPORTED)
-    target_link_libraries(tinyio::liburing INTERFACE PkgConfig::LibUring)
+    if (@TINYIO_FETCH_LIBURING@)
+        if (NOT @TINYIO_BUILD_SHARED@)
+            set_and_check(_tinyio_libdir "@PACKAGE_CMAKE_INSTALL_LIBDIR@")
+            add_library(tinyio::liburing STATIC IMPORTED)
+            set_target_properties(tinyio::liburing PROPERTIES
+                    IMPORTED_LOCATION "${_tinyio_libdir}/libtinyio_uring.a")
+        endif ()
+    else ()
+        find_dependency(PkgConfig)
+        pkg_check_modules(LibUring REQUIRED IMPORTED_TARGET liburing>=2.9)
+        add_library(tinyio::liburing INTERFACE IMPORTED)
+        target_link_libraries(tinyio::liburing INTERFACE PkgConfig::LibUring)
+    endif ()
 endif ()
 
 include("${CMAKE_CURRENT_LIST_DIR}/tinyio-targets.cmake")

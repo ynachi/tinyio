@@ -25,9 +25,9 @@ static_assert(SizeClassFor(1U << 20) == SizeClass::M1);
 static_assert(SizeClassFor((1U << 20) + 1) == std::nullopt);
 
 TEST(FixedBufferTest, LifoAcquireAndMoveRelease) {
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 2)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 2)});
 
     EXPECT_FALSE(rt.GetBuffer(SizeClass::K16).has_value());  // unconfigured class
 
@@ -54,8 +54,7 @@ TEST(FixedBufferTest, LifoAcquireAndMoveRelease) {
 }
 
 TEST(FixedBufferTest, ArenaLayoutAndTwoMiBAlignment) {
-    Runtime rt(UringID{0},
-               {.max_fibers = 4,
+    Runtime rt({.max_fibers = 4,
                 .ring_cfg = {.sq_entries = 64},
                 .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 2).Set(SizeClass::K64, 1)});
 
@@ -75,9 +74,9 @@ TEST(FixedBufferTest, ReadAndWriteAtBufferOffset) {
     UniqueFd fd{::memfd_create("fixed_buf_off", MFD_CLOEXEC)};
     ASSERT_TRUE(fd.Valid());
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 2)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 2)});
 
     ASSERT_TRUE(rt.Spawn([&] {
         auto src = rt.GetBuffer(SizeClass::K4);
@@ -124,8 +123,7 @@ TEST(FixedBufferDeathTest, LeakedBufferAborts) {
     EXPECT_DEATH(
         {
             FixedBuffer leaked;
-            Runtime rt(UringID{0},
-                       {.max_fibers = 4, .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+            Runtime rt({.max_fibers = 4, .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
             leaked = *rt.GetBuffer(SizeClass::K4);
         },
         "outlive their Runtime");
@@ -135,9 +133,9 @@ TEST(FixedBufferDeathTest, LeakedBufferAborts) {
 TEST(FixedBufferDeathTest, BufferOffsetOutOfBoundsAborts) {
     EXPECT_DEATH(
         {
-            Runtime rt(UringID{0}, {.max_fibers = 4,
-                                    .ring_cfg = {.sq_entries = 64},
-                                    .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+            Runtime rt({.max_fibers = 4,
+                        .ring_cfg = {.sq_entries = 64},
+                        .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
             (void)rt.Spawn([&] {
                 UniqueFd fd{::memfd_create("death", MFD_CLOEXEC)};
                 auto buf = rt.GetBuffer(SizeClass::K4);
@@ -151,7 +149,7 @@ TEST(FixedBufferDeathTest, BufferOffsetOutOfBoundsAborts) {
 TEST(FixedBufferDeathTest, EmptyOrForeignBufferAborts) {
     EXPECT_DEATH(
         {
-            Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+            Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
             (void)rt.Spawn([&] {
                 UniqueFd fd{::memfd_create("death_empty", MFD_CLOEXEC)};
                 FixedBuffer empty;

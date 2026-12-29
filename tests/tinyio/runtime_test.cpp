@@ -20,7 +20,7 @@
 using namespace tinyio;
 
 TEST(RuntimeTest, BasicRunToCompletion) {
-    Runtime rt(UringID{0});
+    Runtime rt;
     int count = 0;
     bool ok = rt.Spawn([&] {
         for (int i = 0; i < 10; ++i) {
@@ -33,7 +33,7 @@ TEST(RuntimeTest, BasicRunToCompletion) {
 }
 
 TEST(RuntimeTest, NestedSpawn) {
-    Runtime rt(UringID{0}, {.max_fibers = 16});
+    Runtime rt({.max_fibers = 16});
     bool a_done = false;
     bool b_done = false;
 
@@ -50,7 +50,7 @@ TEST(RuntimeTest, NestedSpawn) {
 }
 
 TEST(RuntimeTest, YieldFairnessFifo) {
-    Runtime rt(UringID{0}, {.max_fibers = 16});
+    Runtime rt({.max_fibers = 16});
     std::vector<std::string_view> log;
 
     ASSERT_TRUE(rt.Spawn([&] {
@@ -73,7 +73,7 @@ TEST(RuntimeTest, YieldFairnessFifo) {
 TEST(RuntimeTest, FibersExceedingTickBatchAllComplete) {
     // Exceeds k_max_resume_per_tick (256), spanning multiple Run() ticks.
     constexpr std::size_t k_fiber_count = 600;
-    Runtime rt(UringID{0}, {.max_fibers = k_fiber_count});
+    Runtime rt({.max_fibers = k_fiber_count});
     // Per-fiber progress: 0 = never ran, 1 = yielded without resuming, 2 = completed.
     std::vector<int> steps(k_fiber_count, 0);
 
@@ -92,7 +92,7 @@ TEST(RuntimeTest, FibersExceedingTickBatchAllComplete) {
 }
 
 TEST(RuntimeTest, PoolExhaustionAndRecycling) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
 
     int ran = 0;
     for (int i = 0; i < 4; ++i) {
@@ -120,7 +120,7 @@ TEST(RuntimeTest, PoolExhaustionAndRecycling) {
 }
 
 TEST(RuntimeTest, RaiiCaptureRelease) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
 
     auto shared = std::make_shared<int>(42);
     std::weak_ptr<int> weak = shared;
@@ -145,7 +145,7 @@ TEST(RuntimeTest, RaiiCaptureRelease) {
 }
 
 TEST(RuntimeDeathTest, SpawnEmptyFunctionAborts) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     EXPECT_DEATH((void)rt.Spawn({}), "Cannot spawn an empty function");
     EXPECT_DEATH((void)rt.Spawn(nullptr), "Cannot spawn an empty function");
 }
@@ -153,7 +153,7 @@ TEST(RuntimeDeathTest, SpawnEmptyFunctionAborts) {
 TEST(RuntimeDeathTest, RunInsideFiberAborts) {
     EXPECT_DEATH(
         {
-            Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+            Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
             (void)rt.Spawn([&] { rt.Run({}); });
             rt.Run({});
         },
@@ -161,7 +161,7 @@ TEST(RuntimeDeathTest, RunInsideFiberAborts) {
 }
 
 TEST(RuntimeTest, StopTokenWakesIdleRun) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     std::stop_source ss;
 
     std::jthread stopper([&] {
@@ -174,7 +174,7 @@ TEST(RuntimeTest, StopTokenWakesIdleRun) {
 }
 
 TEST(RuntimeTest, StopTokenAlreadyRequestedReturnsImmediately) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     std::stop_source ss;
     ss.request_stop();
 
@@ -183,7 +183,7 @@ TEST(RuntimeTest, StopTokenAlreadyRequestedReturnsImmediately) {
 }
 
 TEST(RuntimeTest, StopTokenDrainsLiveFibersBeforeExit) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     std::stop_source ss;
     int steps = 0;
 
@@ -200,7 +200,7 @@ TEST(RuntimeTest, StopTokenDrainsLiveFibersBeforeExit) {
 
 TEST(RuntimeTest, StopTokenShutdownDrainsThousandsOfFibers) {
     constexpr std::size_t k_fiber_count = 4000;
-    Runtime rt(UringID{0}, {.max_fibers = k_fiber_count, .ring_cfg = {.sq_entries = 256}});
+    Runtime rt({.max_fibers = k_fiber_count, .ring_cfg = {.sq_entries = 256}});
     std::stop_source ss;
     std::stop_token st = ss.get_token();
 
@@ -244,9 +244,9 @@ TEST(RuntimeDeathTest, IoOutsideFiberAborts) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     auto buf = rt.GetBuffer(SizeClass::K4);
     ASSERT_TRUE(buf.has_value());
     EXPECT_DEATH((void)rt.Read(rfd, *buf, 4, 0), "I/O must only be called from a running fiber");
@@ -260,9 +260,9 @@ TEST(RuntimeTest, DroppedStopSourceWithArmedWakeExits) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::stop_source ss;
     std::stop_token st = ss.get_token();
     std::latch parked(1);
@@ -296,9 +296,9 @@ TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::latch parked(1);
     bool io_done = false;
     char ch = '\0';
@@ -329,7 +329,7 @@ TEST(RuntimeTest, CpuYieldAlongsideInFlightIo) {
 }
 
 TEST(RuntimeTest, SleepZeroAndPositiveDurationComplete) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     Result<void> zero_sleep = Err(std::errc::invalid_argument);
     Result<void> normal_sleep = Err(std::errc::invalid_argument);
     ASSERT_TRUE(rt.Spawn([&] {
@@ -347,9 +347,9 @@ TEST(RuntimeTest, StopTokenDrainsInFlightAndCleanupIo) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::stop_source ss;
 
     std::latch parked(1);
@@ -389,9 +389,9 @@ TEST(RuntimeTest, PerOpTimeoutAndCompletionBeforeExpiry) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::latch ready_for_write(1);
     char got = '\0';
 
@@ -436,7 +436,7 @@ TEST(RuntimeTest, PerOpTimeoutAndCompletionBeforeExpiry) {
 }
 
 TEST(RuntimeTest, WaitForStopReturnsImmediatelyWhenEmptyOrStopped) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     bool empty_res = true;
     ASSERT_TRUE(rt.Spawn([&] { empty_res = rt.WaitForStop(); }));
     rt.Run({});
@@ -451,7 +451,7 @@ TEST(RuntimeTest, WaitForStopReturnsImmediatelyWhenEmptyOrStopped) {
 }
 
 TEST(RuntimeTest, WaitForStopWakesWithoutInFlightIo) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     std::stop_source ss;
     std::latch started(1);
     bool stopped = false;
@@ -472,7 +472,7 @@ TEST(RuntimeTest, WaitForStopWakesWithoutInFlightIo) {
 }
 
 TEST(RuntimeTest, CancelAllWithNoInFlightIoReturnsZero) {
-    Runtime rt(UringID{0}, {.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
     Result<unsigned> res = Err(std::errc::invalid_argument);
     ASSERT_TRUE(rt.Spawn([&] { res = rt.CancelAll(); }));
     rt.Run({});
@@ -491,9 +491,9 @@ TEST(RuntimeTest, WaitForStopAndCancelAllUnblocksParkedAcceptAndRead) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 8,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 8,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::stop_source ss;
     std::latch parked(2);
     Result<UniqueFd> accept_res = Err(std::errc::invalid_argument);
@@ -538,9 +538,9 @@ TEST(RuntimeTest, CancelAllReportsCanceledForTimedOp) {
     UniqueFd rfd{p[0]};
     UniqueFd wfd{p[1]};
 
-    Runtime rt(UringID{0}, {.max_fibers = 4,
-                            .ring_cfg = {.sq_entries = 64},
-                            .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
     std::stop_source ss;
     std::latch parked(1);
     Result<unsigned> read_res = Err(std::errc::invalid_argument);
@@ -583,7 +583,7 @@ TEST(RuntimeTest, DirectYieldToFinishingFiberRecyclesTarget) {
         OnExit& operator=(OnExit&&) = delete;
     };
 
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
     bool a_done = false;
     bool b_destroyed = false;
     bool c_ran = false;

@@ -124,7 +124,7 @@ int main(int argc, char* argv[]) {
     // Construct disabled rings up front; each worker activates its ring in Run().
     std::deque<tinyio::Runtime> runtimes;
     for (std::uint16_t i = 0; i < threads; ++i) {
-        runtimes.emplace_back(static_cast<tinyio::UringID>(i), cfg);
+        runtimes.emplace_back(cfg);
     }
 
     std::stop_source stop;

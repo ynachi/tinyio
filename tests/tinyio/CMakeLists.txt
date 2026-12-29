@@ -4,6 +4,7 @@ tinyio_add_test(tinyio_tests
         fixed_buffer_test.cpp
         logging_test.cpp
         net_test.cpp
+        result_test.cpp
         runtime_test.cpp
         event_test.cpp
 )

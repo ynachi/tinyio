@@ -13,10 +13,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
 #include <system_error>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -66,11 +68,11 @@ bool IsTransient(int rc) { return rc == -EINTR || rc == -EBUSY || rc == -EAGAIN;
 
 }  // namespace
 
-Runtime::Runtime(UringID id, RuntimeConfig config)
+Runtime::Runtime(RuntimeConfig config)
     : stacks_(config.max_fibers, config.stack_size),
       fibers_(config.max_fibers),
       buffers_(config.buffer_pools),
-      ring_(config.ring_cfg, id) {
+      ring_(std::make_unique<detail::Uring>(config.ring_cfg)) {
     for (std::size_t i = 0; i < config.max_fibers; ++i) {
         fibers_[i].stack = stacks_[i];
         fibers_[i].rt = this;
@@ -79,7 +81,7 @@ Runtime::Runtime(UringID id, RuntimeConfig config)
 
     if (buffers_.TotalBytes() > 0) {
         const auto iovs = buffers_.Chunks();
-        if (const int rc = io_uring_register_buffers(&ring_.raw, iovs.data(),
+        if (const int rc = io_uring_register_buffers(&ring_->raw, iovs.data(),
                                                      static_cast<unsigned>(iovs.size()));
             rc < 0) {
             throw std::system_error(-rc, std::generic_category(),
@@ -139,10 +141,10 @@ bool Runtime::Spawn(std::move_only_function<void()> fn) noexcept {
 void Runtime::Run(std::stop_token st) {
     TINYIO_CHECK(current_ == nullptr) << "Cannot call Run() from inside a running fiber";
     // activate the ring first
-    ring_.Activate();
+    ring_->Activate();
     current_stop_ = st;
 
-    std::stop_callback on_stop(st, [this] { ring_.Wake(); });
+    std::stop_callback on_stop(st, [this] { ring_->Wake(); });
 
     // TODO: ynachi - set CPU affinity and ring owner thread here if needed
     for (;;) {
@@ -155,13 +157,13 @@ void Runtime::Run(std::stop_token st) {
             }
         }
         if (live_fibers_ == 0 && !may_get_work) {
-            if (ring_.wake_armed) {
+            if (ring_->wake_armed) {
                 ReapCqes();
             }
-            if (!ring_.wake_armed) {
+            if (!ring_->wake_armed) {
                 break;
             }
-            ring_.Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
+            ring_->Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
         }
 
         // A fiber parked in WaitForStop() is not deadlocked while stop can still arrive.
@@ -170,7 +172,7 @@ void Runtime::Run(std::stop_token st) {
                "Deadlock: live fibers exist, but none are ready and no I/O is in flight");
 
         const auto nothing_todo = [this] {
-            return ready_.Empty() && io_uring_cq_ready(&ring_.raw) == 0;
+            return ready_.Empty() && io_uring_cq_ready(&ring_->raw) == 0;
         };
 
         // Never sleep without a wake read in flight if stop can still arrive.
@@ -178,7 +180,7 @@ void Runtime::Run(std::stop_token st) {
         if (should_block && may_get_work) {
             should_block = ArmWake() && nothing_todo();
         }
-        const int rc = SubmitRing(ring_.raw, should_block);
+        const int rc = SubmitRing(ring_->raw, should_block);
         ReapCqes();
 
         TINYIO_CHECK(rc >= 0 || IsTransient(rc))
@@ -196,7 +198,7 @@ Result<std::array<io_uring_sqe*, N>> Runtime::ReserveSqes() noexcept {
     }
     std::array<io_uring_sqe*, N> sqes{};
     for (std::size_t i = 0; i < N; ++i) {
-        sqes[i] = io_uring_get_sqe(&ring_.raw);
+        sqes[i] = io_uring_get_sqe(&ring_->raw);
         assert(sqes[i] != nullptr);
     }
     return sqes;
@@ -500,6 +502,10 @@ std::optional<FixedBuffer> Runtime::GetBuffer(SizeClass cls) noexcept {
                        static_cast<std::uint16_t>(byte_off >> k_reg_chunk_shift), cls);
 }
 
+bool Runtime::IsOnOwnerThread() const noexcept {
+    return !ring_->activated || ring_->owner_thread == std::this_thread::get_id();
+}
+
 void Runtime::ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept {
     const std::size_t idx = ClassIndex(cls);
     assert(idx < k_num_classes);
@@ -516,7 +522,7 @@ void Runtime::CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off)
 }
 
 bool Runtime::ArmWake() noexcept {
-    if (ring_.wake_armed) {
+    if (ring_->wake_armed) {
         return true;
     }
 
@@ -525,9 +531,9 @@ bool Runtime::ArmWake() noexcept {
         return false;  // busy ring: stay awake and retry at the next tick
     }
     io_uring_sqe* sqe = (*sqes)[0];
-    io_uring_prep_read(sqe, ring_.wake_fd, &ring_.wake_buf, sizeof(ring_.wake_buf), 0);
+    io_uring_prep_read(sqe, ring_->wake_fd, &ring_->wake_buf, sizeof(ring_->wake_buf), 0);
     io_uring_sqe_set_data(sqe, nullptr);
-    ring_.wake_armed = true;
+    ring_->wake_armed = true;
     return true;
 }
 
@@ -608,13 +614,13 @@ std::size_t Runtime::ReapCqes() noexcept {
     io_uring_cqe* cqe = nullptr;
     unsigned reaped = 0;
 
-    io_uring_for_each_cqe(&ring_.raw, head, cqe) {
+    io_uring_for_each_cqe(&ring_->raw, head, cqe) {
         ++reaped;
 
         auto* waiter = static_cast<IoWaiter*>(io_uring_cqe_get_data(cqe));
         if (waiter == nullptr) {
             // Internal runtime wakeup (stop_token eventfd).
-            ring_.wake_armed = false;
+            ring_->wake_armed = false;
             continue;
         }
 
@@ -634,26 +640,26 @@ std::size_t Runtime::ReapCqes() noexcept {
         }
     }
 
-    io_uring_cq_advance(&ring_.raw, reaped);  // single release-store advances CQ head
+    io_uring_cq_advance(&ring_->raw, reaped);  // single release-store advances CQ head
     return reaped;
 }
 
 Result<void> Runtime::EnsureSqSpace(unsigned n) noexcept {
     assert(n > 0);
-    if (n > ring_.raw.sq.ring_entries) [[unlikely]] {
+    if (n > ring_->raw.sq.ring_entries) [[unlikely]] {
         return Err(std::errc::invalid_argument);
     }
-    if (io_uring_sq_space_left(&ring_.raw) >= n) [[likely]] {
+    if (io_uring_sq_space_left(&ring_->raw) >= n) [[likely]] {
         return {};
     }
 
     int rc = 0;
     for (int attempt = 0; attempt < 2; ++attempt) {
         do {
-            rc = io_uring_submit(&ring_.raw);
+            rc = io_uring_submit(&ring_->raw);
         } while (rc == -EINTR);
 
-        if (io_uring_sq_space_left(&ring_.raw) >= n) {
+        if (io_uring_sq_space_left(&ring_->raw) >= n) {
             return {};
         }
         ReapCqes();

@@ -15,6 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -27,12 +28,22 @@
 #include "tinyio/net.hpp"
 #include "tinyio/result.hpp"
 #include "tinyio/stack_arena.hpp"
-#include "tinyio/uring.hpp"
+
+struct io_uring_sqe;
 
 namespace tinyio {
 
+namespace detail {
+struct Uring;
+}  // namespace detail
+
 // Default timeout of every I/O call: wait as long as it takes.
 inline constexpr std::chrono::nanoseconds k_no_timeout = std::chrono::nanoseconds::max();
+
+struct RingConfig {
+    std::uint32_t sq_entries = 1024;
+    std::uint32_t cq_entries = 16384;
+};
 
 struct RuntimeConfig {
     std::size_t max_fibers = 10'000;
@@ -43,7 +54,7 @@ struct RuntimeConfig {
 
 class Runtime {
 public:
-    explicit Runtime(UringID id, RuntimeConfig config = {});
+    explicit Runtime(RuntimeConfig config = {});
     ~Runtime();
 
     Runtime(const Runtime&) = delete;
@@ -153,6 +164,7 @@ private:
     std::size_t ReapCqes() noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
+    [[nodiscard]] bool IsOnOwnerThread() const noexcept;
     void ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept;
     void CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off) const noexcept;
 
@@ -177,7 +189,7 @@ private:
     std::size_t tick_budget_ = 0;
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
-    detail::Uring ring_;
+    std::unique_ptr<detail::Uring> ring_;
 };
 
 }  // namespace tinyio

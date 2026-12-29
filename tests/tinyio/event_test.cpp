@@ -15,12 +15,11 @@
 #include <gtest/gtest.h>
 
 #include "tinyio/runtime.hpp"
-#include "tinyio/uring.hpp"
 
 using namespace tinyio;
 
 TEST(EventTest, SetWakesAllWaitersInOrderAfterSetterContinues) {
-    Runtime rt{UringID{0}, {.max_fibers = 8}};
+    Runtime rt({.max_fibers = 8});
     Event evt(rt);
     std::vector<std::string_view> log;
 
@@ -42,7 +41,7 @@ TEST(EventTest, SetWakesAllWaitersInOrderAfterSetterContinues) {
 }
 
 TEST(EventTest, WaitAfterSetDoesNotSuspend) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
     Event event(rt);
     std::vector<std::string_view> log;
 
@@ -61,7 +60,7 @@ TEST(EventTest, WaitAfterSetDoesNotSuspend) {
 }
 
 TEST(EventTest, ParentWaitsForChildUsingItsStack) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
     int total = 0;
 
     ASSERT_TRUE(rt.Spawn([&] {
@@ -83,7 +82,7 @@ TEST(EventTest, ParentWaitsForChildUsingItsStack) {
 }
 
 TEST(EventTest, SetterMayDestroyEventBeforeWaitersRun) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
     // On the heap, so that AddressSanitizer sees any use after destruction.
     auto event = std::make_unique<Event>(rt);
     bool woke = false;
@@ -103,7 +102,7 @@ TEST(EventTest, SetterMayDestroyEventBeforeWaitersRun) {
 
 TEST(EventTest, WakesMoreWaitersThanOneTickResumes) {
     constexpr std::size_t k_waiters = 1000;  // k_max_resume_per_tick is 256
-    Runtime rt(UringID{0}, {.max_fibers = k_waiters + 1});
+    Runtime rt({.max_fibers = k_waiters + 1});
     Event event(rt);
     std::size_t woke = 0;
 
@@ -123,7 +122,7 @@ TEST(EventTest, WakesMoreWaitersThanOneTickResumes) {
 }
 
 TEST(EventTest, StopDoesNotInterruptWaitButSetterStillWakesIt) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
     std::stop_source ss;
     std::latch sleeping(1);
     Result<void> sleep_res = Err(std::errc::invalid_argument);
@@ -153,7 +152,7 @@ TEST(EventTest, StopDoesNotInterruptWaitButSetterStillWakesIt) {
 }
 
 TEST(EventDeathTest, WaitOutsideFiberAborts) {
-    Runtime rt(UringID{0}, {.max_fibers = 4});
+    Runtime rt({.max_fibers = 4});
     Event event(rt);
     EXPECT_DEATH(event.Wait(), "MUST be called only from a running fiber");
 }
@@ -161,7 +160,7 @@ TEST(EventDeathTest, WaitOutsideFiberAborts) {
 TEST(EventDeathTest, DestroyedWithWaitersAborts) {
     EXPECT_DEATH(
         {
-            Runtime rt(UringID{0}, {.max_fibers = 4});
+            Runtime rt({.max_fibers = 4});
             std::optional<Event> event(std::in_place, rt);
             (void)rt.Spawn([&] { event->Wait(); });
             (void)rt.Spawn([&] { event.reset(); });
@@ -174,7 +173,7 @@ TEST(EventDeathTest, DestroyedWithWaitersAborts) {
 TEST(EventDeathTest, NeverSetIsReportedAsDeadlock) {
     EXPECT_DEATH(
         {
-            Runtime rt(UringID{0}, {.max_fibers = 4});
+            Runtime rt({.max_fibers = 4});
             Event event(rt);
             (void)rt.Spawn([&] { event.Wait(); });
             rt.Run({});
@@ -185,7 +184,7 @@ TEST(EventDeathTest, NeverSetIsReportedAsDeadlock) {
 TEST(EventDeathTest, SetFromAnotherThreadAborts) {
     EXPECT_DEATH(
         {
-            Runtime rt(UringID{0}, {.max_fibers = 4});
+            Runtime rt({.max_fibers = 4});
             Event event(rt);
             rt.Run({});  // binds the Runtime to this thread
             std::jthread([&] { event.Set(); }).join();

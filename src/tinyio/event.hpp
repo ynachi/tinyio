@@ -6,7 +6,6 @@
 // They move to the ready queue in FIFO order
 
 #include <cassert>
-#include <thread>
 
 #include "tinyio/check.hpp"
 #include "tinyio/fiber.hpp"
@@ -35,8 +34,7 @@ public:
     }
 
     void Set() noexcept {
-        assert((!rt_.ring_.activated || rt_.ring_.owner_thread == std::this_thread::get_id()) &&
-               "Event::Set MUST be called on the Runtime's thread");
+        assert(rt_.IsOnOwnerThread() && "Event::Set MUST be called on the Runtime's thread");
 
         set_ = true;
         while (Fiber* f = waiters_.PopFront()) {

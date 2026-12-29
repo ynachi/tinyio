@@ -63,10 +63,7 @@ File reads and writes use pre-registered `FixedBuffer` slots configured via `Run
 using namespace tinyio;
 
 static Result<void> hello_fiber(Runtime& rt) noexcept {
-    auto fd = rt.Open("/tmp/hello.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644);
-    if (!fd) {
-        return Err(fd.error());
-    }
+    auto fd = TINYIO_TRY(rt.Open("/tmp/hello.txt", O_CREAT | O_WRONLY | O_TRUNC, 0644));
 
     auto buf = rt.GetBuffer(SizeClass::K4);
     if (!buf) {
@@ -75,19 +72,16 @@ static Result<void> hello_fiber(Runtime& rt) noexcept {
 
     constexpr std::string_view msg = "hello from a fiber\n";
     std::memcpy(buf->Data(), msg.data(), msg.size());
-    auto written = rt.Write(*fd, *buf, static_cast<unsigned>(msg.size()), 0);
-    if (!written) {
-        return Err(written.error());
-    }
+    TINYIO_TRY(rt.Write(fd, *buf, static_cast<unsigned>(msg.size()), 0));
 
-    return rt.Close(std::move(*fd));
+    return rt.Close(std::move(fd));
 }
 
 int main() {
     RuntimeConfig cfg;
     cfg.max_fibers = 4;
     cfg.buffer_pools.Set(SizeClass::K4, 4);
-    Runtime rt(UringID{0}, cfg);
+    Runtime rt(cfg);
 
     (void)rt.Spawn([&rt] {
         if (auto res = hello_fiber(rt); !res) {
@@ -180,7 +174,7 @@ int main() {
     // Create one Runtime per worker thread; each binds to its thread in Run().
     std::deque<tinyio::Runtime> runtimes;
     for (std::uint16_t i = 0; i < num_threads; ++i) {
-        runtimes.emplace_back(static_cast<tinyio::UringID>(i));
+        runtimes.emplace_back();
     }
 
     std::stop_source stop;
@@ -218,7 +212,7 @@ Include `"tinyio/tinyio.hpp"` as the umbrella header, or include individual head
 
 ```cpp
 // Construct on any thread (e.g. main); the Runtime binds to the thread that calls Run().
-Runtime rt(UringID{0}, RuntimeConfig{});
+Runtime rt(RuntimeConfig{});
 
 // Schedule a fiber to run inside Run(). Returns false if max_fibers are already live.
 [[nodiscard]] bool rt.Spawn(std::move_only_function<void()> fn) noexcept;
@@ -325,7 +319,8 @@ cfg.buffer_pools          = {};         // per-SizeClass fixed buffer slot count
 ### Errors, checks, and logging
 
 - `"tinyio/result.hpp"`: `Result<T>` is `std::expected<T, std::errc>`, with helpers `Err(std::errc)`, `Errno(int)`
-  (for positive POSIX errnos), and `ErrorMessage(std::errc)`.
+  (for positive POSIX errnos), `ErrorMessage(std::errc)`, and `TINYIO_TRY(expr)` (GNU statement-expression macro
+  that unwraps `Result<T>` or propagates the error early for both value-returning and `Result<void>` expressions).
 - `"tinyio/logging.hpp"`: `TINYIO_LOG(level, fmt, ...)` (`debug`, `info`, `warn`, `error`; default level
   `LogLevel::warn`), `TINYIO_FATAL(fmt, ...)`, `SetLogLevel()`, `GetLogLevel()`, and `SetLogHandler()` (uses
   `std::format`).
@@ -348,7 +343,7 @@ Fixed buffers provide five power-of-two size classes (`SizeClass`: `K4`, `K16`, 
 ```cpp
 RuntimeConfig cfg;
 cfg.buffer_pools.Set(SizeClass::K4, 512).Set(SizeClass::K64, 64);
-Runtime rt(UringID{0}, cfg);
+Runtime rt(cfg);
 
 // Inside a fiber on rt's owner thread:
 if (auto buf = rt.GetBuffer(SizeClass::K4)) {
@@ -422,8 +417,11 @@ find_package(tinyio REQUIRED)
 target_link_libraries(my_app PRIVATE tinyio::tinyio)
 ```
 
-The installed package provides `include/tinyio/`, `lib/libtinyio.{a,so}`, and `lib/cmake/tinyio/`, and depends only on
-Threads and a system liburing `>= 2.9` (found via pkg-config).
+The installed package provides `include/tinyio/`, `lib/libtinyio.{a,so}`, and `lib/cmake/tinyio/`. Default builds
+(`TINYIO_FETCH_LIBURING=ON`) keep `<liburing.h>` private and bundle the pinned `liburing` into the installed package
+(as `libtinyio_uring.a` for static builds, or linked privately with hidden symbols for shared builds), so consumers
+only need `Threads`. When built with `TINYIO_FETCH_LIBURING=OFF`, `find_package(tinyio)` resolves system
+`liburing >= 2.9` via `pkg-config`.
 
 ---
 

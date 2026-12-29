@@ -4,6 +4,7 @@
 #include <expected>
 #include <string>
 #include <system_error>
+#include <utility>
 
 namespace tinyio {
 
@@ -25,3 +26,18 @@ using Result = std::expected<T, std::errc>;
 }
 
 }  // namespace tinyio
+
+// Unwraps a Result<T> (or std::expected<T, E>), returning early with the error
+// on failure. Works uniformly for value-returning (`auto x = TINYIO_TRY(op);`)
+// and void-returning (`TINYIO_TRY(void_op);`) expressions.
+#define TINYIO_TRY(expr)                                                                  \
+    __extension__({                                                                       \
+        _Pragma("GCC diagnostic push")                                                    \
+            _Pragma("GCC diagnostic ignored \"-Wshadow\"") auto&& tinyio_try_res _Pragma( \
+                "GCC diagnostic pop") = (expr);                                           \
+        if (!tinyio_try_res) [[unlikely]] {                                               \
+            return ::std::unexpected(                                                     \
+                ::std::forward<decltype(tinyio_try_res)>(tinyio_try_res).error());        \
+        }                                                                                 \
+        *::std::forward<decltype(tinyio_try_res)>(tinyio_try_res);                        \
+    })

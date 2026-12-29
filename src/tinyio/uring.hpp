@@ -12,10 +12,9 @@
 #include <liburing/io_uring.h>
 
 #include "tinyio/check.hpp"
+#include "tinyio/runtime.hpp"
 
 namespace tinyio {
-
-enum class UringID : std::uint16_t {};
 
 /// These are mandatory base flags
 inline constexpr unsigned k_uring_flags = IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED |
@@ -23,16 +22,9 @@ inline constexpr unsigned k_uring_flags = IORING_SETUP_CLAMP | IORING_SETUP_R_DI
                                           IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
                                           IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
 
-struct RingConfig {
-    std::uint32_t sq_entries = 1024;
-    std::uint32_t cq_entries = 16384;
-};
-
 namespace detail {
 struct Uring {
     io_uring raw{};
-    // Give an id to the ring
-    UringID id{0};
     std::thread::id owner_thread{};
     int wake_fd{-1};
     std::uint64_t wake_buf{0};
@@ -53,9 +45,9 @@ struct Uring {
 
     // Create a Ring without enabling it. This allow the ring to be constructed on the main thread
     // while the event loop can run in a separated thread
-    explicit Uring(const RingConfig& cfg, UringID ring_id) : id(ring_id) {
+    explicit Uring(const RingConfig& cfg) {
         io_uring_params params{};
-        // disable the ring first (kUringBaseFlags already includes IORING_SETUP_R_DISABLED)
+        // disable the ring first (k_uring_flags already includes IORING_SETUP_R_DISABLED)
         params.flags |= k_uring_flags;
         params.cq_entries = cfg.cq_entries;
 
