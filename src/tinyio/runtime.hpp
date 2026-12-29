@@ -190,6 +190,7 @@ private:
     };
 
     static constexpr std::size_t k_max_resume_per_tick = 256;
+    static constexpr std::size_t k_max_remote_per_tick = 256;
 
     void ResumeReadyFibers(std::size_t max) noexcept;
 
@@ -198,7 +199,7 @@ private:
     void Recycle(Fiber* f) noexcept;  // done fiber -> pool
     std::size_t ReapCqes() noexcept;
     void EnqueueRemote(RemoteTask* task) noexcept;
-    void DrainInbox() noexcept;
+    void DrainInbox(std::size_t max) noexcept;
     [[nodiscard]] Result<void> CallImpl(Runtime& dst, void (*invoke)(void*) noexcept,
                                         void* ctx) noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
@@ -227,6 +228,7 @@ private:
     std::size_t in_flight_io_ = 0;
     std::size_t in_flight_remote_ = 0;
     std::size_t tick_budget_ = 0;
+    RemoteTask* pending_remote_ = nullptr;  // scheduler-only FIFO overflow from inbox_
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
     std::unique_ptr<detail::Uring> ring_;

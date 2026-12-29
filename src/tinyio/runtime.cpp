@@ -151,7 +151,7 @@ void Runtime::Run(std::stop_token st) {
 
     // TODO: ynachi - set CPU affinity and ring owner thread here if needed
     for (;;) {
-        DrainInbox();
+        DrainInbox(k_max_remote_per_tick);
         ResumeReadyFibers(k_max_resume_per_tick);
 
         const bool may_get_work = st.stop_possible() && !st.stop_requested();
@@ -161,7 +161,8 @@ void Runtime::Run(std::stop_token st) {
             }
         }
         const auto inbox_empty = [this] {
-            return inbox_.head.load(std::memory_order_relaxed) == nullptr;
+            return pending_remote_ == nullptr &&
+                   inbox_.head.load(std::memory_order_relaxed) == nullptr;
         };
         if (live_fibers_ == 0 && inbox_empty() && !may_get_work) {
             if (ring_->wake_armed) {
@@ -661,8 +662,8 @@ void Runtime::EnqueueRemote(RemoteTask* task) noexcept {
     }
 }
 
-void Runtime::DrainInbox() noexcept {
-    for (;;) {
+void Runtime::DrainInbox(std::size_t max) noexcept {
+    if (pending_remote_ == nullptr) {
         // Relaxed pre-check avoids a LOCK XCHG on every local-only tick.
         if (inbox_.head.load(std::memory_order_relaxed) == nullptr) {
             return;
@@ -679,11 +680,18 @@ void Runtime::DrainInbox() noexcept {
             prev = list;
             list = next;
         }
-        for (RemoteTask* task = prev; task != nullptr;) {
-            RemoteTask* next = task->next;
-            task->run(*this, task);
-            task = next;
-        }
+        pending_remote_ = prev;
+    }
+
+    // Run at most `max` tasks per tick so a remote flood cannot starve local
+    // fibers, SubmitRing(), or ReapCqes(). Leave the remainder in FIFO order
+    // and avoid touching inbox_.head again until pending_remote_ is drained.
+    std::size_t budget = max;
+    while (budget > 0 && pending_remote_ != nullptr) {
+        RemoteTask* task = pending_remote_;
+        pending_remote_ = task->next;
+        --budget;
+        task->run(*this, task);
     }
 }
 

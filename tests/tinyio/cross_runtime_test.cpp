@@ -144,6 +144,39 @@ TEST(CrossRuntimeTest, PostBeforeRunDrainsInFifoOrder) {
     }
 }
 
+TEST(CrossRuntimeTest, PostExceedingTickBatchInterleavesWithLocalFibers) {
+    constexpr std::size_t k_batch = 256;  // k_max_remote_per_tick
+    constexpr std::size_t k_total = 1000;
+
+    Runtime dst;
+    std::vector<std::size_t> order;
+    order.reserve(k_total);
+    for (std::size_t i = 0; i < k_total; ++i) {
+        EXPECT_TRUE(dst.Post([&order, i] { order.push_back(i); }));
+    }
+
+    std::vector<std::size_t> seen_by_local;
+    EXPECT_TRUE(dst.Spawn([&] {
+        while (order.size() < k_total) {
+            seen_by_local.push_back(order.size());
+            dst.Yield();
+        }
+        seen_by_local.push_back(order.size());
+    }));
+
+    dst.Run({});
+
+    ASSERT_EQ(order.size(), k_total);
+    for (std::size_t i = 0; i < k_total; ++i) {
+        EXPECT_EQ(order[i], i);
+    }
+    ASSERT_EQ(seen_by_local.size(), 4U);
+    EXPECT_EQ(seen_by_local[0], k_batch);
+    EXPECT_EQ(seen_by_local[1], 2 * k_batch);
+    EXPECT_EQ(seen_by_local[2], 3 * k_batch);
+    EXPECT_EQ(seen_by_local[3], k_total);
+}
+
 TEST(CrossRuntimeTest, PostFromFibers) {
     constexpr int k_producers = 3;
     constexpr int k_msgs = 1000;
