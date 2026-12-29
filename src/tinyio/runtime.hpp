@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -34,6 +35,7 @@ struct io_uring_sqe;
 namespace tinyio {
 
 namespace detail {
+class PromiseBase;
 struct Uring;
 }  // namespace detail
 
@@ -143,6 +145,13 @@ public:
 
     [[nodiscard]] Result<void> Sleep(std::chrono::nanoseconds duration) noexcept;
 
+    // Thread-safe (callable from any fiber or external thread). Enqueues `fn` to run
+    // on this Runtime's scheduler loop (with no active fiber, so `fn` must not block
+    // or call fiber-only I/O directly). An exception escaping `fn` terminates. Returns
+    // false if allocation fails. Caller must ensure this Runtime outlives the call and
+    // runs its loop to drain queued tasks.
+    [[nodiscard]] bool Post(std::move_only_function<void()> fn) noexcept;
+
     // Non-blocking O(1) LIFO pop from `cls`; returns std::nullopt when that class
     // is empty or unconfigured. Not thread-safe: call on the loop thread (or before Run()).
     [[nodiscard]] std::optional<FixedBuffer> GetBuffer(SizeClass cls) noexcept;
@@ -151,6 +160,20 @@ private:
     friend void FiberMain(void*) noexcept;
     friend class FixedBuffer;
     friend class Event;
+    friend class detail::PromiseBase;
+
+    struct RemoteTask {
+        RemoteTask* next = nullptr;
+        void (*run)(Runtime& rt, RemoteTask* self) noexcept = nullptr;
+    };
+
+    struct alignas(64) Inbox {
+        static constexpr std::uint32_t k_sleeping = 1U;
+        static constexpr std::uint32_t k_enqueuer = 2U;
+
+        std::atomic<RemoteTask*> head{nullptr};
+        std::atomic<std::uint32_t> state{0};
+    };
 
     struct BufferSlots {
         std::size_t arena_offset = 0;
@@ -160,6 +183,7 @@ private:
     };
 
     static constexpr std::size_t k_max_resume_per_tick = 256;
+    static constexpr std::size_t k_max_remote_per_tick = 256;
 
     void ResumeReadyFibers(std::size_t max) noexcept;
 
@@ -167,6 +191,8 @@ private:
     void Suspend() noexcept;          // fiber -> scheduler
     void Recycle(Fiber* f) noexcept;  // done fiber -> pool
     std::size_t ReapCqes() noexcept;
+    void EnqueueRemote(RemoteTask* task) noexcept;
+    void DrainInbox(std::size_t max) noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
     [[nodiscard]] bool IsOnOwnerThread() const noexcept;
@@ -191,10 +217,13 @@ private:
     Context scheduler_;
     std::size_t live_fibers_ = 0;
     std::size_t in_flight_io_ = 0;
+    std::size_t in_flight_remote_ = 0;
     std::size_t tick_budget_ = 0;
+    RemoteTask* pending_remote_ = nullptr;  // scheduler-only FIFO overflow from inbox_
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
     std::unique_ptr<detail::Uring> ring_;
+    Inbox inbox_;
 };
 
 }  // namespace tinyio

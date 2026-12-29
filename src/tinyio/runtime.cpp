@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cassert>
 #include <cerrno>
 #include <chrono>
@@ -14,6 +15,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <new>
 #include <optional>
 #include <span>
 #include <stop_token>
@@ -110,7 +112,14 @@ Runtime::Runtime(RuntimeConfig config)
 // TODO: ynachi - come back to this
 Runtime::~Runtime() {
     TINYIO_CHECK(current_ == nullptr) << "Cannot destroy Runtime from inside a running fiber";
+    while ((inbox_.state.load(std::memory_order_acquire) & ~Inbox::k_sleeping) != 0U) {
+        std::this_thread::yield();
+    }
     TINYIO_CHECK(in_flight_io_ == 0) << "Runtime destroyed with in-flight I/O operations";
+    TINYIO_CHECK(in_flight_remote_ == 0) << "Runtime destroyed with in-flight remote calls";
+    TINYIO_CHECK(pending_remote_ == nullptr &&
+                 inbox_.head.load(std::memory_order_acquire) == nullptr)
+        << "Runtime destroyed with undrained inbox tasks (did you forget Run()?)";
     TINYIO_CHECK(live_fibers_ == 0)
         << "Runtime destroyed while fibers are still alive (did you forget Run()?)";
     for (const auto& s : buffer_slots_) {
@@ -148,6 +157,7 @@ void Runtime::Run(std::stop_token st) {
 
     // TODO: ynachi - set CPU affinity and ring owner thread here if needed
     for (;;) {
+        DrainInbox(k_max_remote_per_tick);
         ResumeReadyFibers(k_max_resume_per_tick);
 
         const bool may_get_work = st.stop_possible() && !st.stop_requested();
@@ -156,9 +166,16 @@ void Runtime::Run(std::stop_token st) {
                 ready_.PushBack(f);
             }
         }
-        if (live_fibers_ == 0 && !may_get_work) {
+        const auto inbox_empty = [this] {
+            return pending_remote_ == nullptr &&
+                   inbox_.head.load(std::memory_order_relaxed) == nullptr;
+        };
+        if (live_fibers_ == 0 && inbox_empty() && !may_get_work) {
             if (ring_->wake_armed) {
                 ReapCqes();
+            }
+            if (inbox_.head.load(std::memory_order_acquire) != nullptr) {
+                continue;
             }
             if (!ring_->wake_armed) {
                 break;
@@ -166,21 +183,34 @@ void Runtime::Run(std::stop_token st) {
             ring_->Wake();  // self-complete the armed wake_fd read on this tick, then exit clean
         }
 
-        // A fiber parked in WaitForStop() is not deadlocked while stop can still arrive.
-        assert((live_fibers_ == 0 || !ready_.Empty() || in_flight_io_ > 0 ||
-                (may_get_work && !stop_waiters_.Empty())) &&
+        // A fiber parked in WaitForStop() or Promise::Wait() is not deadlocked.
+        assert((live_fibers_ == 0 || !ready_.Empty() || !inbox_empty() || in_flight_io_ > 0 ||
+                in_flight_remote_ > 0 || (may_get_work && !stop_waiters_.Empty())) &&
                "Deadlock: live fibers exist, but none are ready and no I/O is in flight");
 
-        const auto nothing_todo = [this] {
-            return ready_.Empty() && io_uring_cq_ready(&ring_->raw) == 0;
+        const auto nothing_todo = [this, &inbox_empty] {
+            return ready_.Empty() && inbox_empty() && io_uring_cq_ready(&ring_->raw) == 0;
         };
 
-        // Never sleep without a wake read in flight if stop can still arrive.
+        // Never sleep without a wake read in flight: stop or remote messages can arrive anytime.
         bool should_block = nothing_todo();
-        if (should_block && may_get_work) {
-            should_block = ArmWake() && nothing_todo();
+        if (should_block) {
+            if (ArmWake()) {
+                inbox_.state.fetch_or(Inbox::k_sleeping, std::memory_order_seq_cst);
+                should_block = ready_.Empty() &&
+                               inbox_.head.load(std::memory_order_seq_cst) == nullptr &&
+                               io_uring_cq_ready(&ring_->raw) == 0;
+                if (!should_block) {
+                    inbox_.state.fetch_and(~Inbox::k_sleeping, std::memory_order_relaxed);
+                }
+            } else {
+                should_block = false;
+            }
         }
         const int rc = SubmitRing(ring_->raw, should_block);
+        if (should_block) {
+            inbox_.state.fetch_and(~Inbox::k_sleeping, std::memory_order_relaxed);
+        }
         ReapCqes();
 
         TINYIO_CHECK(rc >= 0 || IsTransient(rc))
@@ -619,6 +649,81 @@ void Runtime::Recycle(Fiber* f) noexcept {
     pool_.PushFront(f);
 
     assert(pool_.Size() + live_fibers_ == fibers_.size());
+}
+
+void Runtime::EnqueueRemote(RemoteTask* task) noexcept {
+    std::atomic<std::uint32_t>& state = inbox_.state;
+    state.fetch_add(Inbox::k_enqueuer, std::memory_order_relaxed);
+
+    RemoteTask* old = inbox_.head.load(std::memory_order_relaxed);
+    do {
+        task->next = old;
+    } while (!inbox_.head.compare_exchange_weak(old, task, std::memory_order_seq_cst,
+                                                std::memory_order_relaxed));
+
+    // Coalesce wakeups: only write eventfd when clearing k_sleeping 1 -> 0.
+    if ((state.load(std::memory_order_seq_cst) & Inbox::k_sleeping) != 0U &&
+        (state.fetch_and(~Inbox::k_sleeping, std::memory_order_acq_rel) & Inbox::k_sleeping) !=
+            0U) {
+        ring_->Wake();
+    }
+
+    // Must be the last access to *this: ~Runtime() waits for enqueuer count == 0.
+    state.fetch_sub(Inbox::k_enqueuer, std::memory_order_release);
+}
+
+void Runtime::DrainInbox(std::size_t max) noexcept {
+    if (pending_remote_ == nullptr) {
+        // Relaxed pre-check avoids a LOCK XCHG on every local-only tick.
+        if (inbox_.head.load(std::memory_order_relaxed) == nullptr) {
+            return;
+        }
+        RemoteTask* list = inbox_.head.exchange(nullptr, std::memory_order_acquire);
+        if (list == nullptr) {
+            return;
+        }
+        // Reverse LIFO stack into FIFO order.
+        RemoteTask* prev = nullptr;
+        while (list != nullptr) {
+            RemoteTask* next = list->next;
+            list->next = prev;
+            prev = list;
+            list = next;
+        }
+        pending_remote_ = prev;
+    }
+
+    // Run at most `max` tasks per tick so a remote flood cannot starve local
+    // fibers, SubmitRing(), or ReapCqes(). Leave the remainder in FIFO order
+    // and avoid touching inbox_.head again until pending_remote_ is drained.
+    std::size_t budget = max;
+    while (budget > 0 && pending_remote_ != nullptr) {
+        RemoteTask* task = pending_remote_;
+        pending_remote_ = task->next;
+        --budget;
+        task->run(*this, task);
+    }
+}
+
+bool Runtime::Post(std::move_only_function<void()> fn) noexcept {
+    TINYIO_CHECK(fn) << "Cannot post an empty function";
+
+    struct HeapTask : RemoteTask {
+        std::move_only_function<void()> fn;
+    };
+
+    auto* task = new (std::nothrow) HeapTask{};
+    if (task == nullptr) [[unlikely]] {
+        return false;
+    }
+    task->fn = std::move(fn);
+    task->run = [](Runtime&, RemoteTask* self) noexcept {
+        auto* t = static_cast<HeapTask*>(self);
+        t->fn();
+        delete t;
+    };
+    EnqueueRemote(task);
+    return true;
 }
 
 std::size_t Runtime::ReapCqes() noexcept {
