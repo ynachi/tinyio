@@ -114,6 +114,9 @@ Runtime::~Runtime() {
     TINYIO_CHECK(current_ == nullptr) << "Cannot destroy Runtime from inside a running fiber";
     TINYIO_CHECK(in_flight_io_ == 0) << "Runtime destroyed with in-flight I/O operations";
     TINYIO_CHECK(in_flight_remote_ == 0) << "Runtime destroyed with in-flight remote calls";
+    TINYIO_CHECK(pending_remote_ == nullptr &&
+                 inbox_.head.load(std::memory_order_acquire) == nullptr)
+        << "Runtime destroyed with undrained inbox tasks (did you forget Run()?)";
     TINYIO_CHECK(live_fibers_ == 0)
         << "Runtime destroyed while fibers are still alive (did you forget Run()?)";
     for (const auto& s : buffer_slots_) {
@@ -186,15 +189,13 @@ void Runtime::Run(std::stop_token st) {
             return ready_.Empty() && inbox_empty() && io_uring_cq_ready(&ring_->raw) == 0;
         };
 
-        // Never sleep without a wake read in flight if stop or remote messages can arrive.
+        // Never sleep without a wake read in flight: stop or remote messages can arrive anytime.
         bool should_block = nothing_todo();
-        const bool need_wake = may_get_work || in_flight_remote_ > 0;
-        if (should_block && need_wake) {
+        if (should_block) {
             if (ArmWake()) {
-                inbox_.sleeping.store(true, std::memory_order_relaxed);
-                std::atomic_thread_fence(std::memory_order_seq_cst);
+                inbox_.sleeping.store(true, std::memory_order_seq_cst);
                 should_block = ready_.Empty() &&
-                               inbox_.head.load(std::memory_order_acquire) == nullptr &&
+                               inbox_.head.load(std::memory_order_seq_cst) == nullptr &&
                                io_uring_cq_ready(&ring_->raw) == 0;
                 if (!should_block) {
                     inbox_.sleeping.store(false, std::memory_order_relaxed);
@@ -651,13 +652,12 @@ void Runtime::EnqueueRemote(RemoteTask* task) noexcept {
     RemoteTask* old = inbox_.head.load(std::memory_order_relaxed);
     do {
         task->next = old;
-    } while (!inbox_.head.compare_exchange_weak(old, task, std::memory_order_release,
+    } while (!inbox_.head.compare_exchange_weak(old, task, std::memory_order_seq_cst,
                                                 std::memory_order_relaxed));
 
     // Coalesce wakeups: only write eventfd when transitioning sleeping true -> false.
-    // Dekker StoreLoad fence pairs with Run()'s seq_cst fence before re-checking head.
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (inbox_.sleeping.exchange(false, std::memory_order_acq_rel)) {
+    if (inbox_.sleeping.load(std::memory_order_seq_cst) &&
+        inbox_.sleeping.exchange(false, std::memory_order_acq_rel)) {
         ring_->Wake();
     }
 }

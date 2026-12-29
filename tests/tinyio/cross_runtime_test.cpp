@@ -1,6 +1,11 @@
+#include <fcntl.h>
+#include <unistd.h>
+
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <cstdint>
+#include <latch>
 #include <stop_token>
 #include <thread>
 #include <vector>
@@ -277,6 +282,63 @@ TEST(CrossRuntimeTest, WakeFromParkedSleep) {
     src.Run({});
     dst_thread.join();
     EXPECT_EQ(count, 50U);
+}
+
+TEST(CrossRuntimeTest, CallAndPostWakeRuntimeParkedOnLocalIoWithEmptyStopToken) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime dst({.max_fibers = 4,
+                 .ring_cfg = {.sq_entries = 64},
+                 .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    std::latch parked(1);
+    char ch = '\0';
+
+    EXPECT_TRUE(dst.Spawn([&] {
+        auto buf = dst.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        parked.count_down();
+        auto n = dst.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1));
+        ASSERT_TRUE(n.has_value());
+        EXPECT_EQ(*n, 1U);
+        ch = static_cast<char>(*buf->Data());
+    }));
+
+    // Empty stop_token on dst: wake_fd and inbox_.sleeping must still be armed when
+    // dst blocks on local I/O so incoming Call()/Post() do not lose wakeups.
+    std::jthread dst_thread([&] { dst.Run({}); });
+
+    parked.wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+
+    Runtime src;
+    int call_count = 0;
+    bool post_ran = false;
+    EXPECT_TRUE(src.Spawn([&] {
+        auto r = src.Call(dst, [&] { ++call_count; });
+        ASSERT_TRUE(r.has_value());
+        EXPECT_TRUE(dst.Post([&] {
+            post_ran = true;
+            ASSERT_EQ(::write(wfd.Get(), "w", 1), 1);
+        }));
+    }));
+    src.Run({});
+    dst_thread.join();
+
+    EXPECT_EQ(call_count, 1);
+    EXPECT_TRUE(post_ran);
+    EXPECT_EQ(ch, 'w');
+}
+
+TEST(CrossRuntimeDeathTest, DestroyedWithUndrainedPostAborts) {
+    EXPECT_DEATH(
+        {
+            Runtime dst;
+            (void)dst.Post([] {});
+        },
+        "Runtime destroyed with undrained inbox tasks");
 }
 
 }  // namespace

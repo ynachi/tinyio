@@ -148,8 +148,8 @@ public:
     // Fiber only. Runs `fn()` synchronously on `dst`'s scheduler loop (with no active
     // fiber on `dst`, so `fn` must not block or call fiber-only I/O directly; call
     // `dst.Spawn(...)` from inside `fn` if fiber work is needed). Suspends the calling
-    // fiber on `*this` until `fn()` completes. `dst` must outlive in-flight calls and
-    // run its loop to drain them.
+    // fiber on `*this` until `fn()` completes. An exception escaping `fn` terminates.
+    // `dst` must outlive in-flight calls and run its loop to drain them.
     template <class Fn>
         requires std::is_invocable_r_v<void, Fn&>
     [[nodiscard]] Result<void> Call(Runtime& dst, Fn&& fn) noexcept {
@@ -159,8 +159,9 @@ public:
 
     // Thread-safe (callable from any fiber or external thread). Enqueues `fn` to run
     // on this Runtime's scheduler loop (with no active fiber, so `fn` must not block
-    // or call fiber-only I/O directly). Returns false if allocation fails. Caller must
-    // ensure this Runtime outlives the call and runs its loop to drain queued tasks.
+    // or call fiber-only I/O directly). An exception escaping `fn` terminates. Returns
+    // false if allocation fails. Caller must ensure this Runtime outlives the call and
+    // runs its loop to drain queued tasks.
     [[nodiscard]] bool Post(std::move_only_function<void()> fn) noexcept;
 
     // Non-blocking O(1) LIFO pop from `cls`; returns std::nullopt when that class

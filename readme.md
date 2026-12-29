@@ -26,8 +26,9 @@ OS thread
 
 Each `Runtime` instance is **single-threaded** — only the thread that starts it in `Run()` may drive it or submit I/O.
 Scaling is done horizontally by running one `Runtime` per thread; for network traffic, multiple listeners can share one
-port via `SO_REUSEPORT` (`TcpListen(addr, backlog, /*reuse_port=*/true)`). There is no cross-thread task queue —
-`std::stop_token` is the cross-thread signal used to wake an idle loop for shutdown.
+port via `SO_REUSEPORT` (`TcpListen(addr, backlog, /*reuse_port=*/true)`). Cross-thread work submission goes through
+each `Runtime`'s lock-free MPSC inbox (`Post` / `Call`, with coalesced `eventfd` wakeups when idle), while
+`std::stop_token` is used to signal shutdown.
 
 ---
 
@@ -240,13 +241,21 @@ void rt.Yield() noexcept;
 // with std::errc::operation_canceled). Returns the count of canceled requests.
 [[nodiscard]] Result<unsigned> rt.CancelAll() noexcept;
 
+// Fiber only. Runs `fn()` synchronously on `dst`'s scheduler loop (no active fiber
+// on `dst`) and suspends the caller until `fn()` completes.
+[[nodiscard]] Result<void> rt.Call(Runtime& dst, Fn&& fn) noexcept;
+
+// Thread-safe. Enqueues `fn` to run on this Runtime's scheduler loop (no active
+// fiber). Returns false if allocation fails.
+[[nodiscard]] bool rt.Post(std::move_only_function<void()> fn) noexcept;
+
 // Non-blocking O(1) LIFO pop from a configured fixed-buffer size class; returns
 // std::nullopt when empty or unconfigured. Owner-thread only (or before Run()).
 [[nodiscard]] std::optional<FixedBuffer> rt.GetBuffer(SizeClass cls) noexcept;
 ```
 
-`Runtime` is not copyable and not movable. All fibers must finish, all in-flight I/O must complete, and all
-`FixedBuffer` leases must be released before `~Runtime()`.
+`Runtime` is not copyable and not movable. All fibers must finish, all in-flight I/O and remote calls must complete,
+all queued inbox tasks must drain, and all `FixedBuffer` leases must be released before `~Runtime()`.
 
 ### I/O operations
 

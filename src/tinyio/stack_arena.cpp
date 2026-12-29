@@ -30,6 +30,10 @@ constexpr std::size_t min_guard = 4 * 1024;
 constexpr int k_pidfd_self_process = -10001;
 constexpr std::size_t k_guard_batch = 128;
 
+#ifndef MADV_GUARD_INSTALL
+#    define MADV_GUARD_INSTALL 102
+#endif
+
 }  // namespace
 
 StackArena::StackArena(std::size_t count, std::size_t stack_size) : count_(count) {
