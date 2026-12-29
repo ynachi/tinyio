@@ -333,6 +333,18 @@ Result<void> Runtime::Close(UniqueFd fd) noexcept {
     return {};
 }
 
+Result<unsigned> Runtime::Cancel(const UniqueFd& fd) noexcept {
+    assert(fd.Valid());
+    auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
+        io_uring_prep_cancel_fd(sqe, fd.Get(), IORING_ASYNC_CANCEL_ALL);
+    });
+    if (!r && (r.error() == std::errc::no_such_file_or_directory ||
+               r.error() == std::errc::connection_already_in_progress)) {
+        return 0U;
+    }
+    return r;
+}
+
 Result<unsigned> Runtime::CancelAll() noexcept {
     auto r = DoIo([](io_uring_sqe* sqe) noexcept {
         io_uring_prep_cancel(sqe, nullptr,

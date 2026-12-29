@@ -1,13 +1,17 @@
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
+#include <limits>
 #include <span>
 #include <stop_token>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <vector>
 
 #include "tinyio/fd.hpp"
 #include "tinyio/logging.hpp"
@@ -30,9 +34,10 @@ void HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyio::UniqueFd fd) 
     std::array<std::byte, 4096> buf;
 
     while (!st.stop_requested()) {
-        auto recv = rt.Recv(fd, buf);
+        auto recv = rt.Recv(fd, buf, 0, std::chrono::seconds(5));
         if (!recv || *recv == 0) {
-            if (!recv && recv.error() != std::errc::operation_canceled) {
+            if (!recv && recv.error() != std::errc::operation_canceled &&
+                recv.error() != std::errc::timed_out) {
                 TINYIO_LOG(error, "failed to read from client: {}",
                            tinyio::ErrorMessage(recv.error()));
             }
@@ -52,16 +57,9 @@ void HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyio::UniqueFd fd) 
     (void)rt.Close(std::move(fd));
 }
 
-void Server(tinyio::Runtime& rt, std::stop_token st, tinyio::SocketAddress addr) {
-    auto listener = tinyio::TcpListen(addr, 4096, true);
-    if (!listener) {
-        TINYIO_LOG(error, "failed to listen on '{}:{}': {}", addr.Ip(), addr.Port(),
-                   tinyio::ErrorMessage(listener.error()));
-        return;
-    }
-
+void Server(tinyio::Runtime& rt, std::stop_token st, const tinyio::UniqueFd& listener) {
     while (!st.stop_requested()) {
-        auto client = rt.Accept(*listener);
+        auto client = rt.Accept(listener);
         if (!client) {
             if (client.error() == std::errc::operation_canceled) {
                 break;
@@ -121,9 +119,18 @@ int main(int argc, char* argv[]) {
     sigaddset(&sigmask, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &sigmask, nullptr);
 
-    // Construct disabled rings up front; each worker activates its ring in Run().
+    // Construct disabled rings and listeners up front; each worker activates its ring in Run().
     std::deque<tinyio::Runtime> runtimes;
+    std::vector<tinyio::UniqueFd> listeners;
+    listeners.reserve(threads);
     for (std::uint16_t i = 0; i < threads; ++i) {
+        auto listener = tinyio::TcpListen(*addr, 4096, true);
+        if (!listener) {
+            TINYIO_LOG(error, "failed to listen on '{}:{}': {}", addr->Ip(), addr->Port(),
+                       tinyio::ErrorMessage(listener.error()));
+            return 1;
+        }
+        listeners.push_back(std::move(*listener));
         runtimes.emplace_back(cfg);
     }
 
@@ -133,14 +140,15 @@ int main(int argc, char* argv[]) {
 
     for (std::uint16_t i = 0; i < threads; ++i) {
         tinyio::Runtime& rt = runtimes[i];
+        tinyio::UniqueFd& listener = listeners[i];
         std::stop_token st = stop.get_token();
 
-        TINYIO_CHECK(rt.Spawn([&rt] {
+        TINYIO_CHECK(rt.Spawn([&rt, &listener] {
             if (rt.WaitForStop()) {
-                (void)rt.CancelAll();
+                (void)rt.Cancel(listener);
             }
         }));
-        TINYIO_CHECK(rt.Spawn([&rt, st, target = *addr] { Server(rt, st, target); }));
+        TINYIO_CHECK(rt.Spawn([&rt, st, &listener] { Server(rt, st, listener); }));
         workers.emplace_back([&rt, st] { rt.Run(st); });
     }
 

@@ -480,6 +480,118 @@ TEST(RuntimeTest, CancelAllWithNoInFlightIoReturnsZero) {
     EXPECT_EQ(*res, 0U);
 }
 
+TEST(RuntimeTest, CancelFdWithNoInFlightIoReturnsZero) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime rt({.max_fibers = 4, .ring_cfg = {.sq_entries = 64}});
+    Result<unsigned> res = Err(std::errc::invalid_argument);
+    ASSERT_TRUE(rt.Spawn([&] { res = rt.Cancel(rfd); }));
+    rt.Run({});
+    ASSERT_TRUE(res.has_value());
+    EXPECT_EQ(*res, 0U);
+}
+
+TEST(RuntimeTest, CancelFdUnblocksTargetFdWhileOtherInFlightIoCompletes) {
+    auto addr = SocketAddress::V4(0, "127.0.0.1");
+    ASSERT_TRUE(addr.has_value());
+    auto listener = TcpListen(*addr, 16, false);
+    ASSERT_TRUE(listener.has_value());
+
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime rt({.max_fibers = 8,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    std::stop_source ss;
+    std::latch parked(2);
+    Result<UniqueFd> accept_res = Err(std::errc::invalid_argument);
+    Result<unsigned> read_res = Err(std::errc::invalid_argument);
+    Result<unsigned> cancel_res = Err(std::errc::invalid_argument);
+    char ch = '\0';
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        if (rt.WaitForStop()) {
+            cancel_res = rt.Cancel(*listener);
+        }
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        parked.count_down();
+        accept_res = rt.Accept(*listener);
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto buf = rt.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        parked.count_down();
+        read_res = rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1));
+        if (read_res && *read_res == 1U) {
+            ch = static_cast<char>(*buf->Data());
+        }
+    }));
+
+    std::jthread driver([&parked, &ss, w = wfd.Get()] {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ASSERT_EQ(::write(w, "m", 1), 1);
+    });
+
+    rt.Run(ss.get_token());
+    driver.join();
+
+    ASSERT_TRUE(cancel_res.has_value());
+    EXPECT_EQ(*cancel_res, 1U);
+    ASSERT_FALSE(accept_res.has_value());
+    EXPECT_EQ(accept_res.error(), std::errc::operation_canceled);
+    ASSERT_TRUE(read_res.has_value());
+    EXPECT_EQ(*read_res, 1U);
+    EXPECT_EQ(ch, 'm');
+}
+
+TEST(RuntimeTest, CancelFdReportsCanceledForTimedOp) {
+    std::array<int, 2> p{-1, -1};
+    ASSERT_EQ(::pipe2(p.data(), O_CLOEXEC), 0);
+    UniqueFd rfd{p[0]};
+    UniqueFd wfd{p[1]};
+
+    Runtime rt({.max_fibers = 4,
+                .ring_cfg = {.sq_entries = 64},
+                .buffer_pools = BufferPoolConfig{}.Set(SizeClass::K4, 1)});
+    std::stop_source ss;
+    std::latch parked(1);
+    Result<unsigned> read_res = Err(std::errc::invalid_argument);
+
+    ASSERT_TRUE(rt.Spawn([&] {
+        if (rt.WaitForStop()) {
+            (void)rt.Cancel(rfd);
+        }
+    }));
+    ASSERT_TRUE(rt.Spawn([&] {
+        auto buf = rt.GetBuffer(SizeClass::K4);
+        ASSERT_TRUE(buf.has_value());
+        parked.count_down();
+        read_res =
+            rt.Read(rfd, *buf, 1, static_cast<std::uint64_t>(-1), 0, std::chrono::seconds(30));
+    }));
+
+    std::jthread stopper([&] {
+        parked.wait();
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        ss.request_stop();
+    });
+
+    rt.Run(ss.get_token());
+
+    ASSERT_FALSE(read_res.has_value());
+    EXPECT_EQ(read_res.error(), std::errc::operation_canceled);
+}
+
 TEST(RuntimeTest, WaitForStopAndCancelAllUnblocksParkedAcceptAndRead) {
     auto addr = SocketAddress::V4(0, "127.0.0.1");
     ASSERT_TRUE(addr.has_value());

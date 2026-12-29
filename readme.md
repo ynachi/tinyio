@@ -99,7 +99,8 @@ A minimal standalone example is in [examples/01_hello.cpp](examples/01_hello.cpp
 
 Each thread owns one `Runtime` instance (stored in `std::deque` because `Runtime` is non-movable). Each worker binds
 the same port with `TcpListen(addr, 4096, /*reuse_port=*/true)` and runs a stopper fiber that calls `WaitForStop()`
-followed by `CancelAll()` so parked `Accept()` and `Recv()` calls unwind cleanly on shutdown.
+followed by `Cancel(listener)` so parked `Accept()` calls stop taking new connections while active requests finish
+(optionally falling back to `CancelAll()` after a grace sleep to evict idle keep-alive peers).
 
 ```cpp
 #include <array>
@@ -140,15 +141,9 @@ static void handle_client(tinyio::Runtime& rt, std::stop_token st, tinyio::Uniqu
     (void)rt.Close(std::move(fd));
 }
 
-static void accept_loop(tinyio::Runtime& rt, std::stop_token st, tinyio::SocketAddress addr) {
-    auto listener = tinyio::TcpListen(addr, 4096, /*reuse_port=*/true);
-    if (!listener) {
-        TINYIO_LOG(error, "listen failed: {}", tinyio::ErrorMessage(listener.error()));
-        return;
-    }
-
+static void accept_loop(tinyio::Runtime& rt, std::stop_token st, const tinyio::UniqueFd& listener) {
     while (!st.stop_requested()) {
-        auto client = rt.Accept(*listener);
+        auto client = rt.Accept(listener);
         if (!client) {
             if (client.error() == std::errc::operation_canceled) {
                 break;
@@ -171,9 +166,16 @@ int main() {
         return 1;
     }
 
-    // Create one Runtime per worker thread; each binds to its thread in Run().
+    // Create one Runtime and listener per worker thread; each binds to its thread in Run().
     std::deque<tinyio::Runtime> runtimes;
+    std::vector<tinyio::UniqueFd> listeners;
+    listeners.reserve(num_threads);
     for (std::uint16_t i = 0; i < num_threads; ++i) {
+        auto listener = tinyio::TcpListen(*addr, 4096, /*reuse_port=*/true);
+        if (!listener) {
+            return 1;
+        }
+        listeners.push_back(std::move(*listener));
         runtimes.emplace_back();
     }
 
@@ -183,14 +185,15 @@ int main() {
 
     for (std::uint16_t i = 0; i < num_threads; ++i) {
         tinyio::Runtime& rt = runtimes[i];
+        tinyio::UniqueFd& listener = listeners[i];
         std::stop_token st = stop.get_token();
 
-        TINYIO_CHECK(rt.Spawn([&rt] {
+        TINYIO_CHECK(rt.Spawn([&rt, &listener] {
             if (rt.WaitForStop()) {
-                (void)rt.CancelAll();
+                (void)rt.Cancel(listener);
             }
         }));
-        TINYIO_CHECK(rt.Spawn([&rt, st, target = *addr] { accept_loop(rt, st, target); }));
+        TINYIO_CHECK(rt.Spawn([&rt, st, &listener] { accept_loop(rt, st, listener); }));
         workers.emplace_back([&rt, st] { rt.Run(st); });
     }
 
@@ -229,6 +232,10 @@ void rt.Yield() noexcept;
 // immediately for an empty stop_token; returns true if stop was requested).
 [[nodiscard]] bool rt.WaitForStop() noexcept;
 
+// Fiber only. Cancels all currently in-flight ops on `fd` on this Runtime (they
+// complete with std::errc::operation_canceled). Returns the count of canceled requests.
+[[nodiscard]] Result<unsigned> rt.Cancel(const UniqueFd& fd) noexcept;
+
 // Fiber only. Cancels all currently in-flight ops on this Runtime (they complete
 // with std::errc::operation_canceled). Returns the count of canceled requests.
 [[nodiscard]] Result<unsigned> rt.CancelAll() noexcept;
@@ -243,8 +250,8 @@ void rt.Yield() noexcept;
 
 ### I/O operations
 
-All I/O methods must be called from inside a running fiber on the owner thread. Every call except `Close`, `CancelAll`,
-and `Sleep` takes an optional `timeout` (default `k_no_timeout`, i.e., `std::chrono::nanoseconds::max()`). When a
+All I/O methods must be called from inside a running fiber on the owner thread. Every call except `Close`, `Cancel`,
+`CancelAll`, and `Sleep` takes an optional `timeout` (default `k_no_timeout`, i.e., `std::chrono::nanoseconds::max()`). When a
 timeout expires, the call fails with `std::errc::timed_out`; zero or negative timeouts mean "only if it can complete
 right away".
 
@@ -282,9 +289,9 @@ Result<std::size_t> rt.Recv(const UniqueFd& fd, std::span<std::byte> buf, int fl
 Result<void>        rt.Sleep(std::chrono::nanoseconds duration) noexcept;
 ```
 
-Stopping a `std::stop_token` does not automatically cancel in-flight I/O or reject new submissions. Call `CancelAll()`
-(typically from a fiber waiting on `WaitForStop()`) if you want parked operations to abort with
-`std::errc::operation_canceled`.
+Stopping a `std::stop_token` does not automatically cancel in-flight I/O or reject new submissions. Call `Cancel(fd)`
+(e.g. on a listener socket to stop accepting while active requests finish) or `CancelAll()` (typically from a fiber
+waiting on `WaitForStop()`) if you want parked operations to abort with `std::errc::operation_canceled`.
 
 ### `SocketAddress` and `TcpListen`
 

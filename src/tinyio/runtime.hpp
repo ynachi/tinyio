@@ -90,6 +90,11 @@ public:
 
     [[nodiscard]] Result<void> Close(UniqueFd fd) noexcept;
 
+    // Fiber only. Cancels all currently in-flight operations on `fd` on this
+    // runtime's ring (they complete with std::errc::operation_canceled). Returns
+    // the number of canceled requests (0 if none were active or already completing).
+    [[nodiscard]] Result<unsigned> Cancel(const UniqueFd& fd) noexcept;
+
     // Fiber only. Performs a single sweep canceling all currently in-flight
     // operations on this runtime's ring (they complete with
     // std::errc::operation_canceled). Returns the number of canceled requests
