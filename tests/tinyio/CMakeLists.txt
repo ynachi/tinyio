@@ -1,5 +1,6 @@
 tinyio_add_test(tinyio_tests
         low_level_test.cpp
+        cross_runtime_test.cpp
         fiber_list_test.cpp
         fixed_buffer_test.cpp
         logging_test.cpp

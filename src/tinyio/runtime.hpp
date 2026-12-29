@@ -11,6 +11,7 @@
 #include <sys/types.h>
 
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -19,6 +20,7 @@
 #include <optional>
 #include <span>
 #include <stop_token>
+#include <type_traits>
 #include <vector>
 
 #include "tinyio/fd.hpp"
@@ -143,6 +145,24 @@ public:
 
     [[nodiscard]] Result<void> Sleep(std::chrono::nanoseconds duration) noexcept;
 
+    // Fiber only. Runs `fn()` synchronously on `dst`'s scheduler loop (with no active
+    // fiber on `dst`, so `fn` must not block or call fiber-only I/O directly; call
+    // `dst.Spawn(...)` from inside `fn` if fiber work is needed). Suspends the calling
+    // fiber on `*this` until `fn()` completes. `dst` must outlive in-flight calls and
+    // run its loop to drain them.
+    template <class Fn>
+        requires std::is_invocable_r_v<void, Fn&>
+    [[nodiscard]] Result<void> Call(Runtime& dst, Fn&& fn) noexcept {
+        using F = std::remove_reference_t<Fn>;
+        return CallImpl(dst, [](void* p) noexcept { (*static_cast<F*>(p))(); }, std::addressof(fn));
+    }
+
+    // Thread-safe (callable from any fiber or external thread). Enqueues `fn` to run
+    // on this Runtime's scheduler loop (with no active fiber, so `fn` must not block
+    // or call fiber-only I/O directly). Returns false if allocation fails. Caller must
+    // ensure this Runtime outlives the call and runs its loop to drain queued tasks.
+    [[nodiscard]] bool Post(std::move_only_function<void()> fn) noexcept;
+
     // Non-blocking O(1) LIFO pop from `cls`; returns std::nullopt when that class
     // is empty or unconfigured. Not thread-safe: call on the loop thread (or before Run()).
     [[nodiscard]] std::optional<FixedBuffer> GetBuffer(SizeClass cls) noexcept;
@@ -151,6 +171,16 @@ private:
     friend void FiberMain(void*) noexcept;
     friend class FixedBuffer;
     friend class Event;
+
+    struct RemoteTask {
+        RemoteTask* next = nullptr;
+        void (*run)(Runtime& rt, RemoteTask* self) noexcept = nullptr;
+    };
+
+    struct alignas(64) Inbox {
+        std::atomic<RemoteTask*> head{nullptr};
+        std::atomic<bool> sleeping{false};
+    };
 
     struct BufferSlots {
         std::size_t arena_offset = 0;
@@ -167,6 +197,10 @@ private:
     void Suspend() noexcept;          // fiber -> scheduler
     void Recycle(Fiber* f) noexcept;  // done fiber -> pool
     std::size_t ReapCqes() noexcept;
+    void EnqueueRemote(RemoteTask* task) noexcept;
+    void DrainInbox() noexcept;
+    [[nodiscard]] Result<void> CallImpl(Runtime& dst, void (*invoke)(void*) noexcept,
+                                        void* ctx) noexcept;
     [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
     bool ArmWake() noexcept;
     [[nodiscard]] bool IsOnOwnerThread() const noexcept;
@@ -191,10 +225,12 @@ private:
     Context scheduler_;
     std::size_t live_fibers_ = 0;
     std::size_t in_flight_io_ = 0;
+    std::size_t in_flight_remote_ = 0;
     std::size_t tick_budget_ = 0;
     BufferArena buffers_;
     std::array<BufferSlots, k_num_classes> buffer_slots_{};
     std::unique_ptr<detail::Uring> ring_;
+    Inbox inbox_;
 };
 
 }  // namespace tinyio
