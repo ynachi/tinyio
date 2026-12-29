@@ -16,6 +16,7 @@
 #include "tinyio/fd.hpp"
 #include "tinyio/logging.hpp"
 #include "tinyio/net.hpp"
+#include "tinyio/result.hpp"
 #include "tinyio/runtime.hpp"
 
 #include "argparse.hpp"
@@ -29,37 +30,34 @@ constexpr std::string_view k_http_response =
     "\r\n"
     "Hello, io_uring!";
 
-void HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyio::UniqueFd fd) {
+tinyio::Result<void> HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyio::UniqueFd fd) {
     const auto response = std::as_bytes(std::span{k_http_response});
     std::array<std::byte, 4096> buf;
 
     while (!st.stop_requested()) {
-        auto recv = rt.Recv(fd, buf, 0, std::chrono::seconds(5));
-        if (!recv || *recv == 0) {
-            if (!recv && recv.error() != std::errc::operation_canceled &&
-                recv.error() != std::errc::timed_out) {
-                TINYIO_LOG(error, "failed to read from client: {}",
-                           tinyio::ErrorMessage(recv.error()));
-            }
+        auto recv = TINYIO_TRY(rt.Recv(fd, buf, 0));
+        if (recv == 0) {
             break;
         }
+        TINYIO_LOG(debug, "Received {} bytes", recv);
 
-        auto sent = rt.Send(fd, response);
-        if (!sent) {
-            if (sent.error() != std::errc::operation_canceled) {
-                TINYIO_LOG(error, "failed to send to the client: {}",
-                           tinyio::ErrorMessage(sent.error()));
-            }
-            break;
-        }
+        auto sent = TINYIO_TRY(rt.Send(fd, response));
+        TINYIO_LOG(debug, "Sent {} bytes", sent);
     }
 
     (void)rt.Close(std::move(fd));
+    return {};
 }
 
-void Server(tinyio::Runtime& rt, std::stop_token st, const tinyio::UniqueFd& listener) {
+void Server(tinyio::Runtime& rt, const tinyio::SocketAddress& addr, std::stop_token st) {
+    auto listener = tinyio::TcpListen(addr, 4096, true);
+    if (!listener) {
+        TINYIO_LOG(error, "failed to listen on '{}:{}': {}", addr.Ip(), addr.Port(),
+                   tinyio::ErrorMessage(listener.error()));
+        return;
+    }
     while (!st.stop_requested()) {
-        auto client = rt.Accept(listener);
+        auto client = rt.Accept(*listener);
         if (!client) {
             if (client.error() == std::errc::operation_canceled) {
                 break;
@@ -105,7 +103,7 @@ int main(int argc, char* argv[]) {
         tinyio::SetLogLevel(tinyio::LogLevel::debug);
     }
 
-    const auto addr = tinyio::SocketAddress::Parse(port, ip.c_str());
+    auto addr = tinyio::SocketAddress::Parse(port, ip.c_str());
     if (!addr) {
         TINYIO_LOG(error, "invalid address '{}': {}", ip, tinyio::ErrorMessage(addr.error()));
         return 1;
@@ -121,34 +119,21 @@ int main(int argc, char* argv[]) {
 
     // Construct disabled rings and listeners up front; each worker activates its ring in Run().
     std::deque<tinyio::Runtime> runtimes;
-    std::vector<tinyio::UniqueFd> listeners;
-    listeners.reserve(threads);
-    for (std::uint16_t i = 0; i < threads; ++i) {
-        auto listener = tinyio::TcpListen(*addr, 4096, true);
-        if (!listener) {
-            TINYIO_LOG(error, "failed to listen on '{}:{}': {}", addr->Ip(), addr->Port(),
-                       tinyio::ErrorMessage(listener.error()));
-            return 1;
-        }
-        listeners.push_back(std::move(*listener));
-        runtimes.emplace_back(cfg);
-    }
 
     std::stop_source stop;
     std::vector<std::jthread> workers;
     workers.reserve(threads);
 
     for (std::uint16_t i = 0; i < threads; ++i) {
-        tinyio::Runtime& rt = runtimes[i];
-        tinyio::UniqueFd& listener = listeners[i];
+        tinyio::Runtime& rt = runtimes.emplace_back(cfg);
         std::stop_token st = stop.get_token();
 
-        TINYIO_CHECK(rt.Spawn([&rt, &listener] {
+        TINYIO_CHECK(rt.Spawn([&rt] {
             if (rt.WaitForStop()) {
-                (void)rt.Cancel(listener);
+                (void)rt.CancelAll();
             }
         }));
-        TINYIO_CHECK(rt.Spawn([&rt, st, &listener] { Server(rt, st, listener); }));
+        TINYIO_CHECK(rt.Spawn([&rt, st, addrv = addr.value()] { Server(rt, addrv, st); }));
         workers.emplace_back([&rt, st] { rt.Run(st); });
     }
 
