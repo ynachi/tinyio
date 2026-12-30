@@ -1,10 +1,8 @@
 #include <algorithm>
 #include <array>
-#include <chrono>
 #include <csignal>
 #include <cstddef>
 #include <cstdint>
-#include <deque>
 #include <limits>
 #include <span>
 #include <stop_token>
@@ -13,7 +11,9 @@
 #include <thread>
 #include <vector>
 
+#include "tinyio/check.hpp"
 #include "tinyio/fd.hpp"
+#include "tinyio/fixed_buffer.hpp"
 #include "tinyio/logging.hpp"
 #include "tinyio/net.hpp"
 #include "tinyio/result.hpp"
@@ -37,6 +37,7 @@ tinyio::Result<void> HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyi
     while (!st.stop_requested()) {
         auto recv = TINYIO_TRY(rt.Recv(fd, buf, 0));
         if (recv == 0) {
+            TINYIO_LOG(debug, "connection closed by user");
             break;
         }
         TINYIO_LOG(debug, "Received {} bytes", recv);
@@ -49,32 +50,66 @@ tinyio::Result<void> HandleClient(tinyio::Runtime& rt, std::stop_token st, tinyi
     return {};
 }
 
-void Server(tinyio::Runtime& rt, const tinyio::SocketAddress& addr, std::stop_token st) {
-    auto listener = tinyio::TcpListen(addr, 4096, true);
-    if (!listener) {
-        TINYIO_LOG(error, "failed to listen on '{}:{}': {}", addr.Ip(), addr.Port(),
-                   tinyio::ErrorMessage(listener.error()));
-        return;
-    }
-    while (!st.stop_requested()) {
-        auto client = rt.Accept(*listener);
-        if (!client) {
-            if (client.error() == std::errc::operation_canceled) {
-                break;
-            }
-            TINYIO_LOG(error, "client accept error: {}", tinyio::ErrorMessage(client.error()));
-            continue;
-        }
-        if (st.stop_requested()) {
-            break;
+std::jthread Server(const tinyio::SocketAddress bind_addr, std::stop_token st) {
+    return std::jthread([bind_addr, st] {
+        // Listen to addr first
+        auto listener = tinyio::TcpListen(bind_addr, 4096, true);
+        if (!listener) {
+            TINYIO_LOG(error, "failed to listen on '{}:{}': {}", bind_addr.Ip(), bind_addr.Port(),
+                       tinyio::ErrorMessage(listener.error()));
+            return;
         }
 
-        if (!rt.Spawn([&rt, st, fd = std::move(*client)]() mutable {
-                HandleClient(rt, st, std::move(fd));
-            })) {
-            TINYIO_LOG(warn, "max_fibers reached, dropping client");
-        }
-    }
+        // Create the ring, demo custom configs
+        tinyio::RuntimeConfig cfg{
+            .max_fibers = 20000,
+            .ring_cfg{.sq_entries = 8192, .cq_entries = 30000},
+            //.buffer_pools = tinyio::BufferPoolConfig{}.Set(tinyio::SizeClass::K4, 4)
+        };
+
+        tinyio::Runtime rt(cfg);
+
+        // Its fatal to not be able to spawn the stop waiter
+        TINYIO_CHECK(rt.Spawn([&] {
+            if (rt.WaitForStop()) {
+                auto cancelled = rt.CancelAll();
+                if (!cancelled) {
+                    TINYIO_LOG(error, "failed to cancel TCP listener: {}",
+                               tinyio::ErrorMessage(cancelled.error()));
+                    return;
+                }
+                TINYIO_LOG(debug, "cancelled {} io operations", *cancelled);
+            }
+        }));
+
+        // Fatal to not be able to start the main fiber
+        TINYIO_CHECK(rt.Spawn([&] {
+
+            while (!st.stop_requested()) {
+                auto client = rt.Accept(*listener);
+                if (!client) {
+                    if (client.error() == std::errc::operation_canceled) {
+                        break;
+                    }
+                    TINYIO_LOG(error, "client accept error: {}",
+                               tinyio::ErrorMessage(client.error()));
+                    continue;
+                }
+
+                if (st.stop_requested()) {
+                    break;
+                }
+
+                if (!rt.Spawn([&rt, st, fd = std::move(*client)]() mutable {
+                        HandleClient(rt, st, std::move(fd));
+                    })) {
+                    TINYIO_LOG(warn, "max_fibers reached, dropping client");
+                }
+            }
+        }));
+
+        rt.Run(st);
+    });
 }
 
 int main(int argc, char* argv[]) {
@@ -117,24 +152,11 @@ int main(int argc, char* argv[]) {
     sigaddset(&sigmask, SIGTERM);
     pthread_sigmask(SIG_BLOCK, &sigmask, nullptr);
 
-    // Construct disabled rings and listeners up front; each worker activates its ring in Run().
-    std::deque<tinyio::Runtime> runtimes;
-
     std::stop_source stop;
     std::vector<std::jthread> workers;
     workers.reserve(threads);
-
     for (std::uint16_t i = 0; i < threads; ++i) {
-        tinyio::Runtime& rt = runtimes.emplace_back(cfg);
-        std::stop_token st = stop.get_token();
-
-        TINYIO_CHECK(rt.Spawn([&rt] {
-            if (rt.WaitForStop()) {
-                (void)rt.CancelAll();
-            }
-        }));
-        TINYIO_CHECK(rt.Spawn([&rt, st, addrv = addr.value()] { Server(rt, addrv, st); }));
-        workers.emplace_back([&rt, st] { rt.Run(st); });
+        workers.emplace_back(Server(*addr, stop.get_token()));
     }
 
     TINYIO_LOG(info, "echo server listening on {}:{} ({} thread{})", ip, port, threads,
