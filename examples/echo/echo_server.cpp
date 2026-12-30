@@ -84,7 +84,6 @@ std::jthread Server(const tinyio::SocketAddress bind_addr, std::stop_token st) {
 
         // Fatal to not be able to start the main fiber
         TINYIO_CHECK(rt.Spawn([&] {
-
             while (!st.stop_requested()) {
                 auto client = rt.Accept(*listener);
                 if (!client) {
