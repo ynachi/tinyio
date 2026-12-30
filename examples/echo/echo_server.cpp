@@ -100,7 +100,10 @@ std::jthread Server(const tinyio::SocketAddress bind_addr, std::stop_token st) {
                 }
 
                 if (!rt.Spawn([&rt, st, fd = std::move(*client)]() mutable {
-                        HandleClient(rt, st, std::move(fd));
+                        if (auto res = HandleClient(rt, st, std::move(fd));
+                            !res && res.error() != std::errc::operation_canceled) {
+                            TINYIO_LOG(warn, "client error: {}", tinyio::ErrorMessage(res.error()));
+                        }
                     })) {
                     TINYIO_LOG(warn, "max_fibers reached, dropping client");
                 }
