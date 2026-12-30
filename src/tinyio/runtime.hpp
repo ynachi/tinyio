@@ -95,7 +95,7 @@ public:
     // Fiber only. Cancels all currently in-flight operations on `fd` on this
     // runtime's ring (they complete with std::errc::operation_canceled). Returns
     // the number of canceled requests (0 if none were active or already completing).
-    [[nodiscard]] Result<unsigned> Cancel(const UniqueFd& fd) noexcept;
+    [[nodiscard]] Result<std::uint32_t> Cancel(const UniqueFd& fd) noexcept;
 
     // Fiber only. Performs a single sweep canceling all currently in-flight
     // operations on this runtime's ring (they complete with
@@ -103,7 +103,7 @@ public:
     // (0 if none were active or already completing); may include the internal
     // wakeup read if armed. Fibers already runnable may still submit new ops
     // after this returns unless they check stop_token first.
-    [[nodiscard]] Result<unsigned> CancelAll() noexcept;
+    [[nodiscard]] Result<std::uint32_t> CancelAll() noexcept;
 
     // Fiber only. Suspends until the current Run()'s stop_token is requested
     // (or returns false immediately if Run() was given an empty stop_token).
@@ -111,13 +111,13 @@ public:
     // remains parked and this does not wake. Returns true if stop was requested.
     [[nodiscard]] bool WaitForStop() noexcept;
 
-    [[nodiscard]] Result<unsigned> Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
-                                        std::uint64_t offset, unsigned buf_off = 0,
-                                        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
+    [[nodiscard]] Result<std::uint32_t> Read(
+        const UniqueFd& fd, FixedBuffer& buf, std::uint32_t len, std::uint64_t offset,
+        std::uint32_t buf_off = 0, std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
-    [[nodiscard]] Result<unsigned> Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
-                                         std::uint64_t offset, unsigned buf_off = 0,
-                                         std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
+    [[nodiscard]] Result<std::uint32_t> Write(
+        const UniqueFd& fd, const FixedBuffer& buf, std::uint32_t len, std::uint64_t offset,
+        std::uint32_t buf_off = 0, std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<void> Fsync(const UniqueFd& fd, bool datasync = false,
                                      std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
@@ -140,7 +140,7 @@ public:
                                       std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<void> Rename(const char* old_path, const char* new_path,
-                                      unsigned flags = 0,
+                                      std::uint32_t flags = 0,
                                       std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     [[nodiscard]] Result<void> Sleep(std::chrono::nanoseconds duration) noexcept;
@@ -193,18 +193,19 @@ private:
     std::size_t ReapCqes() noexcept;
     void EnqueueRemote(RemoteTask* task) noexcept;
     void DrainInbox(std::size_t max) noexcept;
-    [[nodiscard]] Result<void> EnsureSqSpace(unsigned n) noexcept;
+    [[nodiscard]] Result<void> EnsureSqSpace(std::uint32_t n) noexcept;
     bool ArmWake() noexcept;
     [[nodiscard]] bool IsOnOwnerThread() const noexcept;
     void ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept;
-    void CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off) const noexcept;
+    void CheckFixed(const FixedBuffer& buf, std::uint32_t len,
+                    std::uint32_t buf_off) const noexcept;
 
     template <std::size_t N>
     [[nodiscard]] Result<std::array<io_uring_sqe*, N>> ReserveSqes() noexcept;
 
     template <class Prepare>
-    [[nodiscard]] Result<unsigned> DoIo(Prepare prepare,
-                                        std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
+    [[nodiscard]] Result<std::uint32_t> DoIo(
+        Prepare prepare, std::chrono::nanoseconds timeout = k_no_timeout) noexcept;
 
     StackArena stacks_;
     std::vector<Fiber> fibers_;  // fibers_[i] owns stack i; never resized

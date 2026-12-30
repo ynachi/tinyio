@@ -17,10 +17,10 @@
 namespace tinyio {
 
 /// These are mandatory base flags
-inline constexpr unsigned k_uring_flags = IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED |
-                                          IORING_SETUP_NO_SQARRAY | IORING_SETUP_SUBMIT_ALL |
-                                          IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
-                                          IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
+inline constexpr std::uint32_t k_uring_flags =
+    IORING_SETUP_CLAMP | IORING_SETUP_R_DISABLED | IORING_SETUP_NO_SQARRAY |
+    IORING_SETUP_SUBMIT_ALL | IORING_SETUP_SINGLE_ISSUER | IORING_SETUP_DEFER_TASKRUN |
+    IORING_SETUP_TASKRUN_FLAG | IORING_SETUP_CQSIZE;
 
 namespace detail {
 struct Uring {

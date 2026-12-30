@@ -84,7 +84,7 @@ Runtime::Runtime(RuntimeConfig config)
     if (buffers_.TotalBytes() > 0) {
         const auto iovs = buffers_.Chunks();
         if (const int rc = io_uring_register_buffers(&ring_->raw, iovs.data(),
-                                                     static_cast<unsigned>(iovs.size()));
+                                                     static_cast<std::uint32_t>(iovs.size()));
             rc < 0) {
             throw std::system_error(-rc, std::generic_category(),
                                     "io_uring_register_buffers failed (ENOMEM: check ulimit -l)");
@@ -235,7 +235,7 @@ Result<std::array<io_uring_sqe*, N>> Runtime::ReserveSqes() noexcept {
 }
 
 template <class Prepare>
-Result<unsigned> Runtime::DoIo(Prepare prepare, std::chrono::nanoseconds timeout) noexcept {
+Result<std::uint32_t> Runtime::DoIo(Prepare prepare, std::chrono::nanoseconds timeout) noexcept {
     TINYIO_CHECK(current_ != nullptr) << "I/O must only be called from a running fiber";
 
     if (timeout == k_no_timeout) {
@@ -257,7 +257,7 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::chrono::nanoseconds timeout
         if (waiter.res < 0) {
             return Errno(-waiter.res);
         }
-        return static_cast<unsigned>(waiter.res);
+        return static_cast<std::uint32_t>(waiter.res);
     }
 
     auto sqes = ReserveSqes<2>();
@@ -289,7 +289,7 @@ Result<unsigned> Runtime::DoIo(Prepare prepare, std::chrono::nanoseconds timeout
         }
         return Errno(-op_waiter.res);
     }
-    return static_cast<unsigned>(op_waiter.res);
+    return static_cast<std::uint32_t>(op_waiter.res);
 }
 
 Result<UniqueFd> Runtime::Open(const char* path, int flags, mode_t mode,
@@ -363,7 +363,7 @@ Result<void> Runtime::Close(UniqueFd fd) noexcept {
     return {};
 }
 
-Result<unsigned> Runtime::Cancel(const UniqueFd& fd) noexcept {
+Result<std::uint32_t> Runtime::Cancel(const UniqueFd& fd) noexcept {
     assert(fd.Valid());
     auto r = DoIo([&](io_uring_sqe* sqe) noexcept {
         io_uring_prep_cancel_fd(sqe, fd.Get(), IORING_ASYNC_CANCEL_ALL);
@@ -375,7 +375,7 @@ Result<unsigned> Runtime::Cancel(const UniqueFd& fd) noexcept {
     return r;
 }
 
-Result<unsigned> Runtime::CancelAll() noexcept {
+Result<std::uint32_t> Runtime::CancelAll() noexcept {
     auto r = DoIo([](io_uring_sqe* sqe) noexcept {
         io_uring_prep_cancel(sqe, nullptr,
                              static_cast<int>(IORING_ASYNC_CANCEL_ALL | IORING_ASYNC_CANCEL_ANY));
@@ -397,9 +397,9 @@ bool Runtime::WaitForStop() noexcept {
     return current_stop_.stop_requested();
 }
 
-Result<unsigned> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, unsigned len,
-                               std::uint64_t offset, unsigned buf_off,
-                               std::chrono::nanoseconds timeout) noexcept {
+Result<std::uint32_t> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, std::uint32_t len,
+                                    std::uint64_t offset, std::uint32_t buf_off,
+                                    std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     CheckFixed(buf, len, buf_off);
     return DoIo(
@@ -410,9 +410,9 @@ Result<unsigned> Runtime::Read(const UniqueFd& fd, FixedBuffer& buf, unsigned le
         timeout);
 }
 
-Result<unsigned> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, unsigned len,
-                                std::uint64_t offset, unsigned buf_off,
-                                std::chrono::nanoseconds timeout) noexcept {
+Result<std::uint32_t> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, std::uint32_t len,
+                                     std::uint64_t offset, std::uint32_t buf_off,
+                                     std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
     CheckFixed(buf, len, buf_off);
     return DoIo(
@@ -426,7 +426,7 @@ Result<unsigned> Runtime::Write(const UniqueFd& fd, const FixedBuffer& buf, unsi
 Result<void> Runtime::Fsync(const UniqueFd& fd, bool datasync,
                             std::chrono::nanoseconds timeout) noexcept {
     assert(fd.Valid());
-    const unsigned flags = datasync ? IORING_FSYNC_DATASYNC : 0U;
+    const std::uint32_t flags = datasync ? IORING_FSYNC_DATASYNC : 0U;
     auto r = DoIo([&](io_uring_sqe* sqe) noexcept { io_uring_prep_fsync(sqe, fd.Get(), flags); },
                   timeout);
     if (!r) {
@@ -494,7 +494,7 @@ Result<void> Runtime::Remove(const char* path, std::chrono::nanoseconds timeout)
     return {};
 }
 
-Result<void> Runtime::Rename(const char* old_path, const char* new_path, unsigned flags,
+Result<void> Runtime::Rename(const char* old_path, const char* new_path, std::uint32_t flags,
                              std::chrono::nanoseconds timeout) noexcept {
     assert(old_path != nullptr && new_path != nullptr);
     auto r = DoIo(
@@ -557,7 +557,8 @@ void Runtime::ReleaseBuffer(SizeClass cls, std::uint32_t slot) noexcept {
     s.free[s.free_top++] = slot;
 }
 
-void Runtime::CheckFixed(const FixedBuffer& buf, unsigned len, unsigned buf_off) const noexcept {
+void Runtime::CheckFixed(const FixedBuffer& buf, std::uint32_t len,
+                         std::uint32_t buf_off) const noexcept {
     TINYIO_CHECK(buf.rt_ == this) << "FixedBuffer is empty or belongs to another Runtime";
     TINYIO_CHECK(buf_off <= ClassBytes(buf.cls_) && len <= ClassBytes(buf.cls_) - buf_off)
         << "buf_off + len exceeds FixedBuffer slot size";
@@ -727,9 +728,9 @@ bool Runtime::Post(std::move_only_function<void()> fn) noexcept {
 }
 
 std::size_t Runtime::ReapCqes() noexcept {
-    unsigned head = 0;
+    std::uint32_t head = 0;
     io_uring_cqe* cqe = nullptr;
-    unsigned reaped = 0;
+    std::uint32_t reaped = 0;
 
     io_uring_for_each_cqe(&ring_->raw, head, cqe) {
         ++reaped;
@@ -761,7 +762,7 @@ std::size_t Runtime::ReapCqes() noexcept {
     return reaped;
 }
 
-Result<void> Runtime::EnsureSqSpace(unsigned n) noexcept {
+Result<void> Runtime::EnsureSqSpace(std::uint32_t n) noexcept {
     assert(n > 0);
     if (n > ring_->raw.sq.ring_entries) [[unlikely]] {
         return Err(std::errc::invalid_argument);
